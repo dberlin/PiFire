@@ -16,9 +16,15 @@ set(ACADOS_WITH_OPENMP ON CACHE BOOL "Enable acados OpenMP support" FORCE)
 set(ACADOS_EXAMPLES OFF CACHE BOOL "Disable acados examples" FORCE)
 set(ACADOS_UNIT_TESTS OFF CACHE BOOL "Disable acados unit tests" FORCE)
 
+# Do not update a previously populated checkout in place: an upstream
+# release can remove submodules, leaving their old contents untracked.
+# Keep each immutable source revision and its CMake population state separate.
+set(ACADOS_PIFIRE_ACADOS_REVISION de42a54bf31d95bcea907ebc280b6ec678c7bd36)
+set(FETCHCONTENT_BASE_DIR "${CMAKE_BINARY_DIR}/_deps/${ACADOS_PIFIRE_ACADOS_REVISION}")
+
 FetchContent_Declare(acados
     GIT_REPOSITORY https://github.com/acados/acados.git
-    GIT_TAG 503364817c872d474ab5bed219c26760ac267769
+    GIT_TAG ${ACADOS_PIFIRE_ACADOS_REVISION}
     GIT_SHALLOW FALSE
     GIT_SUBMODULES_RECURSE TRUE
 )

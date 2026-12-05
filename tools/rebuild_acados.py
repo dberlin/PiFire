@@ -359,7 +359,7 @@ class Operations(Protocol):
 
     def build_lock(self) -> Any: ...
     def inspect_staleness(self) -> tuple[StalenessClass, ...]: ...
-    def configure_and_fetch(self) -> None: ...
+    def configure_and_fetch(self, mode: BuildMode) -> None: ...
     def create_generated_staging(self) -> Path: ...
     def generate(self, command: tuple[str, ...], destination: Path) -> None: ...
     def validate_generated(self, gate: str, destination: Path) -> None: ...
@@ -387,7 +387,7 @@ def run_rebuild(mode: BuildMode, *, operations: Operations) -> RebuildResult:
                     operations.emit("acados build inputs exactly match; no rebuild needed")
                     return RebuildResult(False, operations.current_release, ())
             phase = "configure-fetch"
-            operations.configure_and_fetch()
+            operations.configure_and_fetch(mode)
             generated = operations.paths.generated_target
             if mode is BuildMode.FULL:
                 phase = "stage:generated"
@@ -1129,7 +1129,7 @@ class LocalOperations:
             manifest, library_digest = {"invalid": True}, None
         return classify_staleness(manifest, identity, actual_library_sha256=library_digest)
 
-    def configure_and_fetch(self) -> None:
+    def configure_and_fetch(self, mode: BuildMode) -> None:
         self.paths.build_root.mkdir(parents=True, exist_ok=True)
         for stale in _prune_stale_cmake_identity_dirs(self.paths.build_root, _cmake_version()):
             self.emit(f"removed compiler identity cache from another cmake: {stale}")
@@ -1157,10 +1157,14 @@ class LocalOperations:
         if configured_compiler != requested_compiler:
             raise RebuildError("CMake configured compiler differs from requested compiler")
         self._compiler_identity = configured_compiler
-        _verify_fetched_source(
-            self._source,
-            _validated_generated_manifest(self.paths.repository, self.paths.generated_target),
-        )
+        if mode is BuildMode.FULL:
+            # Regeneration may intentionally replace the committed upstream pin.
+            from controller.acados.codegen.manifest import PINNED_ENVIRONMENT
+
+            expected = PINNED_ENVIRONMENT
+        else:
+            expected = _validated_generated_manifest(self.paths.repository, self.paths.generated_target)
+        _verify_fetched_source(self._source, expected)
 
     def create_generated_staging(self) -> Path:
         self.paths.generated_staging_root.mkdir(parents=True, exist_ok=True)

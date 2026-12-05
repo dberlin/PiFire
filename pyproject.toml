@@ -24,7 +24,7 @@ dependencies = [
     # it unconditionally, so it cannot live in an optional extra. scipy also
     # pulls numpy, but this declaration stops a future dependency change from
     # silently taking numpy with it.
-    "numpy>=2.5.3",
+    "numpy>=2.5.5",
     "paho-mqtt>=2.2.0",
     "pyftdi>=0.57.2",
     "pyserial>=3.5",
@@ -72,13 +72,14 @@ lgpio = { PYPI = "1", CPPFLAGS = "-std=gnu17" }
 
 [dependency-groups]
 codegen = [
-    "casadi==3.8.0",
-    "cython==3.3.0",
-    "deprecated==1.3.1",
-    "matplotlib==3.11.1",
-    "numpy==2.5.3",
+    # acados v0.6.1 supports CasADi through 3.8.1.
+    "casadi==3.8.1",
+    "cython==3.3.2",
+    "deprecated==3.0.1",
+    "matplotlib==3.11.2",
+    "numpy==2.5.5",
     "scipy==1.18.1",
-    "setuptools-scm==10.2.3",
+    "setuptools-scm==10.3.4",
 ]
 dev = [
     "diff-cover>=12.0.0",
@@ -92,7 +93,7 @@ dev = [
     # codegen environment while these groups resolve together. casadi is used by
     # tests/unit/acados/test_grey_box_definition.py; pandas by
     # tests/unit/mpc/test_mpc_{calibration,refit}.py.
-    "casadi==3.8.0",
+    "casadi==3.8.1",
     "scipy==1.18.1",
     "pandas>=3.1.2",
     # A hung test under `-n auto` stalls the whole run with no failing test to

@@ -22,37 +22,36 @@ from controller.acados.codegen.manifest import (
 Generator = Callable[[Path], Path]
 _REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 _CANONICAL_ACADOS_URL = "https://github.com/acados/acados.git"
-_ACADOS_REVISION = "503364817c872d474ab5bed219c26760ac267769"
+_ACADOS_REVISION = "de42a54bf31d95bcea907ebc280b6ec678c7bd36"
 _RECURSIVE_DEPENDENCIES = {
     "examples/acados_python/tests/test_data": "c95aa6fd2d1ae4ee202dbafe935d8987aa62b73c",
     "external/Clarabel.cpp": "c73eb64352f17fc18bc10fe3c082fcbf9a3c0487",
     "external/Clarabel.cpp/Clarabel.rs": "25540f559592068d0c8a80e46ded1b21760212a1",
-    "external/blasfeo": "d6251233923c9b475fe894fb729fb63ab693e301",
+    "external/blasfeo": "0a3df8683c6bf9d98168d616e0c5d05938c9d51c",
     "external/catch": "f3da715b4a4d075ea2f03b5908b360c64bff8cb0",
-    "external/daqp": "dc13508052b658b97c672a8c223029fd9c0d42b5",
-    "external/hpipm": "e3a56c1caddd7f12d125d84f337b9a9e5c186271",
+    "external/daqp": "be00dabaa822b0aa784f9f708b546bc85fc870d0",
+    "external/hpipm": "bad1123a96136fce3cdd8bbcbe24b853d012b840",
     "external/hpmpc": "da0f9791034cb09bb0904d73504e948d8ea4d0a5",
     "external/jsonlab": "288dc922ab94bec42405541e7f50036d9716c5d7",
-    "external/osqp": "0dd00a578cf1c2691c5c379965d504c75bf6cfad",
-    "external/osqp/lin_sys/direct/qdldl/qdldl_sources": "7d16b70a10a152682204d745d814b6eb63dc5cd2",
+    "external/osqp": "236713ce9a56c182ac3230d52108f952afce1523",
     "external/qpdunes": "4f5bdb4ff19a4a2896abe5bfd8fbde5710f34950",
     "external/qpoases": "125e94fa638f00350608871fc165789b1d1762f1",
     "interfaces/acados_template/tera_renderer": "a480a64b0a2cc15d4b1e6146e986388709ac0716",
 }
 _PYTHON_GENERATOR_DEPENDENCIES = {
-    "casadi": "3.8.0",
-    "Cython": "3.3.0",
-    "Deprecated": "1.3.1",
-    "matplotlib": "3.11.1",
-    "numpy": "2.5.3",
+    "casadi": "3.8.1",
+    "Cython": "3.3.2",
+    "Deprecated": "3.0.1",
+    "matplotlib": "3.11.2",
+    "numpy": "2.5.5",
     "scipy": "1.18.1",
-    "setuptools-scm": "10.2.3",
+    "setuptools-scm": "10.3.4",
 }
 _EXPECTED_ENVIRONMENT = {
     "acados": {
         "url": _CANONICAL_ACADOS_URL,
         "revision": _ACADOS_REVISION,
-        "tag": "v0.6.0",
+        "tag": "v0.6.1",
         "recursive_dependencies": _RECURSIVE_DEPENDENCIES,
     },
     "python_generator_dependencies": _PYTHON_GENERATOR_DEPENDENCIES,

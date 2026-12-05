@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 import tools.rebuild_acados as rebuild_module
+from controller.acados.codegen.manifest import PINNED_ENVIRONMENT
 from tools.rebuild_acados import (
     BuildInputIdentity,
     BuildMode,
@@ -237,7 +238,7 @@ class Operations:
         self.event("inspect")
         return self.stale
 
-    def configure_and_fetch(self) -> None:
+    def configure_and_fetch(self, mode: BuildMode) -> None:
         self.event("configure-fetch")
 
     def create_generated_staging(self) -> Path:
@@ -381,8 +382,8 @@ def test_full_and_conditional_share_one_lock_before_inspection() -> None:
     conditional = Operations(Path("/repo"), stale=(), lock=lock)
     original = full.configure_and_fetch
 
-    def pause() -> None:
-        original()
+    def pause(mode: BuildMode) -> None:
+        original(mode)
         assert release.wait(2)
 
     full.configure_and_fetch = pause  # type: ignore[method-assign]
@@ -960,7 +961,7 @@ def test_configure_resets_ephemeral_generated_and_output_cache_paths(
     monkeypatch.setattr(rebuild_module, "_validated_generated_manifest", lambda *_: {})
     monkeypatch.setattr(rebuild_module, "_verify_fetched_source", lambda *_: None)
 
-    operations.configure_and_fetch()
+    operations.configure_and_fetch(BuildMode.IF_NEEDED)
 
     command = calls[0]
     assert f"-DACADOS_PIFIRE_GENERATED_ROOT={operations.paths.generated_target}" in command
@@ -1025,13 +1026,46 @@ def _configure_with_upgraded_cmake(
     return operations
 
 
+@pytest.mark.parametrize("mode", [BuildMode.FULL, BuildMode.IF_NEEDED])
+def test_configure_allows_upstream_upgrade_only_when_regenerating(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: BuildMode
+) -> None:
+    verify = rebuild_module._verify_fetched_source
+    operations = _configure_with_upgraded_cmake(tmp_path, monkeypatch, prune=True)
+    monkeypatch.setattr(rebuild_module, "_verify_fetched_source", verify)
+    previous = deepcopy(PINNED_ENVIRONMENT)
+    previous["acados"]["revision"] = "a" * 40
+    monkeypatch.setattr(rebuild_module, "_validated_generated_manifest", lambda *_: previous)
+    acados = PINNED_ENVIRONMENT["acados"]
+
+    def git(_path: Path, *arguments: str) -> str:
+        if arguments == ("rev-parse", "HEAD"):
+            return acados["revision"]
+        if arguments == ("remote", "get-url", "origin"):
+            return acados["url"]
+        if arguments == ("describe", "--tags", "--exact-match", "HEAD"):
+            return acados["tag"]
+        if arguments == ("submodule", "status", "--recursive"):
+            return "\n".join(f" {revision} {path}" for path, revision in acados["recursive_dependencies"].items())
+        if arguments[0] == "status":
+            return ""
+        raise AssertionError(arguments)
+
+    monkeypatch.setattr(rebuild_module, "_git", git)
+    if mode is BuildMode.FULL:
+        operations.configure_and_fetch(mode)
+    else:
+        with pytest.raises(RebuildError, match="revision differs"):
+            operations.configure_and_fetch(mode)
+
+
 def test_configure_survives_a_cmake_upgrade_by_pruning_the_old_identity_cache(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     operations = _configure_with_upgraded_cmake(tmp_path, monkeypatch, prune=True)
 
-    operations.configure_and_fetch()
+    operations.configure_and_fetch(BuildMode.IF_NEEDED)
 
     caches = sorted(
         path.parent.name for path in (operations.paths.build_root / "CMakeFiles").glob("*/CMakeCCompiler.cmake")
@@ -1052,7 +1086,7 @@ def test_configure_without_the_prune_reproduces_the_ambiguous_identity_failure(
     operations = _configure_with_upgraded_cmake(tmp_path, monkeypatch, prune=False)
 
     with pytest.raises(RebuildError, match="missing or ambiguous"):
-        operations.configure_and_fetch()
+        operations.configure_and_fetch(BuildMode.IF_NEEDED)
 
 
 def test_apple_clang_and_clang_share_one_compiler_identity() -> None:
