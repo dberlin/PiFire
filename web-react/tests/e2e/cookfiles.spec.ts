@@ -221,6 +221,22 @@ test.describe("cook file browser", () => {
       // Events table, with the totals row the endpoint computes.
       await expect(page.getByText("Totals", { exact: true })).toBeVisible();
 
+      // Chromium can report a layout box for content inside a closed
+      // disclosure. Check actual visibility rather than the box dimensions.
+      const disclosure = page.locator(".pf-cf-table details").first();
+      const details = disclosure.locator("dl");
+      const detailsVisible = () =>
+        details.evaluate((element) =>
+          element.checkVisibility({ contentVisibilityAuto: true, visibilityProperty: true }),
+        );
+      await expect(disclosure).not.toHaveAttribute("open", /.*/);
+      await expect.poll(detailsVisible).toBe(false);
+      await disclosure.locator("summary").click();
+      await expect(disclosure).toHaveAttribute("open", "");
+      await expect.poll(detailsVisible).toBe(true);
+      await disclosure.locator("summary").click();
+      await expect.poll(detailsVisible).toBe(false);
+
       // Rename the title, reload, and the new title survives.
       await page.getByLabel("Title").fill("E2E-Renamed");
       await page.getByRole("button", { name: "Save title", exact: true }).click();

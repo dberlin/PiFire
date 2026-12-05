@@ -66,6 +66,13 @@ if (typeof (globalThis as { ResizeObserver?: unknown }).ResizeObserver === "unde
   };
 }
 
+// The log viewer scrolls its list when following new lines. jsdom has no
+// element scrolling or layout; these component tests exercise content and
+// polling, not scroll geometry.
+if (typeof Element !== "undefined" && !Element.prototype.scrollTo) {
+  Element.prototype.scrollTo = () => {};
+}
+
 // jsdom also has no Path2D (used by uPlot to build series paths before
 // stroking them via the stubbed context above). Same permissive-stub idea,
 // via a plain constructor function rather than a class -- a class

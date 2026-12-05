@@ -151,11 +151,10 @@ def test_post_control_rejects_non_json_notify_fields_without_queueing(live_serve
     before = read_control_from_server()
     resp = page.request.post(
         f"{live_server}/api/control",
-        data={
-            "notify_updates": [
-                {"label": "Probe 1", "type": "probe", "fields": float("inf")},
-            ]
-        },
+        # Playwright now rejects non-finite floats before sending a request.
+        # Send the original wire payload so the server's rejection is tested.
+        data='{"notify_updates":[{"label":"Probe 1","type":"probe","fields":Infinity}]}',
+        headers={"Content-Type": "application/json"},
     )
 
     assert resp.status == 400

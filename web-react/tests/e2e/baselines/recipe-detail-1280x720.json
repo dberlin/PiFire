@@ -3940,7 +3940,7 @@
       "flex-wrap": "nowrap",
       "gap": "8px",
       "justify-content": "normal",
-      "align-items": "flex-start",
+      "align-items": "flow-start",
       "position": "static",
       "z-index": "auto",
       "overflow": "visible",
