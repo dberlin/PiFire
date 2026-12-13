@@ -24,7 +24,7 @@ FRESH_INSTALLERS = (
 VENV_CREATORS = FRESH_INSTALLERS
 ALLOWED_SYSTEM_PYTHON_PACKAGES = {"python3", "python3-dev", "python3-devel"}
 RPI_LGPIO_DEPENDENCY = "rpi-lgpio>=0.6; platform_system == 'Linux' and platform_machine == 'aarch64'"
-LINUX_LGPIO_DEPENDENCY = "lgpio>=0.2.2.0; platform_system == 'Linux'"
+RPI_GPIOD_DEPENDENCY = "gpiod>=2.2.2,<3; platform_system == 'Linux' and platform_machine == 'aarch64'"
 
 DATASTORE_PREPARE_CALL = 'pifire_prepare_datastore_dir /usr/local/bin/pifire "$USER"'
 LOG_PREPARE_CALL = 'pifire_prepare_log_dir /usr/local/bin/pifire "$USER"'
@@ -225,17 +225,22 @@ def _apt_dependencies(value):
             yield from _apt_dependencies(child)
 
 
-def test_linux_blinka_profiles_install_platform_lgpio_in_the_venv() -> None:
-    profiles = _manifest()["modules"]["grillplatform"]
-    raspberry = [entry for entry in profiles.values() if entry["filename"] == "raspberry_pi_all"]
-    generic_linux = [entry for entry in profiles.values() if entry["filename"] != "raspberry_pi_all"]
+@pytest.mark.parametrize("profile", _manifest()["modules"]["grillplatform"])
+def test_only_raspberry_pi_profiles_install_gpio_backends(profile) -> None:
+    import updater
+    from common import defaults
 
-    assert raspberry
-    assert generic_linux
-    assert all(RPI_LGPIO_DEPENDENCY in entry["py_dependencies"] for entry in raspberry)
-    assert all(LINUX_LGPIO_DEPENDENCY not in entry["py_dependencies"] for entry in raspberry)
-    assert all(LINUX_LGPIO_DEPENDENCY in entry["py_dependencies"] for entry in generic_linux)
-    assert all(RPI_LGPIO_DEPENDENCY not in entry["py_dependencies"] for entry in generic_linux)
+    settings = defaults.default_settings()
+    settings["platform"]["current"] = profile
+    manifest = _manifest()
+    dependencies = updater.selected_wizard_dependencies(settings, manifest).python
+    gpio = {dep for dep in dependencies if dep.startswith(("lgpio", "rpi-lgpio", "gpiod"))}
+
+    if manifest["modules"]["grillplatform"][profile]["filename"] == "raspberry_pi_all":
+        assert gpio == {RPI_LGPIO_DEPENDENCY, RPI_GPIOD_DEPENDENCY}
+    else:
+        assert "adafruit-circuitpython-emc2101" in dependencies
+        assert not gpio
 
 
 def test_lgpio_build_uses_python_managed_swig_and_bundled_native_sources() -> None:
@@ -328,7 +333,7 @@ def _existing_hardware() -> tuple[dict, dict]:
     }
     wizard_data = {
         "modules": {
-            "grillplatform": {"generic": _module(LINUX_LGPIO_DEPENDENCY)},
+            "grillplatform": {"generic": _module("platform-extra>=1")},
             "display": {"display": _module("display-extra>=1")},
             "distance": {"distance": _module("distance-extra>=2")},
             "probes": {"probe": _module("probe-extra>=3")},

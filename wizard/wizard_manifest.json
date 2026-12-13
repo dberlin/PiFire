@@ -9,7 +9,8 @@
         "image": "custom.png",
         "py_dependencies": [
           "rpi-hardware-pwm>=0.3.1",
-          "rpi-lgpio>=0.6; platform_system == 'Linux' and platform_machine == 'aarch64'"
+          "rpi-lgpio>=0.6; platform_system == 'Linux' and platform_machine == 'aarch64'",
+          "gpiod>=2.2.2,<3; platform_system == 'Linux' and platform_machine == 'aarch64'"
         ],
         "apt_dependencies": [],
         "command_list": [["sudo", "python", "board-config.py", "-pwm", "-ow", "-bl", "-s", "-i"]],
@@ -638,7 +639,8 @@
         "image": "pcb_2.00a.png",
         "py_dependencies": [
           "rpi-hardware-pwm>=0.3.1",
-          "rpi-lgpio>=0.6; platform_system == 'Linux' and platform_machine == 'aarch64'"
+          "rpi-lgpio>=0.6; platform_system == 'Linux' and platform_machine == 'aarch64'",
+          "gpiod>=2.2.2,<3; platform_system == 'Linux' and platform_machine == 'aarch64'"
         ],
         "apt_dependencies": [],
         "command_list": [["sudo", "python", "board-config.py", "-ow", "-s", "-i"]],
@@ -918,7 +920,8 @@
         "image": "pcb_3.01a.png",
         "py_dependencies": [
           "rpi-hardware-pwm>=0.3.1",
-          "rpi-lgpio>=0.6; platform_system == 'Linux' and platform_machine == 'aarch64'"
+          "rpi-lgpio>=0.6; platform_system == 'Linux' and platform_machine == 'aarch64'",
+          "gpiod>=2.2.2,<3; platform_system == 'Linux' and platform_machine == 'aarch64'"
         ],
         "apt_dependencies": [],
         "command_list": [["sudo", "python", "board-config.py", "-ow", "-s", "-i"]],
@@ -1139,7 +1142,8 @@
         "image": "pcb_pwm.png",
         "py_dependencies": [
           "rpi-hardware-pwm>=0.3.1",
-          "rpi-lgpio>=0.6; platform_system == 'Linux' and platform_machine == 'aarch64'"
+          "rpi-lgpio>=0.6; platform_system == 'Linux' and platform_machine == 'aarch64'",
+          "gpiod>=2.2.2,<3; platform_system == 'Linux' and platform_machine == 'aarch64'"
         ],
         "apt_dependencies": [],
         "command_list": [["sudo", "python", "board-config.py", "-pwm", "-s", "-i"]],
@@ -1353,7 +1357,8 @@
         "image": "pcb_4.x.x.png",
         "py_dependencies": [
           "rpi-hardware-pwm>=0.3.1",
-          "rpi-lgpio>=0.6; platform_system == 'Linux' and platform_machine == 'aarch64'"
+          "rpi-lgpio>=0.6; platform_system == 'Linux' and platform_machine == 'aarch64'",
+          "gpiod>=2.2.2,<3; platform_system == 'Linux' and platform_machine == 'aarch64'"
         ],
         "apt_dependencies": [],
         "command_list": [
@@ -1564,8 +1569,7 @@
         "default": false,
         "image": "custom.png",
         "py_dependencies": [
-          "adafruit-circuitpython-emc2101",
-          "lgpio>=0.2.2.0; platform_system == 'Linux'"
+          "adafruit-circuitpython-emc2101"
         ],
         "apt_dependencies": [],
         "command_list": [],
@@ -1708,8 +1712,7 @@
         "image": "custom.png",
         "py_dependencies": [
           "pyftdi",
-          "adafruit-circuitpython-emc2101",
-          "lgpio>=0.2.2.0; platform_system == 'Linux'"
+          "adafruit-circuitpython-emc2101"
         ],
         "apt_dependencies": [],
         "command_list": [],
@@ -1877,8 +1880,7 @@
         "image": "custom.png",
         "py_dependencies": [
           "easymcp2221>=1.8.4",
-          "adafruit-circuitpython-emc2101",
-          "lgpio>=0.2.2.0; platform_system == 'Linux'"
+          "adafruit-circuitpython-emc2101"
         ],
         "apt_dependencies": [],
         "command_list": [],
