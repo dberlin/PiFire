@@ -70,6 +70,12 @@ cd /path/to/PiFire   # repo root
 bun install
 ```
 
+Use the Bun version in the root `package.json` (`packageManager`). The PiFire
+installer and updater use a matching Bun from the service's `PATH` or
+`$BUN_INSTALL/bin/bun`, otherwise they fetch and reuse that version in
+`web-react/.bun-toolchain`. They never upgrade a system or user installation.
+Changing the pin or root lockfile triggers a web rebuild.
+
 Then, from `web-react/`:
 
 ```bash

@@ -80,6 +80,7 @@ pifire_require_commands() {
 # runs the function in a SUBSHELL, so anything it records belongs to that
 # subshell and is gone the instant the substitution closes.
 PIFIRE_BUN=""
+PIFIRE_BUN_VERSION=""
 
 # Where a downloaded bun is kept: inside web-react, gitignored, alongside the
 # node_modules and dist it exists to produce.
@@ -94,11 +95,13 @@ pifire_bun_dir() {
 	echo "${1:-$PIFIRE_REPO_DIR}/web-react/.bun-toolchain"
 }
 
-# Is this a bun that will actually run? `-x` is not enough: an interrupted
-# download leaves an executable-but-truncated file, and the failure then
-# surfaces from inside the build as an unexplained non-zero exit.
-pifire_bun_works() {
-	[[ -n "$1" && -x "$1" ]] && "$1" --version >/dev/null 2>&1
+pifire_bun_matches() {
+	local actual
+	[[ -x "$1" ]] && actual="$("$1" --version 2>/dev/null)" || return 1
+	if [[ "$actual" != "$PIFIRE_BUN_VERSION" ]]; then
+		log " + Skipping $1 (Bun $actual; need $PIFIRE_BUN_VERSION)"
+		return 1
+	fi
 }
 
 # Sets $PIFIRE_BUN to a usable bun. Must be called WITHOUT command
@@ -113,25 +116,34 @@ pifire_bun_works() {
 # manager, so whose home that would even be is a guess, and executing a binary
 # found by guesswork is not something an install script should do.
 pifire_locate_bun() {
-	if command -v bun >/dev/null 2>&1; then
-		PIFIRE_BUN="$(command -v bun)"
-		log " + Using the bun already on PATH: $PIFIRE_BUN ($("$PIFIRE_BUN" --version 2>/dev/null))"
+	local repo="${1:-$PIFIRE_REPO_DIR}" manager candidate cached
+	PIFIRE_BUN=""
+	PIFIRE_BUN_VERSION=""
+	if ! manager="$(python3 -c 'import json, sys; print(json.load(sys.stdin)["packageManager"])' <"$repo/package.json" 2>>"$LOG")" ||
+		[[ ! "$manager" =~ ^bun@([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+		log " !! Expected packageManager: bun@X.Y.Z in $repo/package.json"
+		return 1
+	fi
+	PIFIRE_BUN_VERSION="${BASH_REMATCH[1]}"
+
+	if candidate="$(command -v bun)" && pifire_bun_matches "$candidate"; then
+		PIFIRE_BUN="$candidate"
+		log " + Using the bun already on PATH: $PIFIRE_BUN ($PIFIRE_BUN_VERSION)"
 		return 0
 	fi
 
-	if [[ -n "${BUN_INSTALL:-}" ]] && pifire_bun_works "$BUN_INSTALL/bin/bun"; then
+	if [[ -n "${BUN_INSTALL:-}" ]] && pifire_bun_matches "$BUN_INSTALL/bin/bun"; then
 		PIFIRE_BUN="$BUN_INSTALL/bin/bun"
 		pifire_put_bun_on_path
-		log " + Using the bun at \$BUN_INSTALL: $PIFIRE_BUN ($("$PIFIRE_BUN" --version 2>/dev/null))"
+		log " + Using the bun at \$BUN_INSTALL: $PIFIRE_BUN ($PIFIRE_BUN_VERSION)"
 		return 0
 	fi
 
-	local cached
-	cached="$(pifire_bun_dir "${1:-}")/bin/bun"
-	if pifire_bun_works "$cached"; then
+	cached="$(pifire_bun_dir "$repo")/bin/bun"
+	if pifire_bun_matches "$cached"; then
 		PIFIRE_BUN="$cached"
 		pifire_put_bun_on_path
-		log " + Using the downloaded bun in $(dirname "$(dirname "$cached")") ($("$PIFIRE_BUN" --version 2>/dev/null))"
+		log " + Using the downloaded bun at $cached ($PIFIRE_BUN_VERSION)"
 		return 0
 	fi
 
@@ -151,7 +163,7 @@ pifire_report_no_bun() {
 	local reason="$1"
 	local toolchain="$2"
 	log " !! $reason"
-	log " !! No bun was found on PATH or at $toolchain/bin/bun either."
+	log " !! No matching Bun was found on PATH, under BUN_INSTALL or at $toolchain/bin/bun."
 	log " !! Either give this machine network access to bun.sh, or install bun"
 	log " !! yourself and point at it -- put it on the PATH the PiFire service"
 	log " !! runs with, or set BUN_INSTALL=<dir> so \$BUN_INSTALL/bin/bun resolves."
@@ -159,9 +171,26 @@ pifire_report_no_bun() {
 	log " !! your login shell builds."
 }
 
+# Stage on the same filesystem so a failed download or version check never
+# replaces the previous binary. Keep the installer's shell edits out of HOME.
+pifire_download_bun() (
+	set -o pipefail
+	local toolchain="$1" stage
+	mkdir -p "$toolchain/bin" || return 1
+	stage="$(mktemp -d "$toolchain/.install.XXXXXXXX")" || return 1
+	trap 'rm -rf "$stage"' EXIT
+	mkdir "$stage/home" || return 1
+	curl -fsSL https://bun.sh/install |
+		env HOME="$stage/home" BUN_INSTALL="$stage" BUN_INSTALL_CACHE_DIR="$stage/cache" \
+			bash -s -- "bun-v$PIFIRE_BUN_VERSION" >>"$LOG" 2>&1 || return 1
+	pifire_bun_matches "$stage/bin/bun" || return 1
+	mv -fT "$stage/bin/bun" "$toolchain/bin/bun"
+)
+
 pifire_get_bun() {
 	local repo="${1:-$PIFIRE_REPO_DIR}"
 	pifire_locate_bun "$repo" && return 0
+	[[ -n "$PIFIRE_BUN_VERSION" ]] || return 1
 
 	# bun ships as a zip and its installer shells out to unzip. The fresh
 	# installers put it in the package list; the platform-neutral updater does
@@ -174,44 +203,14 @@ pifire_get_bun() {
 
 	local toolchain
 	toolchain="$(pifire_bun_dir "$repo")"
-	log " + Downloading bun into $toolchain (once; kept for later rebuilds)"
-	# Cleared first: locate_bun already rejected whatever is there, so it is a
-	# previous download that was interrupted or is broken, and unpacking on top
-	# of it would leave the two mixed.
-	rm -rf "$toolchain"
-	mkdir -p "$toolchain/home" || {
-		log " !! Could not create $toolchain."
-		return 1
-	}
-
-	# A HOME inside the toolchain, never the operator's.
-	#
-	# bun's installer runs with `set -u` and dereferences $HOME twice: to
-	# pretty-print the destination in its success message, and to find the shell
-	# rc files it appends a PATH line to. A service manager need not set HOME,
-	# and this runs under one -- so the download SUCCEEDED and the installer
-	# then died with "HOME: unbound variable" while tidying up, leaving us to
-	# report only that bun had not landed.
-	#
-	# Neither use is wanted. The install location is ours via BUN_INSTALL, and
-	# an rc file edited for a toolchain the operator never invokes directly is
-	# pure litter -- which is what passing the real HOME through did, on every
-	# machine that had one.
-	if ! curl -fsSL https://bun.sh/install |
-		env HOME="$toolchain/home" BUN_INSTALL="$toolchain" \
-			BUN_INSTALL_CACHE_DIR="$toolchain/cache" bash >>"$LOG" 2>&1; then
-		rm -rf "$toolchain"
-		pifire_report_no_bun "Could not download bun from https://bun.sh/install." "$toolchain"
-		return 1
-	fi
-	if ! pifire_bun_works "$toolchain/bin/bun"; then
-		rm -rf "$toolchain"
-		pifire_report_no_bun "The bun installer ran but left nothing runnable behind." "$toolchain"
+	log " + Downloading bun $PIFIRE_BUN_VERSION into $toolchain"
+	if ! pifire_download_bun "$toolchain"; then
+		pifire_report_no_bun "Could not install and verify bun $PIFIRE_BUN_VERSION from https://bun.sh/install." "$toolchain"
 		return 1
 	fi
 	PIFIRE_BUN="$toolchain/bin/bun"
 	pifire_put_bun_on_path
-	log " + bun ready ($("$PIFIRE_BUN" --version 2>/dev/null))"
+	log " + bun ready ($PIFIRE_BUN_VERSION)"
 }
 
 # pifire_build_web_ui [repo_dir]

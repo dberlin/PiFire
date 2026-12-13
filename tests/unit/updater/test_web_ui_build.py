@@ -51,9 +51,10 @@ def test_a_new_source_file_triggers_a_rebuild(repo):
     assert web_ui_needs_rebuild(repo) is True
 
 
-def test_a_changed_lockfile_triggers_a_rebuild(repo):
-    """Sources are not only .tsx: a dependency bump changes what gets bundled."""
-    write(os.path.join(repo, "web-react", "bun.lock"), mtime=3000)
+@pytest.mark.parametrize("filename", ["package.json", "bun.lock"])
+def test_a_changed_workspace_build_input_triggers_a_rebuild(repo, filename):
+    """The Bun version and the frozen dependency graph both live at the root."""
+    write(os.path.join(repo, filename), mtime=3000)
 
     assert web_ui_needs_rebuild(repo) is True
 

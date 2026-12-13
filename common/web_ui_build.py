@@ -70,8 +70,13 @@ def bundle_entry(repo_root):
 
 
 def newest_source_mtime(repo_root):
-    """The most recent mtime anywhere in the source dirs, outside SKIP_DIRS."""
+    """Include the workspace toolchain pin and lockfile as well as web sources."""
     newest = 0.0
+    for name in ("package.json", "bun.lock"):
+        try:
+            newest = max(newest, os.path.getmtime(os.path.join(repo_root, name)))
+        except FileNotFoundError:
+            continue
     for source_dir in source_dirs(repo_root):
         for root, dirs, files in os.walk(source_dir):
             dirs[:] = [d for d in dirs if d not in SKIP_DIRS]

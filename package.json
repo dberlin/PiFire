@@ -1,6 +1,7 @@
 {
   "name": "pifire",
   "private": true,
+  "packageManager": "bun@1.4.5",
   "workspaces": [
     "web-react",
     "packages/*",

@@ -17,20 +17,15 @@ to append to:
     bun was installed successfully to
     !! bun did not land at /tmp/pifire-bun-pOYiaP/bin/bun.
 
-Only explicit signals are honoured now -- a bun on PATH, or $BUN_INSTALL -- and
-what gets downloaded is kept in web-react/.bun-toolchain instead of a temp dir,
-so it is fetched once rather than per rebuild.
-
-By default nothing here touches the network: these drive pifire_locate_bun, the
-offline half, against fake executables in tmp_path. Calling pifire_get_bun
-instead fetches ~90MB on every miss -- which it did, once, before this note
-existed. The fetch path has its own tests at the bottom, behind
-PIFIRE_TEST_BUN_DOWNLOAD=1.
+A bun on PATH, under $BUN_INSTALL or in web-react/.bun-toolchain must match
+the workspace pin. Offline tests use local binaries and a local installer;
+real downloads are opt-in via PIFIRE_TEST_BUN_DOWNLOAD=1.
 """
 
+import json
 import os
-import re
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -39,6 +34,9 @@ LIB = os.path.join(
     "auto-install",
     "pifire-install-common.sh",
 )
+
+PACKAGE_JSON = Path(LIB).parents[1] / "package.json"
+BUN_VERSION = json.loads(PACKAGE_JSON.read_text())["packageManager"].removeprefix("bun@")
 
 #: A systemd service's default. Deliberately without any version manager's
 #: directory or a user's ~/.bun -- that absence is the whole subject.
@@ -63,9 +61,8 @@ def run_lib(script, extra_env=None):
     )
 
 
-def fake_bun(path, version="1.2.3"):
-    """An executable that answers --version, which is what pifire_bun_works
-    asks of a candidate."""
+def fake_bun(path, version=BUN_VERSION):
+    """An executable that answers the version probe."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as handle:
         handle.write(f"#!/bin/sh\necho {version}\n")
@@ -77,6 +74,7 @@ def fake_bun(path, version="1.2.3"):
 def repo(tmp_path):
     """A checkout, with the web-react directory the toolchain lives under."""
     (tmp_path / "web-react").mkdir()
+    (tmp_path / "package.json").write_bytes(PACKAGE_JSON.read_bytes())
     return tmp_path
 
 
@@ -215,6 +213,103 @@ def test_the_failure_report_names_both_ways_out(repo):
     assert "shim will not do" in out
 
 
+def test_stale_path_and_bun_install_yield_to_matching_cache(repo):
+    on_path = repo / "pathbin"
+    install = repo / "operator"
+    cached = repo / "web-react" / ".bun-toolchain" / "bin" / "bun"
+    fake_bun(on_path / "bun", "1.0.0")
+    fake_bun(install / "bin" / "bun", "99.0.0")
+    fake_bun(cached)
+
+    result = run_lib(
+        f'pifire_get_bun "{repo}" && command -v bun',
+        {"PATH": f"{on_path}:{SERVICE_PATH}", "BUN_INSTALL": str(install)},
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.splitlines()[-1] == str(cached)
+    assert "Downloading bun" not in result.stdout
+
+
+def _download_env(repo, installer):
+    """Serve a local installer in place of bun.sh, with no network access."""
+    tools = repo / "tools"
+    tools.mkdir()
+    curl = tools / "curl"
+    curl.write_text("#!/bin/sh\ncat <<'INSTALLER'\n" + installer + "\nINSTALLER\n")
+    curl.chmod(0o755)
+    return {"PATH": f"{tools}:{SERVICE_PATH}"}
+
+
+def test_build_upgrades_cached_bun_to_checkout_pin_without_changing_operator_bun(repo):
+    (repo / "package.json").write_text('{"packageManager": "bun@1.2.3"}')
+    web = repo / "web-react"
+    (web / "package.json").write_text("{}")
+    cached = web / ".bun-toolchain" / "bin" / "bun"
+    fake_bun(cached, "1.2.2")
+    operator = repo / "tools" / "bun"
+    env = _download_env(
+        repo,
+        """set -eu
+test "$1" = bun-v1.2.3
+mkdir -p "$BUN_INSTALL/bin"
+cat > "$BUN_INSTALL/bin/bun" <<'BUN'
+#!/bin/sh
+case "$*" in
+    --version) echo 1.2.3 ;;
+    "install --frozen-lockfile") touch installed ;;
+    "run build") test "$(bun --version)" = 1.2.3 && test -f installed && mkdir dist && touch dist/index.html ;;
+    *) exit 1 ;;
+esac
+BUN
+chmod +x "$BUN_INSTALL/bin/bun"
+""",
+    )
+    fake_bun(operator, "1.2.1")
+    original = operator.read_bytes()
+
+    result = run_lib(f'set -u; pifire_build_web_ui "{repo}"', env)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (web / "dist" / "index.html").is_file()
+    assert subprocess.check_output([cached, "--version"], text=True).strip() == "1.2.3"
+    assert operator.read_bytes() == original
+
+
+@pytest.mark.parametrize(
+    "installer",
+    [
+        "exit 23",
+        """mkdir -p "$BUN_INSTALL/bin"
+printf '#!/bin/sh\\necho 0.0.1\\n' > "$BUN_INSTALL/bin/bun"
+chmod +x "$BUN_INSTALL/bin/bun" """,
+    ],
+)
+def test_failed_or_wrong_version_download_preserves_previous_bun(repo, installer):
+    cached = repo / "web-react" / ".bun-toolchain" / "bin" / "bun"
+    fake_bun(cached, "1.0.0")
+    original = cached.read_bytes()
+
+    result = run_lib(f'pifire_get_bun "{repo}"', _download_env(repo, installer))
+
+    assert result.returncode != 0
+    assert cached.read_bytes() == original
+    assert not list(cached.parents[1].glob(".install.*"))
+
+
+@pytest.mark.parametrize("manifest", ["{}", '{"packageManager":"bun@latest"}', "not JSON"])
+def test_invalid_pin_stops_before_download_even_with_bun_available(repo, manifest):
+    (repo / "package.json").write_text(manifest)
+    env = _download_env(repo, f'touch "{repo}/downloaded"')
+    fake_bun(repo / "tools" / "bun")
+
+    result = run_lib(f'pifire_get_bun "{repo}"', env)
+
+    assert result.returncode != 0
+    assert "packageManager" in result.stdout
+    assert not (repo / "downloaded").exists()
+
+
 # ---------------------------------------------------------------------------
 # The fallback: no bun anywhere, fetch one and keep it.
 #
@@ -251,7 +346,7 @@ def test_download_survives_an_unset_home_and_lands_in_the_checkout(repo):
     assert out.get("RESOLVED") == str(repo / "web-react" / ".bun-toolchain" / "bin" / "bun"), (
         result.stdout + result.stderr
     )
-    assert re.match(r"^\d+\.\d+\.\d+", out.get("VERSION", "")), out
+    assert out.get("VERSION") == BUN_VERSION, out
     assert out.get("ONPATH") == out.get("RESOLVED"), out
 
 
@@ -296,9 +391,9 @@ def test_a_broken_cache_is_replaced_rather_than_unpacked_over(repo):
     os.makedirs(os.path.dirname(cached), exist_ok=True)
     cached.write_text("#!/bin/sh\nexit 1\n")
     os.chmod(cached, 0o755)
-    (toolchain / "junk").write_text("left over")
+    original_inode = cached.stat().st_ino
 
     result = run_lib(f'pifire_get_bun {repo!s} && echo "VERSION=$("$PIFIRE_BUN" --version)"')
 
-    assert re.search(r"VERSION=\d+\.\d+\.\d+", result.stdout), result.stdout + result.stderr
-    assert not (toolchain / "junk").exists()
+    assert f"VERSION={BUN_VERSION}" in result.stdout.splitlines(), result.stdout + result.stderr
+    assert cached.stat().st_ino != original_inode
