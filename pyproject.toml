@@ -5,7 +5,7 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
-    "apprise>=2.3.0",
+    "apprise>=2.4.0",
     "bleak>=3.1.0",
     "bluepy>=1.3.0",
     "flask>=3.1.3",
@@ -13,7 +13,7 @@ dependencies = [
     "flask-qrcode>=3.2.2",
     "flask-socketio>=5.7.2",
     "gunicorn>=27.0.1",
-    "hidapi>=0.15.0",
+    "hidapi>=0.16.0",
     # [ciso] pulls ciso8601 for fast timestamp parsing. The extra used to be
     # applied by each installer's own `uv pip install influxdb_client[ciso]`
     # line; it lives here now so there is one place that decides it.
@@ -40,10 +40,10 @@ dependencies = [
     # Runtime imports in controller/{grey_box,mpc_model,update_mpc}.py require
     # SciPy in every production venv, not only development/codegen environments.
     "scipy>=1.18.1",
-    "sqlite-utils>=4.2.2,<5",
+    "sqlite-utils>=4.3,<5",
     "thermoworks-cloud>=2.0.1",
     "uuid>=1.30",
-    "zeroconf>=0.154.0",
+    "zeroconf>=0.154.1",
     "adafruit-extended-bus>=1.0.2",
     "adafruit-circuitpython-emc2101>=1.2.15",
     "adafruit-circuitpython-busdevice>=5.2.17",
@@ -54,7 +54,7 @@ dependencies = [
     "gpiozero>=2.0.1.post3",
     "pygame-ce>=2.5.8",
     "pyside6>=6.12.1",
-    "easymcp2221>=1.8.4",
+    "easymcp2221>=1.8.5",
 ]
 
 # lgpio's legacy setup.py omits its real source-build requirements. SWIG 4.5
@@ -106,8 +106,8 @@ dev = [
     # worker serving code the checkout no longer has is a recurring source of
     # confusion. Dev only -- do not run this against a live cook.
     "watchfiles>=1.3.0",
-    "ruff>=0.17.6",
-    "pytest-xdist>=3.8.0",
+    "ruff>=0.17.7",
+    "pytest-xdist>=3.9.0",
 ]
 
 [tool.pytest.ini_options]
