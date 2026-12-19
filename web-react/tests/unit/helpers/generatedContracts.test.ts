@@ -4,7 +4,8 @@ import { extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "@rstest/core";
-import ts from "typescript";
+import * as ts from "typescript/ast";
+import { API, ModuleKind, ModuleResolutionKind } from "typescript/async";
 
 import { extractFrontendWebTransports } from "../../../scripts/extractWebTransports";
 
@@ -23,9 +24,7 @@ const LEGACY_MIRROR_NAMES: Record<string, true> = {
   UpdateEnvelope: true,
 };
 
-function exportedDeclarationNames(source: string, filename: string): string[] {
-  const kind = filename.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
-  const sourceFile = ts.createSourceFile(filename, source, ts.ScriptTarget.Latest, true, kind);
+function exportedDeclarationNames(sourceFile: ts.SourceFile): string[] {
   return sourceFile.statements.flatMap((statement) => {
     if (!ts.isInterfaceDeclaration(statement) && !ts.isTypeAliasDeclaration(statement)) return [];
     const exported = statement.modifiers?.some(
@@ -57,31 +56,28 @@ function generatedArtifacts(): Array<{ schema: string; typescript: string }> {
   }));
 }
 
-function generatedContractExports(filename: string): Set<string> {
-  const program = ts.createProgram([filename], {
-    module: ts.ModuleKind.ESNext,
-    moduleResolution: ts.ModuleResolutionKind.Bundler,
+async function generatedContractExports(filename: string): Promise<Set<string>> {
+  await using api = new API();
+  await using program = await api.createProgram([filename], {
+    module: ModuleKind.ESNext,
+    moduleResolution: ModuleResolutionKind.Bundler,
     noEmit: true,
     skipLibCheck: true,
     target: ts.ScriptTarget.ESNext,
   });
-  const source = program.getSourceFile(filename);
+  const source = await program.getSourceFile(filename);
   if (source === undefined) throw new Error(`Generated contract is absent: ${filename}`);
-  const moduleSymbol = program.getTypeChecker().getSymbolAtLocation(source);
+  const { checker } = program.getProject();
+  const moduleSymbol = await checker.getSymbolAtLocation(source);
   if (moduleSymbol === undefined)
     throw new Error(`Generated contract is not a module: ${filename}`);
-  return new Set(
-    program
-      .getTypeChecker()
-      .getExportsOfModule(moduleSymbol)
-      .map(({ name }) => name),
-  );
+  return new Set((await checker.getExportsOfModule(moduleSymbol)).map(({ name }) => name));
 }
 
 function memberNames(members: ts.NodeArray<ts.TypeElement>): Set<string> {
   const names = new Set<string>();
   for (const member of members) {
-    if (!ts.isPropertySignature(member) || member.name === undefined) continue;
+    if (!ts.isPropertySignatureDeclaration(member)) continue;
     if (ts.isIdentifier(member.name) || ts.isStringLiteral(member.name))
       names.add(member.name.text);
   }
@@ -104,7 +100,7 @@ function containsJsonCall(node: ts.Node): boolean {
       found = true;
       return;
     }
-    ts.forEachChild(child, visit);
+    child.forEachChild(visit);
   };
   visit(node);
   return found;
@@ -123,15 +119,18 @@ function pythonOwnedNames(): Set<string> {
   return names;
 }
 
-function residualMirrors(roots: readonly string[], ownedNames: ReadonlySet<string>): string[] {
+async function residualMirrors(
+  roots: readonly string[],
+  ownedNames: ReadonlySet<string>,
+): Promise<string[]> {
+  await using api = new API();
   const residuals = new Set<string>();
   const filesByRoot = roots.flatMap((root) =>
     filesBelow(root).map((filename) => ({ root, filename })),
   );
   for (const { root, filename } of filesByRoot) {
-    const source = readFileSync(filename, "utf8");
-    const kind = filename.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
-    const sourceFile = ts.createSourceFile(filename, source, ts.ScriptTarget.Latest, true, kind);
+    await using file = await api.createSourceFileFromFile(filename);
+    const { sourceFile } = file;
     const localDeclarations = new Set<string>();
     for (const statement of sourceFile.statements) {
       if (ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement)) {
@@ -172,63 +171,67 @@ function residualMirrors(roots: readonly string[], ownedNames: ReadonlySet<strin
       } else if (ts.isVariableDeclaration(node) && node.type && node.initializer) {
         inspectWireType(node.type, node.initializer);
       }
-      ts.forEachChild(node, visit);
+      node.forEachChild(visit);
     };
     visit(sourceFile);
   }
   return [...residuals].sort();
 }
 describe("generated web contract ownership", () => {
-  it("reports a renamed envelope mirror", () => {
+  it("reports a renamed envelope mirror", async () => {
     const root = mkdtempSync(join(tmpdir(), "pifire-contract-inventory-"));
     try {
       writeFileSync(
         join(root, "renamed.ts"),
         "interface TransportBody { result?: string; message?: string; data?: unknown }",
       );
-      expect(residualMirrors([root], pythonOwnedNames())).toEqual(["renamed.ts:TransportBody"]);
+      expect(await residualMirrors([root], pythonOwnedNames())).toEqual([
+        "renamed.ts:TransportBody",
+      ]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });
 
-  it("reports an inline envelope mirror at JSON consumption", () => {
+  it("reports an inline envelope mirror at JSON consumption", async () => {
     const root = mkdtempSync(join(tmpdir(), "pifire-contract-inventory-"));
     try {
       writeFileSync(
         join(root, "inline.ts"),
         "async function read(response: Response) { return (await response.json()) as { result?: string; message?: string; data?: unknown }; }",
       );
-      expect(residualMirrors([root], pythonOwnedNames())).toEqual(["inline.ts:<inline-envelope>"]);
+      expect(await residualMirrors([root], pythonOwnedNames())).toEqual([
+        "inline.ts:<inline-envelope>",
+      ]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });
 
-  it("reports a generated-name declaration when it is used as a JSON wire body", () => {
+  it("reports a generated-name declaration when it is used as a JSON wire body", async () => {
     const root = mkdtempSync(join(tmpdir(), "pifire-contract-inventory-"));
     try {
       writeFileSync(
         join(root, "wire.ts"),
         "interface AdminState { selected: boolean } async function read(response: Response) { return (await response.json()) as AdminState; }",
       );
-      expect(residualMirrors([root], pythonOwnedNames())).toEqual(["wire.ts:AdminState"]);
+      expect(await residualMirrors([root], pythonOwnedNames())).toEqual(["wire.ts:AdminState"]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });
 
-  it("allows a same-name frontend-local view type outside wire use", () => {
+  it("allows a same-name frontend-local view type outside wire use", async () => {
     const root = mkdtempSync(join(tmpdir(), "pifire-contract-inventory-"));
     try {
       writeFileSync(join(root, "local.ts"), "interface AdminState { selected: boolean }");
-      expect(residualMirrors([root], pythonOwnedNames())).toEqual([]);
+      expect(await residualMirrors([root], pythonOwnedNames())).toEqual([]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });
 
-  it("derives finite file-listing endpoints from the URL template and FileKind domain", () => {
+  it("derives finite file-listing endpoints from the URL template and FileKind domain", async () => {
     const root = mkdtempSync(join(tmpdir(), "pifire-transport-source-"));
     const files = join(root, "files");
     mkdirSync(files);
@@ -240,14 +243,12 @@ describe("generated web contract ownership", () => {
         filesApi,
         'import type { FileKind } from "./fileTypes"; async function fetchFileListing(kind: FileKind, baseUrl: string) { return fetch(`\u0024{baseUrl}/api/files/\u0024{kind}`); }',
       );
-      const listingNames = () =>
-        extractFrontendWebTransports(root)
-          .json.map((entry) => entry.name)
-          .sort();
-      expect(listingNames()).toEqual(["GET /api/files/cookfiles", "GET /api/files/recipes"]);
+      const listingNames = async () =>
+        (await extractFrontendWebTransports(root)).json.map((entry) => entry.name).sort();
+      expect(await listingNames()).toEqual(["GET /api/files/cookfiles", "GET /api/files/recipes"]);
 
       writeFileSync(fileTypes, 'export type FileKind = "cookfiles" | "recipes" | "snapshots";');
-      expect(listingNames()).toEqual([
+      expect(await listingNames()).toEqual([
         "GET /api/files/cookfiles",
         "GET /api/files/recipes",
         "GET /api/files/snapshots",
@@ -257,7 +258,7 @@ describe("generated web contract ownership", () => {
         filesApi,
         'import type { FileKind } from "./fileTypes"; async function fetchFileListing(kind: FileKind, baseUrl: string) { return fetch(`\u0024{baseUrl}/api/archive/\u0024{kind}`); }',
       );
-      expect(listingNames()).toEqual([
+      expect(await listingNames()).toEqual([
         "GET /api/archive/cookfiles",
         "GET /api/archive/recipes",
         "GET /api/archive/snapshots",
@@ -267,7 +268,7 @@ describe("generated web contract ownership", () => {
     }
   });
 
-  it("discovers mutation endpoints with encoded resource IDs", () => {
+  it("discovers mutation endpoints with encoded resource IDs", async () => {
     const root = mkdtempSync(join(tmpdir(), "pifire-transport-resource-"));
     try {
       writeFileSync(
@@ -277,23 +278,22 @@ describe("generated web contract ownership", () => {
           'function remove(baseUrl: string, id: string) { return fetch(`${baseUrl}/api/resources/${encodeURIComponent(id)}?confirm=true`, { method: "DELETE" }); }',
         ].join("\n"),
       );
-      expect(
-        extractFrontendWebTransports(root)
-          .json.map((entry) => entry.name)
-          .sort(),
-      ).toEqual(["DELETE /api/resources/<>", "PUT /api/resources/<>"]);
+      const { json } = await extractFrontendWebTransports(root);
+      expect(json.map((entry) => entry.name).sort()).toEqual([
+        "DELETE /api/resources/<>",
+        "PUT /api/resources/<>",
+      ]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });
 
-  it("exports each generated contract declaration from exactly one manifest artifact", () => {
+  it("exports each generated contract declaration from exactly one manifest artifact", async () => {
+    await using api = new API();
     const owners = new Map<string, string[]>();
     for (const artifact of generatedArtifacts()) {
-      const names = exportedDeclarationNames(
-        readFileSync(artifact.typescript, "utf8"),
-        artifact.typescript,
-      );
+      await using file = await api.createSourceFileFromFile(artifact.typescript);
+      const names = exportedDeclarationNames(file.sourceFile);
       for (const name of names) {
         const paths = owners.get(name) ?? [];
         paths.push(relative(WEB_ROOT, artifact.typescript));
@@ -307,13 +307,13 @@ describe("generated web contract ownership", () => {
     expect(duplicates).toEqual([]);
   });
 
-  it("does not export the retired manual MPC activation wire contracts", () => {
+  it("does not export the retired manual MPC activation wire contracts", async () => {
     const learning = generatedArtifacts().find(({ schema }) =>
       schema.endsWith("learning.schema.json"),
     );
     if (learning === undefined) throw new Error("Learning contract is absent from the manifest");
 
-    const exports = generatedContractExports(learning.typescript);
+    const exports = await generatedContractExports(learning.typescript);
     expect(exports.has("ModelActivationRequest")).toBe(false);
     expect(exports.has("ModelActivationAccepted")).toBe(false);
     expect(exports.has("ModelActivationAcknowledgement")).toBe(false);
@@ -368,8 +368,8 @@ describe("generated web contract ownership", () => {
     ).toContain('"null"');
   });
 
-  it("keeps migrated helpers free of Python-owned interface and type declarations", () => {
-    const residuals = residualMirrors(SCANNED_ROOTS, pythonOwnedNames());
+  it("keeps migrated helpers free of Python-owned interface and type declarations", async () => {
+    const residuals = await residualMirrors(SCANNED_ROOTS, pythonOwnedNames());
     expect(residuals).toEqual([]);
   });
 });

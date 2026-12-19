@@ -3,7 +3,8 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { compileFromFile } from "json-schema-to-typescript";
-import ts from "typescript";
+import * as ts from "typescript/ast";
+import { API } from "typescript/async";
 
 const SCHEMA_DIRECTORY = "schema/contracts";
 // The generated TypeScript is consumed by every client, so the exporter (both
@@ -53,14 +54,8 @@ async function ownedTypeScriptExports(schemaPath: string): Promise<Set<string>> 
   return new Set(configured);
 }
 
-function exposeOwnedDeclarations(generated: string, owned: ReadonlySet<string>): string {
-  const sourceFile = ts.createSourceFile(
-    "contracts.gen.ts",
-    generated,
-    ts.ScriptTarget.Latest,
-    true,
-    ts.ScriptKind.TS,
-  );
+function exposeOwnedDeclarations(sourceFile: ts.SourceFile, owned: ReadonlySet<string>): string {
+  const generated = sourceFile.text;
   const declarations = new Map<string, ts.InterfaceDeclaration | ts.TypeAliasDeclaration>();
   for (const statement of sourceFile.statements) {
     if (ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement)) {
@@ -90,9 +85,9 @@ function exposeOwnedDeclarations(generated: string, owned: ReadonlySet<string>):
           pending.push(dependency);
         }
       }
-      ts.forEachChild(node, visit);
+      node.forEachChild(visit);
     };
-    ts.forEachChild(declaration, visit);
+    declaration.forEachChild(visit);
   }
 
   const bannerEnd = generated.indexOf("\n\n") + 2;
@@ -221,7 +216,7 @@ export async function emitWebContracts(check: boolean): Promise<boolean> {
     ),
   );
   let stale = false;
-
+  await using api = new API();
   for (const [schema, output] of Object.entries(manifest)) {
     const schemaPath = resolveManifestPath(SCHEMA_DIRECTORY, "schema", schema);
     const outputPath = resolveManifestPath(
@@ -233,8 +228,9 @@ export async function emitWebContracts(check: boolean): Promise<boolean> {
       ? { ...COMPILER_OPTIONS, strictIndexSignatures: false }
       : COMPILER_OPTIONS;
     const compiled = await compileFromFile(schemaPath, compilerOptions);
+    await using file = await api.createSourceFile(outputPath, compiled);
     const generated = await formatGeneratedTypeScript(
-      exposeOwnedDeclarations(compiled, await ownedTypeScriptExports(schemaPath)),
+      exposeOwnedDeclarations(file.sourceFile, await ownedTypeScriptExports(schemaPath)),
       outputPath,
     );
 

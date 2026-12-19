@@ -1,0 +1,12 @@
+diff --git a/dist/jsdom~0.js b/dist/jsdom~0.js
+--- a/dist/jsdom~0.js
++++ b/dist/jsdom~0.js
+@@ -135,7 +135,7 @@
+ };
+ function installJSDOMObjectURL(window, context, resolvedPath, bundledBlobConvert) {
+     const implSymbol = Object.getOwnPropertySymbols(new window.Blob())[0];
+-    const nativeImplForWrapper = implSymbol ? void 0 : createRequire(resolvedPath)('jsdom/lib/generated/idl/utils').implForWrapper;
++    const nativeImplForWrapper = implSymbol ? void 0 : createRequire(resolvedPath)('jsdom/lib/generated/idl/webidl2js-api').implForWrapper;
+     const getImpl = implSymbol ? (blob)=>blob[implSymbol] : (blob)=>{
+         if (bundledBlobConvert) try {
+             return bundledBlobConvert(window, blob);

@@ -163,7 +163,7 @@ function health(
 }
 
 // No `exact: true` on getByRole: ByRoleOptions has no such member (it is a
-// ByText option) and typescript7 rejects it. A plain string `name` is already a
+// ByText option) and TypeScript rejects it. A plain string `name` is already a
 // full accessible-name match, so "Save" cannot pick up "Save probe
 // configuration", nor the reverse.
 const saveButton = () => screen.getByRole("button", { name: "Save probe configuration" });

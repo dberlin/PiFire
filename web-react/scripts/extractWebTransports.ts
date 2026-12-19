@@ -1,10 +1,11 @@
 /// <reference types="node" />
 
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync } from "node:fs";
 import { dirname, extname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import ts from "typescript";
+import * as ts from "typescript/ast";
+import { API } from "typescript/async";
 
 export interface ExtractedWebTransport {
   transport: "browser" | "http" | "socketio";
@@ -40,29 +41,24 @@ function propertyName(name: ts.PropertyName | ts.BindingName | undefined): strin
   return null;
 }
 
-export function extractFrontendWebTransports(root?: string): {
+export async function extractFrontendWebTransports(root?: string): Promise<{
   json: ExtractedWebTransport[];
   non_json: ExtractedWebTransport[];
-} {
+}> {
   const json = new Map<string, ExtractedWebTransport>();
   const nonJson = new Map<string, ExtractedWebTransport>();
   let hasBrowserFiles = false;
 
   const roots = root === undefined ? [HELPERS_ROOT, CORE_SOURCE_ROOT] : [root];
-  const sources = roots.flatMap((sourceRoot) =>
-    sourceFilesBelow(sourceRoot).map((filename) => {
-      const source = readFileSync(filename, "utf8");
-      const sourceFile = ts.createSourceFile(
-        filename,
-        source,
-        ts.ScriptTarget.Latest,
-        true,
-        filename.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
-      );
+  await using api = new API();
+  const sources = [];
+  for (const sourceRoot of roots) {
+    for (const filename of sourceFilesBelow(sourceRoot)) {
+      const { sourceFile } = await api.createSourceFileFromFile(filename);
       const relativeName = relative(sourceRoot, filename).replaceAll("\\", "/");
-      return { filename, relativeName, sourceFile };
-    }),
-  );
+      sources.push({ relativeName, sourceFile });
+    }
+  }
   const finiteTypeDomains = new Map<string, string[]>();
   for (const { sourceFile } of sources) {
     for (const statement of sourceFile.statements) {
@@ -114,7 +110,7 @@ export function extractFrontendWebTransports(root?: string): {
         declarations.push(node);
         variables.set(node.name.text, declarations);
         if (node.initializer) constants.set(node.name.text, node.initializer);
-      } else if (ts.isParameter(node) && ts.isIdentifier(node.name)) {
+      } else if (ts.isParameterDeclaration(node) && ts.isIdentifier(node.name)) {
         if (
           node.type?.getText(sourceFile) === "File" ||
           node.type?.getText(sourceFile) === "File[]"
@@ -122,7 +118,7 @@ export function extractFrontendWebTransports(root?: string): {
           hasBrowserFiles = true;
         }
       }
-      ts.forEachChild(node, indexBindings);
+      node.forEachChild(indexBindings);
     };
     indexBindings(sourceFile);
 
@@ -253,7 +249,7 @@ export function extractFrontendWebTransports(root?: string): {
       const value = unwrap(expression);
       if (!ts.isIdentifier(value)) return null;
       for (let current: ts.Node | undefined = value.parent; current; current = current.parent) {
-        if (!ts.isFunctionLike(current)) continue;
+        if (!ts.isSignatureDeclaration(current)) continue;
         const parameter = current.parameters.find(
           (candidate) => ts.isIdentifier(candidate.name) && candidate.name.text === value.text,
         );
@@ -415,7 +411,7 @@ export function extractFrontendWebTransports(root?: string): {
           }
         }
       }
-      ts.forEachChild(node, visit);
+      node.forEachChild(visit);
     };
     visit(sourceFile);
   }
@@ -440,5 +436,5 @@ export function extractFrontendWebTransports(root?: string): {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   if (!process.argv.includes("--json"))
     throw new Error("Usage: bun extractWebTransports.ts --json");
-  process.stdout.write(`${JSON.stringify(extractFrontendWebTransports(), null, 2)}\n`);
+  process.stdout.write(`${JSON.stringify(await extractFrontendWebTransports(), null, 2)}\n`);
 }

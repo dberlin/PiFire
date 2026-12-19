@@ -2,6 +2,9 @@
   "name": "pifire",
   "private": true,
   "packageManager": "bun@1.4.5",
+  "patchedDependencies": {
+    "@rstest/core@0.12.6": "patches/rstest-core-jsdom-31.3.patch"
+  },
   "workspaces": [
     "web-react",
     "packages/*",

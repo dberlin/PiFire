@@ -9,7 +9,7 @@
     "./*": "./src/*.ts"
   },
   "scripts": {
-    "typecheck": "node node_modules/typescript7/bin/tsc -b",
+    "typecheck": "tsc -b",
     "test": "rstest run"
   },
   "dependencies": {
@@ -17,6 +17,6 @@
   },
   "devDependencies": {
     "@rstest/core": "0.12.6",
-    "typescript7": "npm:typescript@7.0.2"
+    "typescript": "7.1.2"
   }
 }
