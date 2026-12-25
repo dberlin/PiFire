@@ -47,8 +47,19 @@ export function devicePortOptions(pm: ProbeMap): PortOption[] {
     if (d.module === "thermoworks_cloud") {
       const labels = d.config.channel_labels;
       if (labels && typeof labels === "object" && !Array.isArray(labels)) {
-        for (const [port, name] of Object.entries(labels)) {
-          if (typeof name !== "string" || !name) continue;
+        for (const [port, savedName] of Object.entries(labels)) {
+          if (typeof savedName !== "string" || !savedName) continue;
+          let name = savedName;
+          // Older scans saved no model metadata. Recognize RFX channel zero
+          // only alongside its four sensor ports (hex-encoded ASCII digits).
+          if (port.endsWith("_30") && savedName.endsWith(" — PROBE")) {
+            const prefix = port.slice(0, -1);
+            const device = savedName.slice(0, -"PROBE".length);
+            const channels = labels as Record<string, unknown>;
+            if ([1, 2, 3, 4].every((i) => channels[prefix + i] === `${device}Sensor ${i}`)) {
+              name = `${device}Coldest sensor`;
+            }
+          }
           opts.push({
             value: `${d.device}:${port}`,
             label: `${d.device} -> ${name}`,

@@ -67,6 +67,22 @@ def test_named_discovery_and_readings_share_one_api_request(monkeypatch):
                             {"id": "9", "number": 9, "label": "Sensor 9"},
                         ],
                     },
+                    {
+                        "id": "SN3",
+                        "label": "Blue",
+                        "model": "rfx meat",
+                        "channels": [
+                            {"id": "0", "number": 0, "type": "computed", "label": "PROBE"},
+                            {"id": "1", "number": 1, "type": "rfx meat sensor"},
+                            {"id": "2", "number": 2, "type": "rfx meat sensor", "label": "PROBE"},
+                        ],
+                    },
+                    {
+                        "id": "SN4",
+                        "label": "Red",
+                        "model": "rfx meat",
+                        "channels": [{"id": "0", "number": 0, "type": "computed", "label": "Brisket"}],
+                    },
                 ]
             }
 
@@ -91,6 +107,12 @@ def test_named_discovery_and_readings_share_one_api_request(monkeypatch):
         "TWC_534e32_39": "Pink — Sensor 9",
     }
     assert rows[1]["legacy_ports"] == {"TWC0": "TWC_534e32_31"}
+    assert rows[2]["channel_labels"] == {
+        "TWC_534e33_30": "Blue — Coldest sensor",
+        "TWC_534e33_31": "Blue — Sensor 1",
+        "TWC_534e33_32": "Blue — PROBE",
+    }
+    assert rows[3]["channel_labels"] == {"TWC_534e34_30": "Red — Brisket"}
 
 
 def test_one_poll_keeps_channels_separate_across_reordering_and_renames():

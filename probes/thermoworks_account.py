@@ -46,13 +46,16 @@ async def gather_readings(api_key):
         return await ThermoworksClient(session, api_key.strip(), _API_URL).get_devices()
 
 
-def _channel_name(channel):
-    if name := (channel.label or "").strip():
-        return name
-    number = channel.number or channel.id
+def _channel_name(device, channel):
+    name = (channel.label or "").strip()
     kind = (channel.type or "").strip()
     if kind.lower() == "computed":
-        return "Internal"
+        if (device.device_name or "").strip().lower() == "rfx meat" and name in ("", "PROBE"):
+            return "Coldest sensor"
+        return name or "Internal"
+    if name:
+        return name
+    number = channel.number or channel.id
     if kind.lower() == "rfx meat sensor":
         return f"Sensor {number}"
     return kind or f"Channel {number}"
@@ -66,7 +69,7 @@ async def discover(api_key):
         labels = {}
         legacy_ports = {}
         for port, channel in _channels(device):
-            labels[port] = f"{label} — {_channel_name(channel)}"
+            labels[port] = f"{label} — {_channel_name(device, channel)}"
             # Only old per-device settings used numbered TWC0..TWC7 ports.
             number = channel.number or channel.id
             if number.isdecimal() and 1 <= int(number) <= 8:

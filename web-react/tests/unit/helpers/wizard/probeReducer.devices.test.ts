@@ -85,6 +85,29 @@ it("offers the named account channels without adding any probes", () => {
   ]);
 });
 
+it("names a saved RFX summary without changing the port or other PROBE labels", () => {
+  const channel_labels = {
+    TWC_41_30: "Pink — PROBE",
+    TWC_41_31: "Pink — Sensor 1",
+    TWC_41_32: "Pink — Sensor 2",
+    TWC_41_33: "Pink — Sensor 3",
+    TWC_41_34: "Pink — Sensor 4",
+    TWC_42_30: "Other — PROBE",
+  };
+  const result = addDevice(empty(), { ...cloud, config: { ...cloud.config, channel_labels } });
+  if (!result.ok) throw new Error(result.error);
+  const options = devicePortOptions(result.probeMap);
+  expect(options[0]).toEqual({
+    value: "Wireless:TWC_41_30",
+    label: "Wireless -> Pink — Coldest sensor",
+    cloudName: "Pink — Coldest sensor",
+  });
+  expect(options.slice(1).map((option) => option.cloudName)).toEqual(
+    Object.values(channel_labels).slice(1),
+  );
+  expect(channel_labels.TWC_41_30).toBe("Pink — PROBE");
+});
+
 it("rejects a duplicate account even under another name or after a key edit", () => {
   const first = addDevice(empty(), cloud);
   if (!first.ok) throw new Error(first.error);
