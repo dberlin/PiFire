@@ -264,6 +264,10 @@ def _evt_pellet_low(ctx):
 
 
 def _evt_grill_error_01(ctx):
+    if ctx.get("temperature_trip") is not None:
+        reading, limit, units = ctx["temperature_trip"]
+        body = f"Grill measured {reading}{units} at a limit of {limit}{units}! Shutting down. {ctx['now']}"
+        return "Grill Error!", body, "pifire_error_alerts", {"value1": str(limit)}
     maxtemp = ctx["settings"]["safety"]["maxtemp"]
     body = (
         "Grill exceeded maximum temperature limit of "  # typo fix: "exceded" -> "exceeded"
@@ -392,7 +396,7 @@ def _event_logger(settings):
     )
 
 
-def send_notifications(notify_event, label="Probe", target=0):
+def send_notifications(notify_event, label="Probe", target=0, *, temperature_trip=None):
     """
     Build and send notification based on notify_event and write to log.
 
@@ -404,6 +408,7 @@ def send_notifications(notify_event, label="Probe", target=0):
     control = read_control()
     eventLogger = _event_logger(settings)
     ctx = _event_context(settings, control, label, target)
+    ctx["temperature_trip"] = temperature_trip
 
     builder = EVENTS.get(notify_event)
     if builder is not None:

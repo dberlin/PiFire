@@ -159,6 +159,7 @@ function makeCommand(): CommandClient {
     setMode: rs.fn(async () => OK),
     hold: rs.fn(async () => OK),
     setSmokePlus: rs.fn(async () => OK),
+    setSear: rs.fn(async () => OK),
     setPMode: rs.fn(async () => OK),
     prime: rs.fn(async () => OK),
     timerStart: rs.fn(async () => OK),
@@ -196,6 +197,20 @@ function renderDashboard(
     undefined,
   );
 }
+
+it("shows one nonblocking thermistor warning while searing", () => {
+  renderDashboard({
+    ...FIXTURE_DASH,
+    currentMode: "Hold",
+    sear: true,
+    searThermistorsOnly: true,
+    primaryProbe: { ...FIXTURE_DASH.primaryProbe, setTemp: 650 },
+  });
+  expect(screen.getByText(/Thermistors.*572°F.*650°F/)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Sear", pressed: true })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "Shutdown" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "Stop" })).toBeEnabled();
+});
 
 function dashboardProbeHealth(
   role: ThermocoupleHealthView["role"],

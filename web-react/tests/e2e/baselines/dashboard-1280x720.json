@@ -1892,7 +1892,7 @@
   ".pf-btn#0": {
     "x": 356,
     "y": 628,
-    "w": 102,
+    "w": 78,
     "h": 76,
     "fontSize": "25px",
     "fontWeight": "700",
@@ -1932,9 +1932,9 @@
     }
   },
   ".pf-btn#1": {
-    "x": 469,
+    "x": 445,
     "y": 628,
-    "w": 102,
+    "w": 78,
     "h": 76,
     "fontSize": "25px",
     "fontWeight": "700",
@@ -1974,9 +1974,9 @@
     }
   },
   ".pf-btn#2": {
-    "x": 583,
+    "x": 533,
     "y": 628,
-    "w": 102,
+    "w": 88,
     "h": 76,
     "fontSize": "25px",
     "fontWeight": "700",
@@ -2016,7 +2016,49 @@
     }
   },
   ".pf-btn#3": {
-    "x": 696,
+    "x": 632,
+    "y": 628,
+    "w": 78,
+    "h": 76,
+    "fontSize": "25px",
+    "fontWeight": "700",
+    "styles": {
+      "color": "rgb(232, 223, 209)",
+      "background-color": "rgb(28, 23, 18)",
+      "background-image": "none",
+      "border-top-width": "2px",
+      "border-top-color": "rgba(255, 255, 255, 0.14)",
+      "border-top-style": "solid",
+      "border-top-left-radius": "16px",
+      "box-shadow": "none",
+      "opacity": "1",
+      "font-family": "Barlow",
+      "line-height": "37.5px",
+      "letter-spacing": "0.5px",
+      "text-transform": "none",
+      "text-align": "center",
+      "padding-top": "0px",
+      "padding-right": "0px",
+      "padding-bottom": "0px",
+      "padding-left": "0px",
+      "margin-top": "0px",
+      "margin-right": "0px",
+      "margin-bottom": "0px",
+      "margin-left": "0px",
+      "display": "flex",
+      "flex-direction": "row",
+      "flex-wrap": "nowrap",
+      "gap": "normal",
+      "justify-content": "center",
+      "align-items": "center",
+      "position": "static",
+      "z-index": "auto",
+      "overflow": "visible",
+      "transform": "none"
+    }
+  },
+  ".pf-btn#4": {
+    "x": 721,
     "y": 628,
     "w": 113,
     "h": 76,
@@ -2057,10 +2099,10 @@
       "transform": "none"
     }
   },
-  ".pf-btn#4": {
-    "x": 820,
+  ".pf-btn#5": {
+    "x": 845,
     "y": 628,
-    "w": 102,
+    "w": 78,
     "h": 76,
     "fontSize": "25px",
     "fontWeight": "700",

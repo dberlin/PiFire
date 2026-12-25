@@ -355,7 +355,7 @@ _API_GET_ACTIONS = {
 def _api_post_settings(settings, request_json):
     try:
         settings = apply_settings_delta(settings, request_json)
-        write_settings(settings)
+        write_settings(settings, origin="api")
         return jsonify(
             {
                 "settings": "success",  # Keeping for compatibility
@@ -815,6 +815,9 @@ def api_page(action=None, arg0=None, arg1=None, arg2=None, arg3=None):
     #  polls it over GET, and narrowing `set`/`sys` is a separate decision.
     if action == "cmd" and request.method != "POST":
         return jsonify({"Error": "Method Not Allowed. /api/cmd/* requires POST."}), 405
+
+    if action == "set" and arg0 == "sear" and request.method != "POST":
+        return jsonify(api_response("ERROR", "Use POST /api/set/sear/<enabled>.")), 405
 
     if action == "set" and arg0 == "mpc_calibration":
         return jsonify(api_response("ERROR", "Use POST /api/set_mpc_calibration with a JSON command body.")), 400

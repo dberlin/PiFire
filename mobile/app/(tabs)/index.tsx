@@ -132,6 +132,11 @@ export default function Dashboard() {
         </Text>
       </View>
 
+      {view.searWarning && (
+        <Text accessibilityLiveRegion="polite" style={styles.searWarning}>
+          {view.searWarning}
+        </Text>
+      )}
       <ControlRow dash={live} command={command} disabled={disabled} accent={prefs.accent} />
     </ScrollView>
   );
@@ -142,6 +147,11 @@ export default function Dashboard() {
 const SCREEN_PADDING = 16;
 
 const styles = StyleSheet.create({
+  searWarning: {
+    color: CSS_VAR_COLOR["var(--warn)"],
+    fontSize: 15,
+    fontWeight: "600",
+  },
   container: {
     flex: 1,
   },

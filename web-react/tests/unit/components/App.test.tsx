@@ -70,6 +70,7 @@ const command = {
   setMode: rs.fn(),
   hold: rs.fn(),
   setSmokePlus: rs.fn(),
+  setSear: rs.fn(),
   setPMode: rs.fn(),
   prime: rs.fn(),
   timerStart: rs.fn(),

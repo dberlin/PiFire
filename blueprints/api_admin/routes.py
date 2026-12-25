@@ -214,6 +214,7 @@ def admin_factory_reset():
     notify_entries = control.pop("notify_data")
     control.pop("timer")
     control.pop("cook_id")
+    control.pop("sear")  # flush_control already cleared this Hold-only override.
     enqueue_control_delta(
         control_delta(
             set_values=control,
@@ -260,9 +261,9 @@ def admin_settings():
     body = payload.model_dump(mode="json", by_alias=True)
     settings = read_settings()
     settings["globals"].update(body)
-    write_settings(settings)
+    flags = ("settings_update",) if "debug_mode" in body else ()
+    write_settings(settings, flags=flags, origin="api-admin")
     if "debug_mode" in body:
-        enqueue_control_delta(control_delta(set_values={"settings_update": True}), origin="api-admin")
         write_log(f"Debug Mode {'Enabled' if body['debug_mode'] else 'Disabled'}.")
     return jsonify(api_response("OK", None, dump_wire(AdminSettingsUpdate, body))), 200
 

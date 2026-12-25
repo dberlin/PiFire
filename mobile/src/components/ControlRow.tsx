@@ -140,6 +140,8 @@ export function ControlRow({ dash, command, disabled, accent = "ember" }: Contro
         return (
           <Pressable
             key={button.label}
+            accessibilityRole={button.pressed === undefined ? "button" : "switch"}
+            accessibilityState={{ checked: button.pressed, disabled: isDisabled }}
             disabled={isDisabled}
             onPress={() => onPress(button)}
             style={[

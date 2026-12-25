@@ -403,6 +403,20 @@ class MpcPairFactory:
             kf_factory=self._kf_factory,
         )
 
+    def _frame_observer(
+        self,
+        native: GreyBoxMPCConfig,
+        descriptor: GreyControlPairDescriptor | None,
+        period_s: int,
+    ) -> tuple[MpcEstimator, MpcConfig]:
+        """Use the challenger's tuning, including any restored estimator settings."""
+        if descriptor is None:
+            settings = self._settings_from_native(native, self._base_configuration["estimator"])
+        else:
+            settings = self._settings_from_descriptor(descriptor, native, descriptor.estimator_kind)
+        settings["control_period"] = period_s
+        return MpcCore.build_estimator(settings, native.delay_states), settings
+
     def build_solver(self, native: GreyBoxMPCConfig) -> MpcSolver:
         return MpcCore.build_solver(native) if self._solver_factory is None else self._solver_factory(native)
 

@@ -50,6 +50,7 @@ from common.model_evidence import (
     ForecastOriginEvidence,
     ModelEvidenceRecord,
 )
+from common.mpc_learning import MPC_FORECAST_HORIZONS, MPC_OBSERVATION_FRAME_S
 from common.persistence.learning_trajectory import FitCorpusEmptyError, FitCorpusSnapshot
 from common.persistence.model_challenger import (
     ModelChallengerConflictError,
@@ -98,6 +99,7 @@ from controller.mpc_config import (
     MpcConfig,
     warn_about_model,
 )
+from controller.mpc_core import MpcEstimator
 from controller.mpc_factory import MpcPairFactory, OwnedMpcPair
 from controller.mpc_model import MODEL_SCHEMA
 from controller.runtime.context import EVENT_LOG_NAME
@@ -152,6 +154,21 @@ class _FitCorpusRepository(Protocol):
 class _ProcessLearningBinding:
     learning: GreyLearningOrchestrator
     lease: int
+
+
+@dataclass(frozen=True, slots=True)
+class _ShadowEstimate:
+    candidate: CandidatePair
+    identity: LiveLearningIdentity
+    estimator: MpcEstimator
+    config: MpcConfig
+
+
+@dataclass(frozen=True, slots=True)
+class _LoadAnchor:
+    identity: tuple[str, str | None, int]
+    sequence: int
+    end_ms: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -415,6 +432,11 @@ class GreyLearningRuntime:
         self._learning_pending_origin: CandidateOrigin | None = None
         self._learning_pending_fit_transition: FitRequest | None = None
         self._learning_candidate_pair: CandidatePair | None = None
+        self._shadow: _ShadowEstimate | None = None
+        # Keep the shortest forecast horizon of actual fuel even while fitting.
+        # The first long forecast must not repeat a single on/off pulse for 10 min.
+        self._forecast_loads: deque[float] = deque(maxlen=MPC_FORECAST_HORIZONS[0].observation_frames)
+        self._load_anchor: _LoadAnchor | None = None
         self._learning_pending_evaluation: ModelEvaluationPayload | None = None
         self._learning_pending_confidence_accepted: bool | None = None
         self._learning_session_id = "runtime"
@@ -651,11 +673,11 @@ class GreyLearningRuntime:
         )
 
     @staticmethod
-    def _forecast_from_adapter(adapter, origin):
+    def _forecast_from_adapter(adapter, origin, projected_load):
         prediction_steps = origin.prediction_steps
         frame = origin.frame
         predicted = adapter.forecast(
-            np.full(prediction_steps, frame.realized_q, dtype=np.float64),
+            np.full(prediction_steps, projected_load, dtype=np.float64),
             np.full(prediction_steps, frame.ambient_c, dtype=np.float64),
         )
         return float(predicted[-1])
@@ -675,25 +697,76 @@ class GreyLearningRuntime:
         with self._learning_lock:
             return self._learning_candidate_pair
 
-    def _register_learning_forecasts(self, observation):
-        pair = self._current_learning_candidate_pair()
-        if pair is None or self._learning is None:
+    def _register_learning_forecasts(self, observation: FrameObservation):
+        start_ms = round(observation.frame_start_s * 1_000)
+        end_ms = round(observation.frame_end_s * 1_000)
+        if end_ms - start_ms != MPC_OBSERVATION_FRAME_S * 1_000:
+            self._shadow = None
+            self._forecast_loads.clear()
             return ()
-        pair.estimator.update(observation.realized_q, observation.temp_c)
+
+        sequence = observation.observation_sequence
+        identity = self._learning_session_id, self._learning_cook_id, observation.role_generation
+        anchor = self._load_anchor
+        if anchor is None or anchor.identity != identity:
+            self._forecast_loads.clear()
+            self._shadow = None
+        elif sequence <= anchor.sequence or start_ms < anchor.end_ms:
+            return ()
+        elif sequence != anchor.sequence + 1 or start_ms != anchor.end_ms:
+            self._forecast_loads.clear()
+            self._shadow = None
+        self._forecast_loads.append(observation.realized_q)
+        self._load_anchor = _LoadAnchor(identity, sequence, end_ms)
+
+        pair = self._current_learning_candidate_pair()
+        learning = self._learning
+        if pair is None or learning is None:
+            self._shadow = None
+            return ()
+        with learning._candidate_lock:
+            prepared = learning.prepared
+            if (
+                prepared is None
+                or prepared.candidate_pair is not pair
+                or (learning.handoff is not None and not learning.handoff.blockers)
+            ):
+                self._shadow = None
+                return ()
+            return self._project_pair(learning, prepared, pair, observation)
+
+    def _project_pair(self, learning, prepared, pair, observation):
+        shadow = self._shadow
+        if shadow is None or shadow.candidate is not pair or shadow.identity != learning.identity:
+            # Activation owns the control-period estimator and seeds it from the
+            # trajectory. The shadow sees only frame endpoints, so give it its
+            # own discretization and anchor the first reading without advancing.
+            durable = self._challenger_state
+            descriptor = (
+                durable.candidate
+                if durable is not None and durable.fit_lineage.request_id == prepared.candidate.request.request_id
+                else None
+            )
+            estimator, config = self._pair_factory._frame_observer(
+                pair.controller.config, descriptor, MPC_OBSERVATION_FRAME_S
+            )
+            estimator.reset(observation.realized_q, observation.temp_c)
+            shadow = _ShadowEstimate(pair, learning.identity, estimator, config)
+            self._shadow = shadow
+        else:
+            shadow.estimator.update(observation.realized_q, observation.temp_c)
+
         incumbent = GreyBoxPredictionAdapter.from_estimator(
             self._active_components().estimator, config=self._configuration()
         )
-        candidate_config = dict(self._configuration())
-        for name in ("C_c", "h_amb", "T_amb", "theta", "K_Q", "sigma"):
-            candidate_config[name] = getattr(pair.controller.config, name)
-        challenger = GreyBoxPredictionAdapter.from_estimator(
-            pair.estimator,
-            config=candidate_config,
-        )
-        return self._learning.register_causal_forecasts(
+        challenger = GreyBoxPredictionAdapter.from_estimator(shadow.estimator, config=shadow.config)
+        # Freeze a single causal assumption for both models. Observation,
+        # phase, actuator evidence and estimator corrections remain unsmoothed.
+        projected_load = math.fsum(self._forecast_loads) / len(self._forecast_loads)
+        return learning.register_causal_forecasts(
             observation,
-            incumbent_predict=lambda origin: self._forecast_from_adapter(incumbent, origin),
-            challenger_predict=lambda origin: self._forecast_from_adapter(challenger, origin),
+            incumbent_predict=lambda origin: self._forecast_from_adapter(incumbent, origin, projected_load),
+            challenger_predict=lambda origin: self._forecast_from_adapter(challenger, origin, projected_load),
         )
 
     def observe_frame(self, observation):
@@ -716,6 +789,11 @@ class GreyLearningRuntime:
             )
             if result.history.accepted and not operator_frame:
                 self._register_learning_forecasts(observation)
+            else:
+                # Discard the signal, not the watermark. A replay of the last
+                # registered origin must not re-enter the pending evaluator.
+                self._shadow = None
+                self._forecast_loads.clear()
         request = getattr(result, "request", None)
         with self._learning_lock:
             if learning is self._learning and isinstance(request, FitRequest):
@@ -1475,6 +1553,7 @@ class GreyLearningRuntime:
         self,
         learning: GreyLearningOrchestrator,
         preparation: CandidatePreparation,
+        candidate: GreyControlPairDescriptor,
     ) -> ModelChallengerState:
         """Build inert restore authority without mutating the durable singleton."""
 
@@ -1482,7 +1561,6 @@ class GreyLearningRuntime:
         if request.origin is not CandidateOrigin.PASSIVE_ONLINE:
             raise ValueError("restore revalidation must remain passive online")
         incumbent = self._active_pair().descriptor
-        candidate = self._prepared_candidate_descriptor(preparation)
         lineage = ModelFitLineage(
             request_id=request.request_id,
             parent_incumbent_digest=incumbent.model_digest,
@@ -3321,6 +3399,7 @@ class GreyLearningRuntime:
             durable = self._restore_revalidation_challenger_state(
                 learning,
                 preparation,
+                candidate_descriptor,
             )
             with self._learning_lock:
                 self._challenger_state = durable

@@ -1,0 +1,180 @@
+"""The shadow observer sees completed frames, not intervening control samples."""
+
+from dataclasses import replace
+from typing import cast
+
+import numpy as np
+import pytest
+
+from common.mpc_learning import MPC_OBSERVATION_FRAME_S
+from controller.grey_box import GreyBoxPredictionAdapter
+from controller.model_learning.grey_runtime import GreyLearningProcessOwner
+from controller.mpc_model import GreyBoxEKF, GreyBoxKF
+from controller.runtime.model_fitting import CandidatePair, GreyFitWorker
+from tests.unit.mpc._grey_learning_runtime_helpers import (
+    _CorpusWorker,
+    _frame,
+    _harness,
+    _operator_candidate,
+)
+
+
+@pytest.fixture(params=("ekf", "kf"))
+def shadow(request):
+    owner = GreyLearningProcessOwner()
+    harness = _harness(
+        learning_enabled=True,
+        process_owner=owner,
+        fit_worker_factory=cast(type[GreyFitWorker], _CorpusWorker),
+        estimator_factory=None,
+        estimator_kind=request.param,
+        base_configuration={"estimator": request.param},
+    )
+    try:
+        harness.runtime.bind_learning_identity("session", "first", 0)
+        preparation, _, components = _operator_candidate(harness)
+        candidate = CandidatePair(harness.factory.build_estimator(components.controller.config), components.controller)
+        learning = owner.learning
+        assert learning is not None
+        learning.restore_persisted_challenger(
+            replace(preparation, candidate_pair=candidate), evaluation_epoch=0, consecutive_wins=0
+        )
+        yield harness, learning, candidate
+    finally:
+        harness.runtime.close()
+        harness.activation.close()
+        owner.close()
+
+
+def _forecast(learning, sequence):
+    return next(
+        origin.challenger_prediction_c
+        for origin in learning.pending_origins
+        if origin.origin_sequence == sequence and origin.horizon_seconds == 100
+    )
+
+
+def _reference(harness, candidate, frames):
+    """One correction per observed endpoint, followed by four 25-second projections."""
+    model = candidate.controller.config
+    settings = harness.active.core.config
+    params = {
+        "C_c": model.C_c,
+        "h_amb": model.h_amb,
+        "T_amb": model.T_amb,
+        "theta": model.theta,
+        "n_delay": model.delay_states,
+        "K_Q": model.K_Q,
+    }
+    kwargs = dict(
+        **params,
+        t_step=MPC_OBSERVATION_FRAME_S,
+        q_temp=settings["est_q_temp"],
+        q_dist=settings["est_q_dist"],
+        r_meas=settings["est_r_meas"],
+    )
+    observer = GreyBoxEKF(sigma=model.sigma, **kwargs) if settings["estimator"] == "ekf" else GreyBoxKF(**kwargs)
+    for frame in frames:
+        observer.update(frame.realized_q, frame.temp_c)
+    adapter = GreyBoxPredictionAdapter.from_estimator(
+        observer, config={**params, "sigma": model.sigma, "control_period": MPC_OBSERVATION_FRAME_S}
+    )
+    projected_q = float(np.mean([frame.realized_q for frame in frames[-5:]]))
+    return adapter.forecast(np.full(4, projected_q), np.full(4, frames[-1].ambient_c))[-1]
+
+
+def test_first_long_forecast_uses_prior_observed_pulses_but_not_future_fuel(shadow, monkeypatch):
+    harness, learning, _ = shadow
+    runtime = harness.runtime
+    active = harness.active.estimator
+    active.update(0.25, 100.0)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(runtime, "_current_learning_candidate_pair", lambda: None)
+        for sequence, duty in enumerate((1.0, 0.25, 0.0, 0.5, 0.25)):
+            runtime.observe_frame(replace(_frame(sequence), realized_q=duty))
+
+    runtime.observe_frame(replace(_frame(5), realized_q=0.0))
+    origin = next(o for o in learning.pending_origins if o.horizon_seconds == 600)
+    # Five contiguous frames, including the zero at the origin, averaged
+    # 20% load. The oldest full-power frame has already fallen out.
+    adapter = GreyBoxPredictionAdapter.from_estimator(active, config=harness.active.core.config)
+    expected = adapter.forecast(np.full(24, 0.2), np.full(24, 20.0))[-1]
+    assert origin.incumbent_prediction_c == pytest.approx(expected)
+    assert origin.phase == "coasting"
+    runtime.observe_frame(replace(_frame(6), realized_q=1.0))
+    assert origin.incumbent_prediction_c == pytest.approx(expected)
+
+
+def test_shadow_integrates_realized_load_for_elapsed_frames_without_touching_transfer_pair(shadow):
+    harness, learning, candidate = shadow
+    active = harness.active.estimator
+    active.update(0.3, 112.0)
+    initial_active = active.x.copy()
+    initial_candidate = candidate.estimator.x.copy()
+    frames = (
+        replace(_frame(0), realized_q=0.1, temp_c=110.0),
+        replace(_frame(1), realized_q=0.8, temp_c=108.5),
+        replace(_frame(2), realized_q=0.8, temp_c=107.0),
+    )
+    for index, frame in enumerate(frames):
+        harness.runtime.observe_frame(frame)
+        assert _forecast(learning, index) == pytest.approx(_reference(harness, candidate, frames[: index + 1]))
+        if index == 1:
+            # A changed input propagates for 20 seconds, not one control tick.
+            assert harness.runtime._shadow.estimator.x[0] == pytest.approx(0.7535, abs=1e-4)
+    np.testing.assert_array_equal(active.x, initial_active)
+    np.testing.assert_array_equal(candidate.estimator.x, initial_candidate)
+    assert harness.active.core.config["control_period"] == 5.0
+    # The estimator adopted by activation must still advance at its original cadence.
+    candidate.estimator.reset(0.1, 110.0)
+    candidate.estimator.update(0.8, 108.5)
+    assert candidate.estimator.x[0] == pytest.approx(0.444646, abs=1e-5)
+
+
+@pytest.mark.parametrize(
+    "interruption",
+    [None, {"stale": True}, {"role_generation": 1}, {"calibration_stage": "low"}, {"frame_end_s": 39.0}],
+)
+def test_unknown_interval_breaks_shadow_history_without_creating_an_origin(shadow, interruption):
+    harness, learning, candidate = shadow
+    harness.runtime.observe_frame(replace(_frame(0), realized_q=0.1, temp_c=110.0))
+    if interruption is not None:
+        harness.runtime.observe_frame(replace(_frame(1), **interruption))
+    assert all(origin.origin_sequence == 0 for origin in learning.pending_origins)
+    restart = replace(_frame(2), realized_q=0.8, temp_c=107.0)
+    harness.runtime.observe_frame(restart)
+    assert _forecast(learning, 2) == pytest.approx(_reference(harness, candidate, [restart]))
+
+
+def test_repeated_endpoint_does_not_advance_the_estimator_or_replace_an_origin(shadow):
+    harness, learning, candidate = shadow
+    first = replace(_frame(0), realized_q=0.8, temp_c=110.0)
+    second = replace(_frame(1), realized_q=0.8, temp_c=108.5)
+    harness.runtime.observe_frame(first)
+    harness.runtime.observe_frame(replace(first, realized_q=0.1, temp_c=92.0))
+    harness.runtime.observe_frame(second)
+    assert _forecast(learning, 0) == pytest.approx(_reference(harness, candidate, [first]))
+    assert _forecast(learning, 1) == pytest.approx(_reference(harness, candidate, [first, second]))
+
+
+@pytest.mark.parametrize("invalid", [{"stale": True}, {"frame_end_s": 19.0}])
+def test_rejected_duplicate_cannot_reopen_a_registered_origin(shadow, invalid):
+    harness, learning, candidate = shadow
+    frame = replace(_frame(0), realized_q=0.1, temp_c=100.0)
+    harness.runtime.observe_frame(frame)
+    original = learning.pending_origins
+    harness.runtime.observe_frame(replace(frame, **invalid))
+    harness.runtime.observe_frame(frame)
+    assert learning.pending_origins == original
+    restart = replace(_frame(1), realized_q=0.9, temp_c=101.0)
+    harness.runtime.observe_frame(restart)
+    assert _forecast(learning, 1) == pytest.approx(_reference(harness, candidate, [restart]))
+
+
+def test_retained_candidate_starts_from_current_cook_even_when_frame_clocks_join(shadow):
+    harness, learning, candidate = shadow
+    harness.runtime.observe_frame(replace(_frame(0), realized_q=0.1, temp_c=110.0))
+    harness.runtime.bind_learning_identity("session", "next", 0)
+    restart = replace(_frame(1), realized_q=0.8, temp_c=107.0)
+    harness.runtime.observe_frame(restart)
+    assert _forecast(learning, 1) == pytest.approx(_reference(harness, candidate, [restart]))

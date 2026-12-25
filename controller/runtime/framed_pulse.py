@@ -294,11 +294,13 @@ class FramedPulseRuntime:
         *,
         sample: FramedPulseSample,
         prior_output_source: OutputSource | None = OutputSource.CONTROLLER,
+        manual_duty: float | None = None,
     ) -> FramedPulseResult:
         scheduler, controller, previous = self._configured()
         observations = self._resolve_pending_observation(sample, now=now)
         previous_revision = previous.result_revision
-        decision = scheduler.advance(controller.pulse_requested_duty, now, actual_auger_on)
+        duty = controller.pulse_requested_duty if manual_duty is None else manual_duty
+        decision = scheduler.advance(duty, now, actual_auger_on)
         delivered_delta_s = self._record_delivery(decision.delivered_on_s)
         completions = tuple(
             self._complete_frame(
@@ -316,7 +318,7 @@ class FramedPulseRuntime:
             for frame in decision.completed_frames
         )
         if decision.reason in (PulseReason.FRAME_STARTED, PulseReason.FRAME_SKIPPED, PulseReason.RESET):
-            self._frame = self._latch_frame(sample.role_generation)
+            self._frame = self._latch_frame(sample.role_generation, manual_duty=manual_duty)
             self._frame_wall_start_ms = self._wall_clock_ms()
         current = self._frame
         assert current is not None
@@ -527,7 +529,7 @@ class FramedPulseRuntime:
         controller.pulse_metrics_delivered_on_s = delivered_on_s
         return delta_ms / 1_000
 
-    def _latch_frame(self, role_generation: int) -> _LatchedFrame:
+    def _latch_frame(self, role_generation: int, *, manual_duty: float | None = None) -> _LatchedFrame:
         if self._controller is None:
             raise RuntimeError("framed pulse runtime is not configured")
         controller = self._controller
@@ -564,6 +566,24 @@ class FramedPulseRuntime:
             calibration_completed_stages=controller.pulse_calibration_completed_stages,
             role_generation=role_generation,
         )
+        if manual_duty is not None:
+            # A physical override has no solver allocation or calibration evidence.
+            frame = replace(
+                frame,
+                output_source=OutputSource.MANUAL_OVERRIDE,
+                requested_auger_duty=manual_duty,
+                requested_fan_duty=None,
+                combustion_load=None,
+                baseline_combustion_load=normalized_load_from_auger_duty(manual_duty, u_max=frame.maximum_duty),
+                baseline_allocation=None,
+                combined_allocation=None,
+                allocation_result_revision=None,
+                allocation_clamp_reasons=(),
+                calibration_probe_load=0.0,
+                calibration_stage=None,
+                calibration_completed_stages=(),
+                calibration_status="inactive",
+            )
         self._mirror_frame(frame)
         return frame
 
@@ -808,7 +828,7 @@ class FramedPulseRuntime:
         duration_ms = end_ms - start_ms
         source = self._observation_source(frame, inhibit, latched)
         lid_open = inhibit is InhibitReason.LID_OPEN or frame.reset_reason is PulseResetReason.LID
-        manual_override = inhibit is InhibitReason.MANUAL_OVERRIDE or frame.reset_reason is PulseResetReason.MANUAL
+        manual_override = source == OutputSource.MANUAL_OVERRIDE.value
         safety_inhibited = inhibit is InhibitReason.SAFETY or frame.reset_reason is PulseResetReason.SAFETY
         stale = latched.stale_command or inhibit is InhibitReason.STALE_COMMAND
         reset = frame.reset_reason is not None
@@ -909,7 +929,11 @@ class FramedPulseRuntime:
         inhibit: InhibitReason,
         latched: _LatchedFrame,
     ) -> str:
-        if inhibit is InhibitReason.MANUAL_OVERRIDE or frame.reset_reason is PulseResetReason.MANUAL:
+        if (
+            inhibit is InhibitReason.MANUAL_OVERRIDE
+            or frame.reset_reason is PulseResetReason.MANUAL
+            or latched.output_source is OutputSource.MANUAL_OVERRIDE
+        ):
             return OutputSource.MANUAL_OVERRIDE.value
         if inhibit is InhibitReason.LID_OPEN or frame.reset_reason is PulseResetReason.LID:
             return OutputSource.LID_OPEN.value

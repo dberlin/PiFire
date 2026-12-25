@@ -699,6 +699,11 @@
 }
 
 /* ---- control row ---- */
+.pf-dash-sear-warning {
+  color: var(--warn);
+  font: 600 15px / 1.25 "Barlow";
+  text-align: center;
+}
 .pf-dash-controls {
   display: grid;
   grid-auto-flow: column;
@@ -1201,6 +1206,9 @@ button.pf-dash-pill {
      temperature and the Stop button, not the probe list. */
   .pf-dash-centercol {
     order: 1;
+    /* On a phone the column stacks, so the tablet floor would push Stop
+       beyond the viewport once body padding leaves less than 320px. */
+    min-width: 0;
     /* flex: none, like the other two columns: the desktop rule is flex: 1,
        which in a column-direction body would grow this column into whatever
        height is going.

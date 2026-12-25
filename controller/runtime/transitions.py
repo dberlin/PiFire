@@ -25,6 +25,7 @@ from enum import StrEnum
 from typing import Optional
 
 from common.modes import Mode, StatusState
+from common.sear import sear_active, sear_shutdown
 from controller.runtime.logic.safety import SafetyVerdict, evaluate_flameout, over_max_temp
 
 _UNSET = object()
@@ -109,7 +110,18 @@ def _check_legal(from_mode, to_mode):
         raise TransitionError(f"illegal transition {from_mode} -> {to_mode}")
 
 
-def request_transition(ctx, control, to_mode, *, kind, setpoint=_UNSET, reignite_from=None, notify=None, display=None):
+def request_transition(
+    ctx,
+    control,
+    to_mode,
+    *,
+    kind,
+    setpoint=_UNSET,
+    reignite_from=None,
+    notify=None,
+    display=None,
+    temperature_trip=None,
+):
     store = ctx.store
 
     if kind == TransitionKind.NATURAL:
@@ -157,7 +169,10 @@ def request_transition(ctx, control, to_mode, *, kind, setpoint=_UNSET, reignite
     control["updated"] = True
     store.write_control_snapshot(control, origin="control")
     if notify is not None:
-        ctx.notifications.send(notify)
+        if temperature_trip is None:
+            ctx.notifications.send(notify)
+        else:
+            ctx.notifications.send(notify, temperature_trip=temperature_trip)
     return control
 
 
@@ -232,7 +247,8 @@ def flameout_reignite_inloop(mode_obj, ctx, control, ptemp, now):
 
 
 def over_max_temp_guard(mode_obj, ctx, control, ptemp, now):
-    # pre_act universal max-temp; needs the mode's safety settings.
+    if mode_obj.name == Mode.HOLD and sear_active(control):
+        return ptemp >= sear_shutdown(mode_obj.settings)
     return over_max_temp(ptemp, mode_obj.settings["safety"])
 
 
@@ -306,6 +322,15 @@ def evaluate_phase(mode_obj, ctx, phase, now, ptemp) -> bool:
     edges = GUARDS.get("*", {}).get(phase, []) + GUARDS.get(mode_obj.name, {}).get(phase, [])
     for edge in edges:
         if edge.guard(mode_obj, ctx, control, ptemp, now):
+            temperature_trip = None
+            if edge.guard is over_max_temp_guard:
+                settings = mode_obj.settings
+                limit = (
+                    sear_shutdown(settings)
+                    if mode_obj.name == Mode.HOLD and sear_active(control)
+                    else settings["safety"]["maxtemp"]
+                )
+                temperature_trip = (ptemp, limit, settings["globals"]["units"])
             request_transition(
                 ctx,
                 control,
@@ -314,6 +339,7 @@ def evaluate_phase(mode_obj, ctx, phase, now, ptemp) -> bool:
                 notify=edge.notify,
                 display=edge.display,
                 reignite_from=mode_obj.name if edge.reignite_from_self else None,
+                temperature_trip=temperature_trip,
             )
             return True
     return False

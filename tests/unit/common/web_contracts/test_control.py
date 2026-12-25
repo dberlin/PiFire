@@ -27,6 +27,7 @@ COMMAND_REQUESTS = (
     {"operation": "set_mode", "mode": "startup"},
     {"operation": "set_primary_setpoint", "temperature": 225},
     {"operation": "set_smoke_plus", "enabled": True},
+    {"operation": "set_sear", "enabled": True},
     {"operation": "set_p_mode", "value": 4},
     {"operation": "prime", "grams": 125, "next_mode": "monitor"},
     {"operation": "timer_start", "seconds": 600},

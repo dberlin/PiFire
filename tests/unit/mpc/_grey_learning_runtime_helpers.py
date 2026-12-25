@@ -445,6 +445,7 @@ def _harness(
     fit_worker_factory=GreyFitWorker,
     learning_enabled: bool = False,
     solver_factory=_ProbeSolver,
+    estimator_factory: type[_Estimator] | None = _Estimator,
     append_trace=lambda _records: None,
     estimator_kind="ekf",
     checkpoint_store=None,
@@ -472,8 +473,8 @@ def _harness(
         advance_calibration=inactive_calibration,
         model_authority=lambda: (0, None),
         on_policy_failure=lambda _error: None,
-        ekf_factory=_Estimator,
-        kf_factory=_Estimator,
+        ekf_factory=estimator_factory,
+        kf_factory=estimator_factory,
         solver_factory=solver_factory,
     )
     active = factory.build(

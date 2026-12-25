@@ -32,6 +32,8 @@ export interface ControlButton {
    *  rather than a lit border. Sharing one look made an always-primary Startup
    *  read as a second active mode. */
   variant?: "accent" | "danger" | "primary";
+  /** Live state for a toggle, distinct from a highlighted mode or action. */
+  pressed?: boolean;
   /** Set when the button names a state the grill is already in and pressing it
    *  could only ask for something the controller's transition graph refuses.
    *  Distinct from the row-wide dimming, which tracks whether the control
@@ -206,10 +208,10 @@ export function buttonsForMode(dash: DashSocketPayload): ControlButton[] {
   //
   // Smoke and Hold each carry accent only in their own mode, the same way the
   // idle row marks Monitor. Smoke additionally goes inert while smoking: the
-  // controller's graph has no Smoke -> Smoke edge, so the press could only ask
-  // for a transition the controller refuses. Hold stays live while holding,
-  // because it opens the setpoint entry rather than commanding a mode.
-  return [
+  // controller's graph has no Smoke -> Smoke edge. During Sear, Hold resumes
+  // the saved target rather than opening a picker seeded with the Sear target.
+  const searing = mode === "Hold" && dash.sear;
+  const buttons: ControlButton[] = [
     {
       label: "Smoke",
       variant: mode === "Smoke" ? "accent" : undefined,
@@ -218,15 +220,27 @@ export function buttonsForMode(dash: DashSocketPayload): ControlButton[] {
     },
     {
       label: "Hold",
-      variant: mode === "Hold" ? "accent" : undefined,
-      action: { type: "setpoint" },
+      variant: mode === "Hold" && !searing ? "accent" : undefined,
+      action: searing ? cmd((c) => c.setSear(false)) : { type: "setpoint" },
     },
     {
       label: "Smoke+",
       variant: dash.smokePlus ? "accent" : undefined,
+      pressed: dash.smokePlus,
       action: cmd((c) => c.setSmokePlus(!dash.smokePlus)),
     },
+  ];
+  if (mode === "Hold") {
+    buttons.push({
+      label: "Sear",
+      variant: searing ? "accent" : undefined,
+      pressed: searing,
+      action: cmd((c) => c.setSear(!searing)),
+    });
+  }
+  buttons.push(
     { label: "Shutdown", action: confirm("Shut down the grill?", (c) => c.setMode("shutdown")) },
     STOP,
-  ];
+  );
+  return buttons;
 }

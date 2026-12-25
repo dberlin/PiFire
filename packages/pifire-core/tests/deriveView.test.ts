@@ -15,6 +15,27 @@ const card = (over: Partial<ProbeDataPayload>) =>
   deriveView({ ...FIXTURE_DASH, foodProbes: [{ ...FIXTURE_DASH.foodProbes[0], ...over }] })
     .probes[0];
 
+it.each(["F", "C"] as const)("warns only in thermistor-only Sear (%s)", (tempUnits) => {
+  const target = tempUnits === "F" ? 650 : 343;
+  const dash = {
+    ...FIXTURE_DASH,
+    currentMode: "Hold",
+    sear: true,
+    searThermistorsOnly: true,
+    tempUnits,
+    primaryProbe: { ...FIXTURE_DASH.primaryProbe, setTemp: target },
+  };
+  const view = deriveView(dash);
+  expect(view.modeLabel).toBe("SEAR");
+  expect(view.hasSetpoint).toBe(true);
+  expect(view.setpointInt).toBe(target);
+  expect(view.searWarning).toContain(tempUnits === "F" ? "572°F" : "300°C");
+  expect(view.searWarning).toContain(`${target}°${tempUnits}`);
+  expect(deriveView({ ...dash, sear: false }).searWarning).toBeNull();
+  expect(deriveView({ ...dash, searThermistorsOnly: false }).searWarning).toBeNull();
+  expect(deriveView({ ...dash, currentMode: "Stop" }).searWarning).toBeNull();
+});
+
 describe("probeCard identity", () => {
   // `label` is the key every notify write is addressed by
   // (common/api_commands.py:550-551) -- distinct from `name`, the free-text

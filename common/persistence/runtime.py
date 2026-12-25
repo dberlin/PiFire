@@ -5,14 +5,17 @@ import logging
 import math
 import time
 from collections.abc import Mapping
+from contextlib import nullcontext
 from typing import cast
 
 from common import datastore
 from common.clock_domain import ClockStamp
 from common.common import ErrorKind
+from common.control_delta import control_delta
 from common.current_schema import dump_legacy, load_current, snapshot_from, zeroed_current
 from common.defaults import default_pellets, default_settings
 from common.pellets_schema import validate_pellet_db
+from common.persistence.control import enqueue_control_delta
 from common.persistence.transforms import current_snapshot, initial_status
 from common.settings_schema import validate_settings_tree
 from common.sqlite_queue import SqliteMembershipList, SqliteQueue
@@ -32,11 +35,23 @@ def read_settings():
     return read_settings_store()
 
 
-def write_settings(settings):
-    """Validate, stamp, and replace the runtime settings tree."""
+def write_settings(settings, *, flags=(), ops=None, origin="settings"):
+    """Persist settings and their control intent together, joining a caller's transaction if present."""
     settings = validate_settings_tree(settings)
     settings["lastupdated"]["time"] = math.trunc(time.time())
-    write_settings_store(settings)
+    conn = datastore.connection()
+    with nullcontext() if conn.in_transaction else datastore.transaction(conn):
+        # Active cooks cache the safety limit. Compare the normalized value with
+        # the row being replaced, not a client's sparse patch or stale snapshot.
+        if "settings_update" not in flags:
+            previous = conn.execute(
+                "SELECT json_extract(value, '$.safety.maxtemp') FROM kv WHERE key='settings:general'"
+            ).fetchone()
+            if previous is not None and previous[0] != settings["safety"]["maxtemp"]:
+                flags = (*flags, "settings_update")
+        write_settings_store(settings)
+        if flags or ops:
+            enqueue_control_delta(control_delta(set_values=dict.fromkeys(flags, True), ops=ops), origin=origin)
 
 
 def seed_settings_store():

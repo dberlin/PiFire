@@ -22,7 +22,7 @@ from collections.abc import Mapping
 from uuid import UUID
 
 from common.clock_domain import ClockStamp
-from common.modes import Mode
+from common.modes import Mode, StatusState
 from common.timer import default_timer, parse_timer, pause_timer, resume_timer, start_timer
 
 CONTROL_DELTA_KEY = "__control_delta__"
@@ -36,8 +36,8 @@ _ALLOWED_MEMBERS = frozenset({CONTROL_DELTA_KEY, "origin", "set", "delete", "ops
 #: Members that may never appear in `set`. `timer` is a coupled value object
 #: (state/checkpoint/remaining are one countdown) and `notify_data` is an array
 #: whose elements need addressing;
-#: both are expressible only as ops, which is what lets the drain stop guessing.
-_SET_FORBIDDEN = frozenset({"timer", "notify_data", "cook_id"})
+#: sear is bound to the Hold that requested it, and cook_id is runtime-owned.
+_SET_FORBIDDEN = frozenset({"timer", "notify_data", "cook_id", "sear"})
 
 _CALIBRATION_ACTIONS = frozenset(("start", "pause", "resume", "stop", "reset-progress"))
 _AMBIENT_SOURCES = frozenset(("measured", "manual", "weather", "configured"))
@@ -52,6 +52,7 @@ _OP_FIELDS = {
     "notify.replace": ("entries",),
     "mpc_calibration.set": ("command",),
     "hold.set_setpoint": ("setpoint",),
+    "hold.set_sear": ("enabled", "cook_id", "setpoint"),
 }
 CONTROL_DELTA_OPS = frozenset(_OP_FIELDS)
 
@@ -146,10 +147,7 @@ def _validate_set(set_values):
         raise ControlDeltaError(f"set must be a mapping, got {type(set_values).__name__}")
     forbidden = sorted(set(set_values) & _SET_FORBIDDEN)
     if forbidden:
-        raise ControlDeltaError(
-            f"set may not carry {', '.join(forbidden)}: use the matching timer.*/notify.* op, "
-            f"which the drain evaluates against live state instead of against a stale read"
-        )
+        raise ControlDeltaError(f"set may not carry {', '.join(forbidden)}: these fields require live control state")
 
 
 def _validate_delete(delete_paths):
@@ -160,6 +158,8 @@ def _validate_delete(delete_paths):
     for path in delete_paths:
         if not isinstance(path, list) or not path or not all(isinstance(k, str) for k in path):
             raise ControlDeltaError(f"delete path must be a non-empty list of strings, got {path!r}")
+        if path[0] == "sear":
+            raise ControlDeltaError("delete may not carry sear: use hold.set_sear")
         if path[0] == "cook_id":
             raise ControlDeltaError("delete may not carry cook_id: cook identity is runtime-owned")
 
@@ -217,12 +217,19 @@ def _validate_op_types(ops):
             raise ControlDeltaError("timer.start_with_options 'seconds' must be an int greater than zero")
         if name == "mpc_calibration.set":
             validated_mpc_calibration_command(op["command"])
-        if name == "hold.set_setpoint" and (
+        if name == "hold.set_sear":
+            if not isinstance(op["enabled"], bool):
+                raise ControlDeltaError("hold.set_sear 'enabled' must be a boolean")
+            if not op["enabled"]:
+                continue
+            if not isinstance(op["cook_id"], str) or not op["cook_id"].strip():
+                raise ControlDeltaError("hold.set_sear requires a cook identity")
+        if name in ("hold.set_setpoint", "hold.set_sear") and (
             isinstance(op["setpoint"], bool)
             or not isinstance(op["setpoint"], (int, float))
             or not math.isfinite(op["setpoint"])
         ):
-            raise ControlDeltaError("hold.set_setpoint 'setpoint' must be a finite number")
+            raise ControlDeltaError(f"{name} 'setpoint' must be a finite number")
 
 
 #: The two keys a CLIENT-POSTED control patch may carry notify intent under.
@@ -273,10 +280,9 @@ def notify_ops_from_post(payload):
 def apply_control_delta(control, envelope, log=None, *, timer_now: ClockStamp):
     """Apply a delta envelope to `control` IN PLACE and return it.
 
-    Order is `set` -> `ops` -> `delete`. `set` and `ops` have disjoint domains by
-    construction (validation forbids `timer`/`notify_data` under `set`), so their
-    relative order is not observable; `delete` runs last so a writer can assign
-    and then remove within one envelope.
+    Order is `set` -> `ops` -> `delete`. Operations see the live state after
+    assignments; `delete` runs last so a writer can assign and then remove
+    within one envelope.
 
     An envelope whose version this build does not understand is DROPPED and
     logged at ERROR. It is never partially applied: the half we can parse is not
@@ -300,11 +306,16 @@ def apply_control_delta(control, envelope, log=None, *, timer_now: ClockStamp):
             raise ControlDeltaError("Timer command targets a retired control generation")
 
     if "set" in envelope:
-        _deep_assign(control, copy.deepcopy(envelope["set"]))
+        values = envelope["set"]
+        _deep_assign(control, copy.deepcopy(values))
+        if control.get("sear") and ("mode" in values or "primary_setpoint" in values):
+            control["sear"] = False
     for op in envelope.get("ops", ()):
         _apply_op(control, op, log, timer_now)
     for path in envelope.get("delete", ()):
         _delete_path(control, path)
+    if control.get("sear") and not active_sear_hold(control):
+        control["sear"] = False
     return control
 
 
@@ -337,6 +348,31 @@ def _op_hold_set_setpoint(control, op, log):
         control["mode"] = Mode.HOLD
         control["updated"] = True
     control["primary_setpoint"] = op["setpoint"]
+    if control.get("sear"):
+        control["sear"] = False
+
+
+def active_sear_hold(control):
+    """Only an established, non-transitioning Hold can receive a Sear enable."""
+    return (
+        control.get("mode") == Mode.HOLD
+        and control.get("status") == StatusState.ACTIVE
+        and control.get("updated") is False
+        and bool(control.get("cook_id"))
+    )
+
+
+def _op_hold_set_sear(control, op, log):
+    # The request snapshot cannot see preceding FIFO writes. Never transfer
+    # its enable to a replacement cook, a pending mode change, or a new target.
+    if not op["enabled"]:
+        control["sear"] = False
+    elif (
+        active_sear_hold(control)
+        and control["cook_id"] == op["cook_id"]
+        and control.get("primary_setpoint") == op["setpoint"]
+    ):
+        control["sear"] = True
 
 
 def _op_mpc_calibration_set(control, op, log):
@@ -469,4 +505,5 @@ _OP_APPLIERS = {
     "notify.replace": _op_notify_replace,
     "mpc_calibration.set": _op_mpc_calibration_set,
     "hold.set_setpoint": _op_hold_set_setpoint,
+    "hold.set_sear": _op_hold_set_sear,
 }

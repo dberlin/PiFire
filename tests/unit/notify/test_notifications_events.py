@@ -39,7 +39,7 @@ def _base_pelletdb():
     return {"current": {"hopper_level": 42}}
 
 
-def _capture(monkeypatch, event, label="Probe", target=0, settings=None, control=None, pelletdb=None):
+def _capture(monkeypatch, event, label="Probe", target=0, settings=None, control=None, pelletdb=None, **kwargs):
     settings = settings or _base_settings()
     control = control or _base_control()
     pelletdb = pelletdb or _base_pelletdb()
@@ -65,8 +65,15 @@ def _capture(monkeypatch, event, label="Probe", target=0, settings=None, control
         "_send_wled_notification",
     ):
         monkeypatch.setattr(N, name, lambda *a, **k: None)
-    N.send_notifications(event, label=label, target=target)
+    N.send_notifications(event, label=label, target=target, **kwargs)
     return rec
+
+
+def test_temperature_alarm_uses_reading_and_limit_from_the_trip_not_later_settings(monkeypatch):
+    rec = _capture(monkeypatch, "Grill_Error_01", temperature_trip=(800.2, 800, "F"))
+    assert "800.2F" in rec["body"] and "800F" in rec["body"]
+    assert "550" not in rec["body"]
+    assert rec["query_args"] == {"value1": "800"}
 
 
 def test_probe_temp_achieved(monkeypatch):

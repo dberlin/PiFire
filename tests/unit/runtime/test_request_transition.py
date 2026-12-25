@@ -43,7 +43,7 @@ class _FakeNotifier:
     def __init__(self):
         self.sent = []
 
-    def send(self, name):
+    def send(self, name, *, temperature_trip=None):
         self.sent.append(name)
 
 

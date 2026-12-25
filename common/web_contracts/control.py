@@ -44,6 +44,11 @@ class SetSmokePlusCommandRequest(WireModel):
     enabled: bool
 
 
+class SetSearCommandRequest(WireModel):
+    operation: Literal["set_sear"]
+    enabled: bool
+
+
 class SetPModeCommandRequest(WireModel):
     operation: Literal["set_p_mode"]
     value: int = Field(ge=0, le=9)
@@ -109,6 +114,7 @@ type _CommandRequestUnion = Annotated[
     SetModeCommandRequest
     | SetPrimarySetpointCommandRequest
     | SetSmokePlusCommandRequest
+    | SetSearCommandRequest
     | SetPModeCommandRequest
     | PrimeCommandRequest
     | TimerStartCommandRequest

@@ -44,7 +44,7 @@ export function SafetyTab() {
     // this loop depends on: every key of `v` is a field of settings.safety.
     type SafetyKey = keyof NonNullable<SettingsSchema["safety"]>;
     for (const k of Object.keys(v) as SafetyKey[]) d = setPath(d, `safety.${k}`, v[k]);
-    // _settings_safety does a bare write — no control flag
+    // The backend requests a reload only when the persisted max temperature changes.
     if (await save(d, [])) markSaved();
   };
 

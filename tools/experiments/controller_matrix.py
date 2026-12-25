@@ -22,6 +22,7 @@ import json
 from dataclasses import dataclass, field
 from enum import StrEnum
 from multiprocessing import Pool
+from typing import Protocol
 
 import numpy as np
 
@@ -39,6 +40,12 @@ STEADY_TAIL_S = 30 * 60
 # substitutes `controller_matrix.GrillSim` is still substituting the plant the
 # loop builds.
 PLANTS = ("GrillSim", "MAKGrillSim")
+
+
+class _Plant(Protocol):
+    def measured(self) -> float: ...
+
+    def step(self, auger_on: float, fan_frac: float, lid_open: bool = False) -> object: ...
 
 
 class ReachabilityState(StrEnum):
@@ -304,13 +311,14 @@ def run_scenario(
     scenario,
     seed,
     *,
-    plant="GrillSim",
+    plant: str | _Plant = "GrillSim",
     config=None,
     cycle_config=None,
     core_setup=None,
     post_target_setup=None,
     output_transform=None,
     trace_sink=None,
+    summarize=None,
 ):
     """Drive one controller/plant scenario with the configuration shipping now.
 
@@ -321,6 +329,10 @@ def run_scenario(
     restore order. Rows retain independent
     JSON-safe snapshots so subsequent settings/manifest changes cannot alter
     recorded evidence.
+
+    ``plant`` may also be a fresh simulator instance initialized by the
+    caller with this seed. ``summarize(row, error_f, duties)`` can reduce the
+    one-second probe errors and delivery without sampling a noisy plant again.
 
     PID-family controllers and the scheduler share explicit simulated monotonic
     time. Frame wall provenance is sampled independently from the same clock;
@@ -340,8 +352,12 @@ def run_scenario(
         if trace_sink is not None
         else None
     )
-    plant_name = plant
-    plant_instance = globals()[plant_name](seed=seed)
+    if isinstance(plant, str):
+        plant_name = plant
+        plant_instance = globals()[plant_name](seed=seed)
+    else:
+        plant_name = type(plant).__name__
+        plant_instance = plant
     scheduler = PulseScheduler()
     # Repository observations require consecutive sequence numbers on
     # abutting completed frames.
@@ -628,7 +644,7 @@ def run_scenario(
         result["configured_n_horizon"] = int(cfg["n_horizon"])
     if trace_sink is not None:
         result["trace_session"] = trace_sink.close()
-    return result
+    return result if summarize is None else summarize(result, err, duties)
 
 
 def _job(arg):

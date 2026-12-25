@@ -237,6 +237,40 @@ def test_prepare_chartdata_with_datastore_history_builds_real_series(ds):
     assert [pt["y"] for pt in probe_data] == [90, 95]
 
 
+def test_archive_preserves_gaps_when_food_probe_added_removed_and_reconnected(ds, isolated_history_folder):
+    settings = cookfile_mod.read_settings()
+    primary, foods = _default_probe_labels(settings)
+    food = foods[0]
+    for i, reading in enumerate((None, 95, None, 0)):
+        write_history(
+            {
+                "probe_history": {
+                    "primary": {primary: 220 + i},
+                    "food": {} if reading is None else {food: reading},
+                    "aux": {},
+                },
+                "primary_setpoint": 225,
+                "notify_targets": {} if reading is None else {food: 165},
+            }
+        )
+    append_metric(dict(default_metrics(), id=0, mode="Hold", augerontime=10))
+    create_cookfile(cook_id=None, learning_report_provider=_no_learning_report)
+    (path,) = pathlib.Path(isolated_history_folder).glob("*.pifire")
+    with zipfile.ZipFile(path) as archive:
+        graph = json.loads(archive.read("graph_data.json"))
+        raw = json.loads(archive.read("raw_data.json"))
+    for group, name, expected in (
+        ("probes", primary, [220, 221, 222, 223]),
+        ("probes", food, [None, 95, None, 0]),
+        ("targets", food, [None, 165, None, 165]),
+    ):
+        points = graph["chart_data"][graph["probe_mapper"][group][name]]["data"]
+        assert [p["x"] for p in points] == [row["T"] for row in raw]
+        assert [p["y"] for p in points] == expected
+    assert food not in raw[0]["F"] and raw[-1]["F"][food] == 0
+    assert read_history() == []
+
+
 def test_prepare_chartdata_explicit_history_uses_its_own_length():
     """Passing `history=` explicitly (as `upgrade_cookfile`'s pre-1.5.0
     `graph_data` conversion does) takes the `else: list_length =

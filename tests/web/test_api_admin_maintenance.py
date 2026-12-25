@@ -203,28 +203,24 @@ def test_debug_mode_toggle_persists_and_flags_the_control_process(client):
     in this test -- so read_control() would report the pre-write value and the
     assertion would be testing the queue, not the intent.
     """
-    import blueprints.api_admin.routes as admin_routes
+    from common.persistence.control import read_pending_control_writes
     from common.persistence.runtime import read_settings
 
-    with mock.patch.object(admin_routes, "enqueue_control_delta") as m_write:
-        resp = client.post("/api/admin/settings", json={"debug_mode": True})
+    resp = client.post("/api/admin/settings", json={"debug_mode": True})
 
     assert resp.status_code == 200
     assert read_settings()["globals"]["debug_mode"] is True
-    m_write.assert_called_once()
-    #  control_delta names the member map "set" in the envelope, not
-    #  "set_values" -- that is the keyword argument, not the wire key.
-    delta = m_write.call_args.args[0]
+    (delta,) = read_pending_control_writes()
     assert delta["set"]["settings_update"] is True
 
 
 def test_boot_to_monitor_alone_does_not_flag_the_control_process(client):
     """Only debug_mode needs the control process to re-read settings."""
-    import blueprints.api_admin.routes as admin_routes
+    from common.persistence.control import read_pending_control_writes
 
-    with mock.patch.object(admin_routes, "enqueue_control_delta") as m_write:
-        client.post("/api/admin/settings", json={"boot_to_monitor": True})
-    m_write.assert_not_called()
+    resp = client.post("/api/admin/settings", json={"boot_to_monitor": True})
+    assert resp.status_code == 200
+    assert read_pending_control_writes() == ()
 
 
 def test_boot_to_monitor_toggle_passes_schema_validation(client):

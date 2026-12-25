@@ -130,8 +130,8 @@ test("every control button is a usable touch target", async ({ page }) => {
   for (const h of heights) expect(h).toBeGreaterThanOrEqual(44);
 });
 
-test("the control row wraps rather than squeezing five buttons into one line", async ({ page }) => {
-  // grid-auto-flow: column would put all five in a single row at any width.
+test("the control row wraps rather than squeezing every button into one line", async ({ page }) => {
+  // grid-auto-flow: column would put them in a single row at any width.
   // Each would be about 70px wide on a phone, with 17px type inside it.
   const rows = await page.evaluate(() => {
     const tops = [...document.querySelectorAll<HTMLElement>(".pf-btn")].map((el) =>
@@ -140,4 +140,37 @@ test("the control row wraps rather than squeezing five buttons into one line", a
     return new Set(tops).size;
   });
   expect(rows).toBeGreaterThan(1);
+});
+
+test("Sear toggles locally and leaves both exits reachable on a narrow phone", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 740 });
+  const writes: string[] = [];
+  await page.route("**/api/set/**", (route) => {
+    writes.push(route.request().url());
+    return route.abort();
+  });
+  const sear = page.getByRole("button", { name: "Sear" });
+  const gauge = page.locator('[data-pf="gauge"]');
+  const warning = page.getByText(/Thermistors.*572°F.*650°F/);
+  await sear.click();
+  await expect(sear).toHaveAttribute("aria-pressed", "true");
+  await expect(gauge).toContainText("650°");
+  await expect(warning).toBeVisible();
+  for (const name of ["Sear", "Shutdown", "Stop"]) {
+    const button = page.getByRole("button", { name });
+    await expect(button).toBeEnabled();
+    // Scrolling can pan a clipped overflow:hidden ancestor sideways.
+    const fits = await button.evaluate((el) => {
+      const rect = el.getBoundingClientRect();
+      return rect.left >= 0 && rect.right <= window.innerWidth;
+    });
+    expect(fits, name).toBe(true);
+    await button.scrollIntoViewIfNeeded();
+    await expect(button).toBeInViewport({ ratio: 1 });
+  }
+  await sear.click();
+  await expect(sear).toHaveAttribute("aria-pressed", "false");
+  await expect(gauge).toContainText("225°");
+  await expect(warning).toHaveCount(0);
+  expect(writes).toEqual([]);
 });

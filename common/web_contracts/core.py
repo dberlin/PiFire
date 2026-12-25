@@ -286,6 +286,8 @@ class DashSocketPayload(WireModel):
     next_mode: str = Field(alias="nextMode")
     display_mode: str = Field(alias="displayMode")
     smoke_plus: bool = Field(alias="smokePlus")
+    sear: bool
+    sear_thermistors_only: bool = Field(alias="searThermistorsOnly")
     pwm_control: bool = Field(alias="pwmControl")
     manual_pwm: int = Field(alias="manualPwm")
     p_mode: int = Field(alias="pMode")

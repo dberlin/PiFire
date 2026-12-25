@@ -113,9 +113,9 @@ class _TimedNotifier(FakeNotifier):
         self.clock = clock
         self.timed_sent = []
 
-    def send(self, name):
+    def send(self, name, *, temperature_trip=None):
         self.timed_sent.append((self.clock.monotonic(), name))
-        super().send(name)
+        super().send(name, temperature_trip=temperature_trip)
 
 
 @dataclass

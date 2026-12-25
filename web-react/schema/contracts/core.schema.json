@@ -306,6 +306,14 @@
           ],
           "title": "Safetymaxtemp"
         },
+        "sear": {
+          "title": "Sear",
+          "type": "boolean"
+        },
+        "searThermistorsOnly": {
+          "title": "Searthermistorsonly",
+          "type": "boolean"
+        },
         "shutdownDuration": {
           "title": "Shutdownduration",
           "type": "integer"
@@ -407,6 +415,8 @@
         "nextMode",
         "displayMode",
         "smokePlus",
+        "sear",
+        "searThermistorsOnly",
         "pwmControl",
         "manualPwm",
         "pMode",

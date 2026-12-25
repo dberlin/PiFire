@@ -15,6 +15,7 @@ export type CommandRequest =
   | SetModeCommandRequest
   | SetPrimarySetpointCommandRequest
   | SetSmokePlusCommandRequest
+  | SetSearCommandRequest
   | SetPModeCommandRequest
   | PrimeCommandRequest
   | TimerStartCommandRequest
@@ -48,38 +49,40 @@ type Operation1 = "set_primary_setpoint";
 type FiniteNumber = number;
 type Enabled = boolean;
 type Operation2 = "set_smoke_plus";
-type Operation3 = "set_p_mode";
+type Enabled1 = boolean;
+type Operation3 = "set_sear";
+type Operation4 = "set_p_mode";
 type Value = number;
 type Grams = number;
 type NextMode = ("startup" | "monitor") | null;
-type Operation4 = "prime";
-type Operation5 = "timer_start";
-type Operation6 = "timer_start_with_options";
+type Operation5 = "prime";
+type Operation6 = "timer_start";
+type Operation7 = "timer_start_with_options";
 type Keepwarm = boolean;
 type Shutdown = boolean;
-type Operation7 = "timer_pause";
-type Operation8 = "timer_stop";
-type Enabled1 = boolean;
-type Operation9 = "timer_shutdown";
+type Operation8 = "timer_pause";
+type Operation9 = "timer_stop";
 type Enabled2 = boolean;
-type Operation10 = "timer_keep_warm";
+type Operation10 = "timer_shutdown";
+type Enabled3 = boolean;
+type Operation11 = "timer_keep_warm";
 /**
  * This interface was referenced by `PiFireControlWebContracts`'s JSON-Schema
  * via the `definition` "SystemCommand".
  */
 export type SystemCommand = "reboot" | "shutdown" | "restart";
-type Operation11 = "system";
-type Operation12 = "set_units";
+type Operation12 = "system";
+type Operation13 = "set_units";
 type Units = "F" | "C";
 type Action1 = "toggle" | "true" | "false";
-type Operation13 = "manual_output";
+type Operation14 = "manual_output";
 /**
  * This interface was referenced by `PiFireControlWebContracts`'s JSON-Schema
  * via the `definition` "ManualOutput".
  */
 export type ManualOutput = "power" | "igniter" | "auger" | "fan";
 type Duty = number;
-type Operation14 = "manual_pwm";
+type Operation15 = "manual_pwm";
 type NotifyData = NotifyEntry[] | null;
 type Condition = string | null;
 type KeepWarm = boolean | null;
@@ -196,6 +199,7 @@ export type _CommandRequestUnion =
   | SetModeCommandRequest
   | SetPrimarySetpointCommandRequest
   | SetSmokePlusCommandRequest
+  | SetSearCommandRequest
   | SetPModeCommandRequest
   | PrimeCommandRequest
   | TimerStartCommandRequest
@@ -270,10 +274,18 @@ export interface SetSmokePlusCommandRequest {
 }
 /**
  * This interface was referenced by `PiFireControlWebContracts`'s JSON-Schema
+ * via the `definition` "SetSearCommandRequest".
+ */
+export interface SetSearCommandRequest {
+  enabled: Enabled1;
+  operation: Operation3;
+}
+/**
+ * This interface was referenced by `PiFireControlWebContracts`'s JSON-Schema
  * via the `definition` "SetPModeCommandRequest".
  */
 export interface SetPModeCommandRequest {
-  operation: Operation3;
+  operation: Operation4;
   value: Value;
 }
 /**
@@ -283,14 +295,14 @@ export interface SetPModeCommandRequest {
 export interface PrimeCommandRequest {
   grams: Grams;
   next_mode?: NextMode;
-  operation: Operation4;
+  operation: Operation5;
 }
 /**
  * This interface was referenced by `PiFireControlWebContracts`'s JSON-Schema
  * via the `definition` "TimerStartCommandRequest".
  */
 export interface TimerStartCommandRequest {
-  operation: Operation5;
+  operation: Operation6;
   seconds: FiniteNumber;
 }
 /**
@@ -298,7 +310,7 @@ export interface TimerStartCommandRequest {
  * via the `definition` "TimerStartWithOptionsCommandRequest".
  */
 export interface TimerStartWithOptionsCommandRequest {
-  operation: Operation6;
+  operation: Operation7;
   options: TimerOptionsPayload;
   seconds: FiniteNumber;
 }
@@ -315,30 +327,30 @@ export interface TimerOptionsPayload {
  * via the `definition` "TimerPauseCommandRequest".
  */
 export interface TimerPauseCommandRequest {
-  operation: Operation7;
+  operation: Operation8;
 }
 /**
  * This interface was referenced by `PiFireControlWebContracts`'s JSON-Schema
  * via the `definition` "TimerStopCommandRequest".
  */
 export interface TimerStopCommandRequest {
-  operation: Operation8;
+  operation: Operation9;
 }
 /**
  * This interface was referenced by `PiFireControlWebContracts`'s JSON-Schema
  * via the `definition` "TimerShutdownCommandRequest".
  */
 export interface TimerShutdownCommandRequest {
-  enabled: Enabled1;
-  operation: Operation9;
+  enabled: Enabled2;
+  operation: Operation10;
 }
 /**
  * This interface was referenced by `PiFireControlWebContracts`'s JSON-Schema
  * via the `definition` "TimerKeepWarmCommandRequest".
  */
 export interface TimerKeepWarmCommandRequest {
-  enabled: Enabled2;
-  operation: Operation10;
+  enabled: Enabled3;
+  operation: Operation11;
 }
 /**
  * This interface was referenced by `PiFireControlWebContracts`'s JSON-Schema
@@ -346,14 +358,14 @@ export interface TimerKeepWarmCommandRequest {
  */
 export interface SystemCommandRequest {
   command: SystemCommand;
-  operation: Operation11;
+  operation: Operation12;
 }
 /**
  * This interface was referenced by `PiFireControlWebContracts`'s JSON-Schema
  * via the `definition` "SetUnitsCommandRequest".
  */
 export interface SetUnitsCommandRequest {
-  operation: Operation12;
+  operation: Operation13;
   units: Units;
 }
 /**
@@ -362,7 +374,7 @@ export interface SetUnitsCommandRequest {
  */
 export interface ManualOutputCommandRequest {
   action?: Action1;
-  operation: Operation13;
+  operation: Operation14;
   output: ManualOutput;
 }
 /**
@@ -371,7 +383,7 @@ export interface ManualOutputCommandRequest {
  */
 export interface ManualPwmCommandRequest {
   duty: Duty;
-  operation: Operation14;
+  operation: Operation15;
 }
 /**
  * This interface was referenced by `PiFireControlWebContracts`'s JSON-Schema

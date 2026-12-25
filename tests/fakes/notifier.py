@@ -3,7 +3,7 @@ class FakeNotifier:
         self.sent = []
         self.checks = []
 
-    def send(self, name):
+    def send(self, name, *, temperature_trip=None):
         self.sent.append(name)
 
     def check(self, settings, control, **kwargs):

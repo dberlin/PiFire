@@ -39,6 +39,7 @@ function stubCommand(): CommandClient {
     setMode: rs.fn(ok),
     hold: rs.fn(ok),
     setSmokePlus: rs.fn(ok),
+    setSear: rs.fn(ok),
     setPMode: rs.fn(ok),
     prime: rs.fn(ok),
     timerStart: rs.fn(ok),

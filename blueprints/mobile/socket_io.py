@@ -60,6 +60,7 @@ from common.persistence.runtime import (
     seed_settings_store,
     write_connected_user,
 )
+from common.sear import sear_active, sear_target, thermistors_only
 from common.timer_projection import project_timer_status
 from common.web_contracts.core import (
     DashSocketPayload,
@@ -299,6 +300,9 @@ def _get_dash_data(settings, pelletdb):
     timer_notify_data = _get_timer_notify_data(notify_data)
     food_probes = _get_probe_data("Food", settings, current, probe_device_info, notify_data)
     primary_probe = _get_probe_data("Primary", settings, current, probe_device_info, notify_data)[0]
+    sear = sear_active(control)
+    if sear:
+        primary_probe["setTemp"] = sear_target(settings)
     reader_stamp = local_clock_stamp()
     heartbeat = read_control_heartbeat()
 
@@ -322,6 +326,8 @@ def _get_dash_data(settings, pelletdb):
         "nextMode": control["next_mode"],
         "displayMode": status["mode"],
         "smokePlus": control["s_plus"],
+        "sear": sear,
+        "searThermistorsOnly": thermistors_only(settings),
         "pwmControl": control["pwm_control"],
         # Current manual DC-fan duty cycle (0-100), so the duty entry opens on
         # the real value rather than a guess. Distinct from pwmControl, which
@@ -346,11 +352,8 @@ def _get_dash_data(settings, pelletdb):
         "startupGotoTemp": settings["startup"]["start_to_mode"]["primary_setpoint"],
         "startupGotoMode": settings["startup"]["start_to_mode"]["after_startup_mode"],
         "allowManualOutputs": settings["safety"]["allow_manual_changes"],
-        # The temperature above which the grill shuts down in any mode
-        # (controller/runtime/logic/safety.py), carried in the units this
-        # payload's tempUnits names -- common.py converts it with them. It
-        # bounds every setpoint the dashboard offers; primaryProbe.maxTemp is
-        # the gauge's ceiling, a display choice, and cannot stand in for it.
+        # Keep the configured ceiling for normal Hold target selection, even
+        # when Sear temporarily overrides the effective target and cutoff.
         "safetyMaxTemp": settings["safety"]["maxtemp"],
         # What the controller is asking of each actuator: the auger's share of
         # its cycle (0..1) and the fan's duty as a percentage. The dashboard

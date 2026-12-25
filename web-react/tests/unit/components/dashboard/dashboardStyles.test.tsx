@@ -22,6 +22,7 @@ function makeCommand(): CommandClient {
     setMode: rs.fn(async () => OK),
     hold: rs.fn(async () => OK),
     setSmokePlus: rs.fn(async () => OK),
+    setSear: rs.fn(async () => OK),
     setPMode: rs.fn(async () => OK),
     prime: rs.fn(async () => OK),
     timerStart: rs.fn(async () => OK),

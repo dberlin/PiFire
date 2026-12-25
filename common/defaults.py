@@ -527,6 +527,8 @@ def default_control():
 
     control["s_plus"] = settings["smoke_plus"]["enabled"]  # Smoke-Plus Feature Enable/Disable
 
+    control["sear"] = False  # Temporary override for the current Hold only
+
     control["pwm_control"] = settings["pwm"]["pwm_control"]  # Temp Fan Control Enable/Disable
 
     control["duty_cycle"] = settings["pwm"]["max_duty_cycle"]  # Set PWM Fan Duty Cycle

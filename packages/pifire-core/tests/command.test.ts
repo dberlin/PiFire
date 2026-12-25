@@ -47,6 +47,11 @@ describe("createCommand issues the right URLs", () => {
     await createCommand("").setSmokePlus(true);
     expect(url()).toBe("/api/set/splus/true");
   });
+  it.each([true, false])("setSear(%s) posts the requested state", async (on) => {
+    await createCommand("").setSear(on);
+    expect(url()).toBe(`/api/set/sear/${on}`);
+    expect(opts().method).toBe("POST");
+  });
   it("setPMode → the bare number", async () => {
     // common/api_commands.py::_cmd_set_pmode reads arglist[1] and gates on
     // .isdigit() before the 0-9 range check, so anything but a bare integer

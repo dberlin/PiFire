@@ -26,7 +26,7 @@ from common.common import (
     notify_target_conversion_ops,
     write_log,
 )
-from common.control_delta import ControlDeltaError, control_delta, validated_mpc_calibration_command
+from common.control_delta import ControlDeltaError, active_sear_hold, control_delta, validated_mpc_calibration_command
 from common.modes import Mode
 from common.persistence.control import (
     enqueue_control_delta,
@@ -373,9 +373,8 @@ def _cmd_set_units(data, control, settings, arglist, origin):
         # corrupt an already-correct target.
         units_changed = arglist[1] != settings["globals"]["units"]
         settings = convert_settings_units(arglist[1], settings)
-        write_settings(settings)
+        write_settings(settings, flags=("settings_update",), origin=origin)
         control["settings_update"] = True
-        _write_control_delta(control_delta(set_values={"settings_update": True}), origin)
         control["updated"] = True
         control["units_change"] = True
         # The second write states only ITS two members. The old whole-dict form
@@ -483,9 +482,8 @@ def _cmd_set_pmode(data, control, settings, arglist, origin):
         if arglist[1].isdigit():
             if int(arglist[1]) >= 0 and int(arglist[1]) < 10:
                 settings["cycle_data"]["PMode"] = int(arglist[1])
-                write_settings(settings)
+                write_settings(settings, flags=("settings_update",), origin=origin)
                 control["settings_update"] = True
-                enqueue_control_delta(control_delta(set_values={"settings_update": True}), origin=origin)
             else:
                 data["result"] = "ERROR"
                 data["message"] = f"Set PMode out of range(0-9): {arglist[1]}"
@@ -504,6 +502,26 @@ def _cmd_set_splus(data, control, settings, arglist, origin):
     """
     control["s_plus"] = arglist[1] == "true"
     _write_control_delta(control_delta(set_values={"s_plus": control["s_plus"]}), origin)
+
+
+def _cmd_set_sear(data, control, settings, arglist, origin):
+    """POST /api/set/sear/{true/false} for the current Hold."""
+    if arglist[1] not in ("true", "false") or arglist[2] is not None:
+        data["result"] = "ERROR"
+        data["message"] = "Sear requires true or false."
+        return
+    enabled = arglist[1] == "true"
+    if enabled and not active_sear_hold(control):
+        data["result"] = "ERROR"
+        data["message"] = "Sear requires an active Hold."
+        return
+    op = {
+        "op": "hold.set_sear",
+        "enabled": enabled,
+        "cook_id": control.get("cook_id"),
+        "setpoint": control.get("primary_setpoint"),
+    }
+    _write_control_delta(control_delta(ops=[op]), origin)
 
 
 def _cmd_set_lid_open(data, control, settings, arglist, origin):
@@ -967,6 +985,7 @@ _COMMAND_DISPATCH = {
     ("set", "mode"): _cmd_set_mode,
     ("set", "pmode"): _cmd_set_pmode,
     ("set", "splus"): _cmd_set_splus,
+    ("set", "sear"): _cmd_set_sear,
     ("set", "lid_open"): _cmd_set_lid_open,
     ("set", "notify"): _cmd_set_notify,
     ("set", "limit_high"): _cmd_set_notify,

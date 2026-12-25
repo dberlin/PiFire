@@ -17,6 +17,8 @@ describe("LiveState fixture shape", () => {
       "nextMode",
       "displayMode",
       "smokePlus",
+      "sear",
+      "searThermistorsOnly",
       "pwmControl",
       "pMode",
       "hopperLevel",

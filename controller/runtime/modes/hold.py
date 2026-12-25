@@ -23,6 +23,7 @@ from common.modes import Mode
 from common.persistence.learning_trajectory import LearningTrajectoryRepository
 from common.persistence.model_evidence import read_model_evidence
 from common.persistence.protocols import JsonValue
+from common.sear import sear_active, sear_shutdown, sear_target
 from controller.applied_output import (
     AppliedOutput,
     FrameFeedbackDisposition,
@@ -851,6 +852,7 @@ class HoldMode(ControlMode):
     def setup(self):
         self._teardown = _HoldTeardownState()
         self._lid_open_end_wall_time = 0.0
+        self._sear_duty: float | None = None
 
         self._control_trace = None
         self._hold_learning = None
@@ -1405,14 +1407,13 @@ class HoldMode(ControlMode):
     def _publish_safety_ceiling(self, now: float) -> None:
         """Push the grill's configured maximum down to the controller.
 
-        There is no separate limit for the MPC: this is
-        settings['safety']['maxtemp'], the same value the universal max-temp
-        guard trips on. It is read every tick rather than stamped onto a
-        calibration command, so lowering it mid-cook binds the next probe
-        instead of the next operator action.
+        Match the pre-act safety guard, including the temporary Sear ceiling.
+        The stored safety setting is never changed.
         """
         try:
-            configured = self.settings["safety"]["maxtemp"]
+            configured = (
+                sear_shutdown(self.settings) if sear_active(self.control) else self.settings["safety"]["maxtemp"]
+            )
             units = self.settings["globals"]["units"]
             if isinstance(configured, bool) or not isinstance(configured, (int, float)) or not isfinite(configured):
                 raise ValueError("grill maximum temperature is not finite")
@@ -1498,7 +1499,7 @@ class HoldMode(ControlMode):
         raw = self.control.get("mpc_calibration")
         if self.state.lid.open_detected:
             reason = "lid_open"
-        elif self.state.manual_override["auger"] >= now:
+        elif self.state.manual_override["auger"] >= now or sear_active(self.control):
             reason = "manual_override"
         elif result.stale_state is ResultStaleState.STALE:
             reason = "stale_result"
@@ -1791,6 +1792,7 @@ class HoldMode(ControlMode):
         if self._admit_clock() is None:
             return
         inhibition = self._decide_safety_manual_lid_inhibition(context, runner_result)
+        context = self._update_sear(context, inhibition)
         framed_pulse = self._advance_or_reset_framed_pulse(
             context,
             runner_result,
@@ -2200,6 +2202,45 @@ class HoldMode(ControlMode):
             framed_feedback_due=framed_feedback_due,
         )
 
+    def _update_sear(self, context: _HoldTickContext, inhibition: _HoldInhibitionDecision) -> _HoldTickContext:
+        """Switch fuel authority without carrying pulse credit across a takeover."""
+        controller = self.state.controller
+        duty = None
+        if sear_active(self.control) and inhibition.permit_framed_pulse and controller.pulse_result_revision > 0:
+            maximum = min(controller.pulse_maximum_duty, self.settings["cycle_data"]["u_max"])
+            duty = maximum if context.ptemp < sear_target(self.settings) else 0.0
+        if duty == self._sear_duty:
+            return context
+        previous = self._sear_duty
+        self._sear_duty = duty
+        if not inhibition.permit_framed_pulse:
+            # An existing lid, manual or safety inhibition already owns the outputs.
+            return context
+        if previous is None:
+            self._emit_trajectory_boundary(TrajectoryBreakReason.MANUAL, self.ctx.clock.wall_time(), "sear")
+        event = SafetyEventType.MANUAL_RELEASE if duty is None else SafetyEventType.MANUAL_TAKEOVER
+        detail = "Sear off" if duty is None else "Sear target reached" if duty == 0 else "Sear on"
+        if not self._cancel_active_framed_calibration(
+            "manual_override",
+            now=context.monotonic_s,
+            ptemp=context.ptemp,
+            reset_reason=PulseResetReason.MANUAL,
+            inhibit_reason=InhibitReason.MANUAL_OVERRIDE,
+            terminal_feedback=True,
+            safety_event=event,
+            safety_detail=detail,
+        ):
+            self._inhibit_framed_pulse(
+                PulseResetReason.MANUAL,
+                context.monotonic_s,
+                InhibitReason.MANUAL_OVERRIDE,
+                ptemp=context.ptemp,
+                terminal_feedback=True,
+                safety_event=event,
+                safety_detail=detail,
+            )
+        return replace(context, output_status=self._hold_output_status(self.grill.get_output_status()))
+
     def _advance_or_reset_framed_pulse(
         self,
         context: _HoldTickContext,
@@ -2247,7 +2288,8 @@ class HoldMode(ControlMode):
                         prior_fan_duty=applied_state.fan_duty,
                         controls_fan=controller.controls_fan,
                         lid_open=self.state.lid.open_detected,
-                        manual_override_active=self.state.manual_override["auger"] >= context.monotonic_s,
+                        manual_override_active=self._sear_duty is not None
+                        or self.state.manual_override["auger"] >= context.monotonic_s,
                         lifecycle_event=lifecycle,
                     )
                 )
@@ -2286,6 +2328,10 @@ class HoldMode(ControlMode):
             context.output_status.auger,
             sample=self._framed_sample(context.ptemp, acquired_at_s=context.acquired_at_s),
             prior_output_source=prior_output_source,
+            manual_duty=self._sear_duty,
+        )
+        self.state.cycle.ratio = self.state.cycle.raw_ratio = (
+            controller.pulse_requested_duty if self._sear_duty is None else result.decision.latched_request
         )
         return _HoldFramedPulse(
             result=result,
@@ -2343,7 +2389,8 @@ class HoldMode(ControlMode):
                     pulse_result.decision.delivered_on_s,
                     source=classify_output_source(
                         lid_open=self.state.lid.open_detected,
-                        manual_override_active=self.state.manual_override["auger"] >= now,
+                        manual_override_active=self._sear_duty is not None
+                        or self.state.manual_override["auger"] >= now,
                     ),
                     prior_output_source=(None if trace is None else trace.applied_state.output_source),
                 )
@@ -2498,6 +2545,15 @@ class HoldMode(ControlMode):
                 self.state.timers.auger_toggle = now
                 self.state.lid.expires = now + settings["cycle_data"]["LidOpenPauseTime"]
                 self._lid_open_end_wall_time = self.ctx.clock.wall_time() + settings["cycle_data"]["LidOpenPauseTime"]
+
+        if sear_active(control):
+            if not self.state.lid.open_detected and self.state.manual_override["fan"] < now:
+                status = grill_platform.get_output_status()
+                if not status["fan"]:
+                    start_fan(grill_platform, settings)
+                elif settings["platform"]["dc_fan"] and status["pwm"] != settings["pwm"]["max_duty_cycle"]:
+                    grill_platform.set_duty_cycle(settings["pwm"]["max_duty_cycle"])
+            return
 
         if (
             settings["platform"]["dc_fan"]
@@ -2761,6 +2817,9 @@ class HoldMode(ControlMode):
             self.grill.igniter_off()
             self.grill.power_off()
             teardown.phase = _TeardownPhase.HARDWARE_OFF
+            if self.control is not None and self.control.get("sear") is True:
+                self.control["sear"] = False
+                self.ctx.store.write_control_snapshot(self.control, origin="control")
         if teardown.discontinuity_reason is not None and not teardown.discontinuity_boundary_recorded:
             self.control["manual"]["change"] = False
             self.control["manual"]["output"] = False
@@ -2800,7 +2859,9 @@ class HoldMode(ControlMode):
                         pulse_result.decision.delivered_on_s,
                         source=classify_output_source(
                             lid_open=self.state.lid.open_detected,
-                            manual_override_active=(self.state.manual_override["auger"] >= monotonic_s),
+                            manual_override_active=(
+                                self._sear_duty is not None or self.state.manual_override["auger"] >= monotonic_s
+                            ),
                         ),
                         prior_output_source=(teardown.prior_output_source),
                         dispatch=not bool(pulse_result.decision.completed_frames),
@@ -2836,7 +2897,9 @@ class HoldMode(ControlMode):
                         )
                         source = classify_output_source(
                             lid_open=self.state.lid.open_detected,
-                            manual_override_active=(self.state.manual_override["auger"] >= monotonic_s),
+                            manual_override_active=(
+                                self._sear_duty is not None or self.state.manual_override["auger"] >= monotonic_s
+                            ),
                         )
                         reset_dispatch = _FramedDispatchState(
                             result=runtime.reset(

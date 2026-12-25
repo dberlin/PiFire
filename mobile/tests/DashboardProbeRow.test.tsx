@@ -77,6 +77,20 @@ beforeEach(() => {
   live.dash = FIXTURE_DASH;
 });
 
+it("shows a single thermistor warning next to the active Sear control", async () => {
+  live.dash = {
+    ...FIXTURE_DASH,
+    currentMode: "Hold",
+    tempUnits: "C",
+    sear: true,
+    searThermistorsOnly: true,
+    primaryProbe: { ...FIXTURE_DASH.primaryProbe, setTemp: 343 },
+  };
+  const { getByText, getByRole } = await render(<Dashboard />);
+  expect(getByText(/Thermistors.*300°C.*343°C/)).toBeVisible();
+  expect(getByRole("switch", { name: "Sear", checked: true })).toBeEnabled();
+});
+
 describe("the probe row", () => {
   it.each([1, 2, 3, 4, 5, 6])("renders every probe when there are %i", async (n) => {
     expect(await cardWidths(n)).toHaveLength(n);

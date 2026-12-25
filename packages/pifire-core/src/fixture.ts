@@ -19,6 +19,8 @@ export const FIXTURE_DASH = {
   nextMode: "Stop",
   displayMode: "Stop",
   smokePlus: false,
+  sear: false,
+  searThermistorsOnly: false,
   pwmControl: false,
   pMode: 2,
   hopperLevel: 100,

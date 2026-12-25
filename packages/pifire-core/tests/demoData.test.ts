@@ -33,6 +33,19 @@ describe("demo simulator", () => {
     expect(demoDashAt(10000).foodProbes[0].temp).toBe(205);
   });
 
+  it("heats continuously in Sear, then resumes the original Hold cycle", () => {
+    const hold = demoDashAt(120);
+    const searing = demoDashAt(138, { ...hold, sear: true });
+    expect(searing.sear).toBe(true);
+    expect(searing.primaryProbe.setTemp).toBe(650);
+    expect(searing.outputs.auger).toBe(true);
+    expect(temp(searing.primaryProbe.temp)).toBeGreaterThan(temp(hold.primaryProbe.temp));
+    const resumed = demoDashAt(158, { ...searing, sear: false });
+    expect(resumed.outputs.auger).toBe(false);
+    expect(resumed.primaryProbe.setTemp).toBe(225);
+    expect(temp(resumed.primaryProbe.temp)).toBeLessThan(temp(searing.primaryProbe.temp));
+  });
+
   it("auger pulses on and off over its cycle", () => {
     expect(demoDashAt(5).outputs.auger).toBe(true);
     expect(demoDashAt(18).outputs.auger).toBe(false);

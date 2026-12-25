@@ -1049,6 +1049,26 @@
       "title": "SetPrimarySetpointCommandRequest",
       "type": "object"
     },
+    "SetSearCommandRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "operation": {
+          "const": "set_sear",
+          "title": "Operation",
+          "type": "string"
+        }
+      },
+      "required": [
+        "operation",
+        "enabled"
+      ],
+      "title": "SetSearCommandRequest",
+      "type": "object"
+    },
     "SetSmokePlusCommandRequest": {
       "additionalProperties": false,
       "properties": {
@@ -1496,6 +1516,7 @@
           "set_mode": "#/$defs/SetModeCommandRequest",
           "set_p_mode": "#/$defs/SetPModeCommandRequest",
           "set_primary_setpoint": "#/$defs/SetPrimarySetpointCommandRequest",
+          "set_sear": "#/$defs/SetSearCommandRequest",
           "set_smoke_plus": "#/$defs/SetSmokePlusCommandRequest",
           "set_units": "#/$defs/SetUnitsCommandRequest",
           "system": "#/$defs/SystemCommandRequest",
@@ -1517,6 +1538,9 @@
         },
         {
           "$ref": "#/$defs/SetSmokePlusCommandRequest"
+        },
+        {
+          "$ref": "#/$defs/SetSearCommandRequest"
         },
         {
           "$ref": "#/$defs/SetPModeCommandRequest"
@@ -1640,6 +1664,7 @@
     "SetModeCommandRequest",
     "SetPModeCommandRequest",
     "SetPrimarySetpointCommandRequest",
+    "SetSearCommandRequest",
     "SetSmokePlusCommandRequest",
     "SetUnitsCommandRequest",
     "SystemCommand",

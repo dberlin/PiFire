@@ -2119,6 +2119,9 @@ class GreyLearningOrchestrator:
             raise TypeError("evaluation_config must be an EvaluationConfig")
         self.worker = GreyFitWorker() if worker is None else worker
         self._pending_request: FitRequest | None = None
+        # Never retire a solver while the observation worker is freezing
+        # projections from it. Fitting, native setup and persistence stay outside.
+        self._candidate_lock = threading.RLock()
         self._prepared: CandidatePreparation | None = None
         self._evaluator: Any | None = None
         self._evaluation_cursor = 0
@@ -2176,6 +2179,10 @@ class GreyLearningOrchestrator:
         return self
 
     def _release_prepared(self) -> None:
+        with self._candidate_lock:
+            self._release_candidate_locked()
+
+    def _release_candidate_locked(self) -> None:
         if (
             self._prepared is not None
             and self._prepared.accepted
@@ -2339,7 +2346,8 @@ class GreyLearningOrchestrator:
         del identifiability
         self.start()
         reason = frame_rejection(frame, self.identity.role_generation)
-        completed = () if self._evaluator is None else self._evaluator.observe(frame)
+        evaluator = self._evaluator
+        completed = () if evaluator is None else evaluator.observe(frame)
         decision = HistoryDecision(reason is None, () if reason is None else (reason,))
         trigger = TriggerDecision(False, ("persistent-corpus",), 0.0, 0)
         return GreyLearningObservation(
@@ -2413,19 +2421,20 @@ class GreyLearningOrchestrator:
             controller_factory=self.controller_factory,
             timing_probe=self.timing_probe,
         )
-        self._release_prepared()
-        self._prepared = prepared
-        if prepared.accepted:
-            from controller.model_learning.evaluation import CausalForecastEvaluator
+        with self._candidate_lock:
+            self._release_candidate_locked()
+            self._prepared = prepared
+            if prepared.accepted:
+                from controller.model_learning.evaluation import CausalForecastEvaluator
 
-            self._evaluator = CausalForecastEvaluator(
-                role_generation=request.parent_incumbent_generation,
-                candidate_generation=request.candidate_generation,
-            )
-            self._evaluation_cursor = 0
-            self._evaluation_epoch = 0
-            self._consecutive_wins = 0
-            self._resumed_from_previous_cook = False
+                self._evaluator = CausalForecastEvaluator(
+                    role_generation=request.parent_incumbent_generation,
+                    candidate_generation=request.candidate_generation,
+                )
+                self._evaluation_cursor = 0
+                self._evaluation_epoch = 0
+                self._consecutive_wins = 0
+                self._resumed_from_previous_cook = False
         return GreyLearningDelivery(message, (), prepared)
 
     def restore_persisted_challenger(

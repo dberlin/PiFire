@@ -22,6 +22,7 @@ export interface CommandClient {
   setMode(mode: GrillMode): Promise<CommandResult>;
   hold(tempF: number): Promise<CommandResult>;
   setSmokePlus(on: boolean): Promise<CommandResult>;
+  setSear(on: boolean): Promise<CommandResult>;
   setPMode(n: number): Promise<CommandResult>;
   prime(
     grams: number,
@@ -147,6 +148,7 @@ export function createCommand(baseUrl: string): CommandClient {
     setMode: (mode) => post(baseUrl, ["set", "mode", mode]),
     hold: (tempF) => post(baseUrl, ["set", "psp", Math.round(tempF)]),
     setSmokePlus: (on) => post(baseUrl, ["set", "splus", on ? "true" : "false"]),
+    setSear: (on) => post(baseUrl, ["set", "sear", on ? "true" : "false"]),
     setPMode: (n) => post(baseUrl, ["set", "pmode", n]),
     prime: (grams, next) =>
       post(baseUrl, next ? ["set", "mode", "prime", grams, next] : ["set", "mode", "prime", grams]),

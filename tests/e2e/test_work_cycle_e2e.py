@@ -37,6 +37,7 @@ from tests.characterization.fixtures import base_control, base_pellet_db, base_s
 from tests.characterization.harness import run_mode
 from tests.fakes.grill import FakeGrillPlatform
 from tests.fakes.probes import FakeProbes
+from tests.fakes.runner import FakeControllerRunner
 
 
 @pytest.fixture
@@ -80,6 +81,37 @@ def run_sqlite_scenario(
         runner=runner,
         store=store,
     )
+
+
+@pytest.mark.parametrize("old,new,expected", [(550, 650, "Hold"), (650, 550, "Error")])
+def test_hold_uses_edited_limit_on_next_tick(monkeypatch, store, old, new, expected):
+    settings = runtime_persistence.read_settings()
+    settings["safety"]["maxtemp"] = old
+
+    class EditingProbes(FakeProbes):
+        def read_probes(self, **kwargs):
+            sample = super().read_probes(**kwargs)
+            if len(self.read_calls) == 3:  # first in-loop reading
+                edited = runtime_persistence.read_settings()
+                edited["safety"]["maxtemp"] = new
+                runtime_persistence.write_settings(edited)
+            return sample
+
+    runner = FakeControllerRunner()
+    result = run_sqlite_scenario(
+        monkeypatch,
+        store,
+        "Hold",
+        settings=settings,
+        control_data=base_control(mode="Hold"),
+        pellet_db=base_pellet_db(),
+        probes=EditingProbes().script([200, 200, 200, 560]),
+        probe_cap=4,
+        runner=runner,
+    )
+    assert result.final_control["mode"] == expected
+    assert runner.submitted_temps == ([200, 560] if expected == "Hold" else [200])
+    assert result.final_control["settings_update"] is False
 
 
 def test_e2e_smoke_over_maxtemp_triggers_error_and_notifies(monkeypatch, store):

@@ -19,6 +19,7 @@ function stubCommand(): CommandClient {
     setMode: rs.fn(async () => OK),
     hold: rs.fn(async () => OK),
     setSmokePlus: rs.fn(async () => OK),
+    setSear: rs.fn(async () => OK),
     setPMode: rs.fn(async () => OK),
     prime: rs.fn(async () => OK),
     timerStart: rs.fn(async () => OK),
@@ -188,7 +189,33 @@ describe("ControlButtons", () => {
     }
   });
 
-  it("Cooking mode renders Smoke / Hold / Smoke+ / Shutdown / Stop", () => {
+  it("sends Sear on and off in one tap and follows the dashboard's pressed state", async () => {
+    const command = stubCommand();
+    const props = { apiBase: "", command, disabled: false };
+    const { rerender } = render(<ControlButtons {...props} dash={at("Hold")} />);
+    await userEvent.click(screen.getByRole("button", { name: "Sear", pressed: false }));
+    expect(command.setSear).toHaveBeenCalledWith(true);
+    rerender(<ControlButtons {...props} dash={at("Hold", { sear: true })} />);
+    const active = screen.getByRole("button", { name: "Sear", pressed: true });
+    expect(active).not.toHaveAttribute("data-pending");
+    await userEvent.click(active);
+    expect(command.setSear).toHaveBeenLastCalledWith(false);
+  });
+
+  it("resumes Hold without opening an editor seeded with the Sear target", async () => {
+    const command = stubCommand();
+    const dash = at("Hold", {
+      sear: true,
+      primaryProbe: { ...FIXTURE_DASH.primaryProbe, setTemp: 650 },
+    });
+    render(<ControlButtons apiBase="" dash={dash} command={command} disabled={false} />);
+    await userEvent.click(screen.getByRole("button", { name: "Hold" }));
+    expect(command.setSear).toHaveBeenCalledWith(false);
+    expect(command.hold).not.toHaveBeenCalled();
+    expect(screen.queryByRole("spinbutton")).toBeNull();
+  });
+
+  it("Hold keeps the cook controls alongside Sear", () => {
     render(
       <ControlButtons apiBase="" dash={at("Hold")} command={stubCommand()} disabled={false} />,
     );

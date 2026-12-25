@@ -43,7 +43,10 @@ export function useLiveState(): LiveStateResult {
   useEffect(() => {
     if (FORCE_DEMO) {
       const start = monotonicNowMs();
-      const tick = () => setLive(demoDashAt((monotonicNowMs() - start) / 1000));
+      const tick = () => {
+        const elapsed = (monotonicNowMs() - start) / 1000;
+        setLive((previous) => demoDashAt(elapsed, previous));
+      };
       tick();
       const id = window.setInterval(tick, 1000);
       return () => window.clearInterval(id);
@@ -104,7 +107,16 @@ export function useLiveState(): LiveStateResult {
     return () => window.clearInterval(id);
   }, [receivedMonotonicMs]);
 
-  const command = useMemo(() => createCommand(TARGET_URL), []);
+  const command = useMemo(() => {
+    const client = createCommand(TARGET_URL);
+    if (FORCE_DEMO) {
+      client.setSear = async (on) => {
+        setLive((previous) => demoDashAt(previous.durations.modeElapsedS ?? 0, previous, on));
+        return { ok: true, message: "" };
+      };
+    }
+    return client;
+  }, []);
   const projected = FORCE_DEMO
     ? { live, controlAlive: true }
     : projectLiveSnapshot(live, receivedMonotonicMs, nowMonotonicMs, phase === "live");

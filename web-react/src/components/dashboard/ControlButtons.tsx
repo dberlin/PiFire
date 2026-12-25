@@ -195,6 +195,7 @@ export function ControlButtons({
             className="pf-btn"
             data-pending={waiting ? "true" : undefined}
             aria-busy={waiting || undefined}
+            aria-pressed={b.pressed}
             disabled={off}
             style={{
               // A primary button is already filled with the accent, so lighting

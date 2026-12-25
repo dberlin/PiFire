@@ -19,19 +19,19 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.fakes.clock import clock_stamp
-
 from common.common import display_sleep_timeout
 from common.persistence import runtime as persistence_runtime
 from common.persistence.control import (
     execute_control_writes,
     read_control,
+    read_pending_control_writes,
     write_control_snapshot,
 )
 from common.persistence.runtime import (
     read_settings,
     write_settings,
 )
+from tests.fakes.clock import clock_stamp
 
 
 def test_settings_update_persists_delta_and_sets_flag(client):
@@ -43,6 +43,48 @@ def test_settings_update_persists_delta_and_sets_flag(client):
 
     execute_control_writes(timer_now=clock_stamp())
     assert read_control()["settings_update"] is True
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "flags"),
+    [
+        ("/api/settings", None),
+        ("/api/settings_update", []),
+        ("/api/settings_update", ["settings_update"]),
+        ("/api/settings_update", ["distance_update"]),
+    ],
+)
+def test_max_temp_save_during_hold_requests_one_settings_reload(client, endpoint, flags):
+    control = read_control()
+    control.update(mode="Hold", settings_update=False)
+    write_control_snapshot(control, origin="test")
+    safety = read_settings()["safety"]
+    safety["maxtemp"] += 100
+    delta = {"safety": safety}
+    body = delta if flags is None else {"settings": delta, "flags": flags}
+
+    response = client.post(endpoint, json=body)
+
+    assert response.get_json()["result"] == "success"
+    assert read_settings()["safety"]["maxtemp"] == safety["maxtemp"]
+    (pending,) = read_pending_control_writes()
+    assert pending["set"] == {"settings_update": True, **dict.fromkeys(flags or (), True)}
+    execute_control_writes(timer_now=clock_stamp())
+    live = read_control()
+    assert live["settings_update"] is True
+    assert live["mode"] == "Hold"
+
+
+def test_other_safety_edits_with_unchanged_max_temp_do_not_request_reload(client):
+    _reset_settings_update_flag()
+    safety = read_settings()["safety"]
+    safety["minstartuptemp"] += 1
+    response = client.post("/api/settings_update", json={"settings": {"safety": safety}, "flags": []})
+
+    assert response.get_json()["result"] == "success"
+    assert read_settings()["safety"]["minstartuptemp"] == safety["minstartuptemp"]
+    execute_control_writes(timer_now=clock_stamp())
+    assert read_control()["settings_update"] is False
 
 
 def test_settings_update_empty_flags_sets_none(client):

@@ -272,7 +272,7 @@ def test_edit_rejects_apply_target_instead_of_silently_ignoring_it(client):
 
 @pytest.mark.parametrize("operation", ["create", "update"])
 def test_profile_and_reload_enqueue_roll_back_together(monkeypatch, operation):
-    from common.app import enqueue_control_delta
+    from common.persistence.control import enqueue_control_delta
     from common.probe_profiles import create_probe_profile, update_probe_profile
     from common.web_contracts.operations import ProfileInput, ProfileValues
 
@@ -280,7 +280,7 @@ def test_profile_and_reload_enqueue_roll_back_together(monkeypatch, operation):
         enqueue_control_delta(delta, origin=origin)
         raise RuntimeError("Simulated persistence interruption")
 
-    monkeypatch.setattr("common.app.enqueue_control_delta", enqueue_then_fail)
+    monkeypatch.setattr("common.persistence.runtime.enqueue_control_delta", enqueue_then_fail)
     before = read_settings()
     with pytest.raises(RuntimeError, match="Simulated persistence interruption"):
         if operation == "create":

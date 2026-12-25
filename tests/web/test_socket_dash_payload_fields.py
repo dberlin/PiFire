@@ -14,6 +14,8 @@ import pytest
 from pydantic import ValidationError
 
 from common.clock_domain import RuntimeClockDomain
+from common.modes import Mode, StatusState
+from common.persistence.control import read_control, write_control_snapshot
 from common.persistence.runtime import (
     CONTROL_HEARTBEAT_KEY,
     flush_current,
@@ -99,6 +101,48 @@ def test_the_limit_tracks_the_setting_rather_than_a_constant(ds):
     write_settings(settings)
 
     assert _dash_data()["safetyMaxTemp"] == 412
+
+
+@pytest.mark.parametrize(("units", "target"), (("F", 650), ("C", 343)))
+def test_sear_projects_its_effective_target_without_replacing_normal_limits(ds, units, target):
+    settings = read_settings()
+    settings["globals"]["units"] = units
+    settings["safety"]["maxtemp"] = 500
+    write_settings(settings)
+    control = read_control()
+    control.update(
+        mode=Mode.HOLD, status=StatusState.ACTIVE, updated=False, cook_id="cook-1", primary_setpoint=225, sear=True
+    )
+    write_control_snapshot(control, origin="test")
+
+    data = _dash_data()
+    assert data["sear"] is True
+    assert data["primaryProbe"]["setTemp"] == target
+    assert data["safetyMaxTemp"] == 500
+    assert read_control()["primary_setpoint"] == 225
+
+    write_control_snapshot({**control, "mode": Mode.SMOKE}, origin="test")
+    data = _dash_data()
+    assert data["sear"] is False
+    assert data["primaryProbe"]["setTemp"] != target
+
+
+def test_dash_reports_thermistor_only_before_entering_sear(ds):
+    settings = read_settings()
+    mapping = settings["probe_settings"]["probe_map"]
+    for device in mapping["probe_devices"]:
+        device["module_filename"] = "ads1115"
+    for probe in mapping["probe_info"]:
+        probe["profile"]["B"] = 0.00024
+    write_settings(settings)
+
+    data = _dash_data()
+    assert data["sear"] is False
+    assert data["searThermistorsOnly"] is True
+
+    mapping["probe_devices"][0]["module_filename"] = "unknown"
+    write_settings(settings)
+    assert _dash_data()["searThermistorsOnly"] is False
 
 
 def test_payload_carries_the_actuator_duties(ds):

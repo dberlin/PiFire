@@ -298,25 +298,25 @@ def flush_events_records():
 
 
 def unpack_history(datalist):
-    temp_dict = {}  # Create temporary dictionary to store all of the history data lists
-    temp_struct = datalist[0]  # Load the initial history data into a temporary dictionary
-    for key in temp_struct:  # Iterate each of the keys
-        if key in ["P", "F", "NT", "EXD", "AUX"]:
-            temp_dict[key] = {}
-            for subkey in temp_struct[key]:
-                temp_dict[key][subkey] = []
-        else:
-            temp_dict[key] = []  # Create an empty list for any other keys ('T', 'PSP')
-
-    for index in range(len(datalist)):
-        temp_struct = datalist[index]
-        for key, value in temp_struct.items():
-            if key in ["P", "F", "NT", "EXD", "AUX"]:
-                for subkey, subvalue in value.items():
-                    temp_dict[key][subkey].append(subvalue)
+    """Align each series to the original timestamps, including mid-cook probe changes."""
+    columns = {}
+    nested = {"P", "F", "NT", "EXD", "AUX"}
+    size = len(datalist)
+    for index, row in enumerate(datalist):
+        for key, value in row.items():
+            if key in nested:
+                if key not in columns:
+                    columns[key] = {}
+                series = columns[key]
+                for label, reading in value.items():
+                    if label not in series:
+                        series[label] = [None] * size
+                    series[label][index] = reading
             else:
-                temp_dict[key].append(value)  # Append list for any other keys ('T', 'PSP')
-    return temp_dict
+                if key not in columns:
+                    columns[key] = [None] * size
+                columns[key][index] = value
+    return columns
 
 
 def convert_temp(units, temp):

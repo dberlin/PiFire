@@ -188,6 +188,32 @@ def test_failed_revalidation_authority_commit_releases_inert_candidate(
         source.activation.close()
 
 
+def test_revalidation_keeps_the_checkpoint_observer_instead_of_the_local_default(ds) -> None:
+    source = _harness(base_configuration={"est_q_dist": 0.125}, installation_identity_provider=lambda: "source")
+    target = _harness(
+        learning_enabled=True,
+        estimator_kind="kf",
+        base_configuration={"estimator": "kf"},
+        installation_identity_provider=lambda: "target",
+    )
+    try:
+        snapshot = source.runtime.get_model_snapshot()
+        assert snapshot is not None
+        snapshot["active"]["metadata"] = dict(_METADATA)
+        snapshot["identification"] = {"status": "identified"}
+        assert target.runtime.restore_model(snapshot)
+        durable = read_model_challenger()
+        assert durable is not None
+        assert durable.candidate.estimator_kind == "ekf"
+        assert durable.candidate.configuration == source.active.descriptor.configuration
+        assert target.activation.active_pair.descriptor.estimator_kind == "kf"
+    finally:
+        target.runtime.close()
+        target.activation.close()
+        source.runtime.close()
+        source.activation.close()
+
+
 def test_legacy_checkpoint_without_installation_digest_is_revalidated_inertly() -> None:
     source = _harness(installation_identity_provider=lambda: "installation-a")
     target = _harness(

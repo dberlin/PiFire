@@ -134,6 +134,7 @@ export interface HopperView {
 export interface DashView {
   cooking: boolean;
   modeLabel: string;
+  searWarning: string | null;
   liveColor: string;
   units: "F" | "C";
   /** The pit temperature to display. Confirmed-invalid health overrides both
@@ -234,9 +235,12 @@ function hopperView(level: number): HopperView {
 export function deriveView(dash: DashSocketPayload): DashView {
   const mode = dash.currentMode || "Stop";
   const cooking = COOKING_MODES.has(mode);
+  const searing = mode === "Hold" && !dash.recipeStatus?.recipeMode && dash.sear;
   const units = dash.tempUnits;
   const p = dash.primaryProbe;
-  const maxTemp = p.maxTemp > 0 ? p.maxTemp : 600;
+  const setpointInt = Math.round(p.setTemp);
+  const gaugeMax = p.maxTemp > 0 ? p.maxTemp : 600;
+  const maxTemp = searing ? Math.max(gaugeMax, setpointInt) : gaugeMax;
   const probeHealth = projectProbeHealthList(dash.thermocoupleHealth);
   const healthByProbe = new Map(
     probeHealth.map((health) => [`${health.role}\u0000${health.label}`, health] as const),
@@ -291,7 +295,11 @@ export function deriveView(dash: DashSocketPayload): DashView {
 
   return {
     cooking,
-    modeLabel: mode.toUpperCase(),
+    modeLabel: searing ? "SEAR" : mode.toUpperCase(),
+    searWarning:
+      searing && dash.searThermistorsOnly
+        ? `Thermistors typically top out at ${units === "F" ? "572°F" : "300°C"}, below the ${setpointInt}°${units} Sear target.`
+        : null,
     liveColor: cooking ? OK : DIM,
     units,
     tempInt: primary.shown === null ? null : Math.round(primary.shown),
@@ -302,7 +310,7 @@ export function deriveView(dash: DashSocketPayload): DashView {
     maxTemp,
     gaugeFrac: primary.shown === null ? 0 : Math.max(0, Math.min(1, primary.shown / maxTemp)),
     hasSetpoint: p.setTemp > 0,
-    setpointInt: Math.round(p.setTemp),
+    setpointInt,
     hasProbes: probes.length > 0,
     probes,
     fan: outputView(dash.outputs.fan, "var(--accent)", "RUNNING"),

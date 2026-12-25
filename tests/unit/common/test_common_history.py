@@ -22,11 +22,9 @@ def test_history_cap_matches_oracle(ds, oracle):
 def test_duty_keys_are_present_even_when_no_duty_was_recorded(ds):
     """The duty keys must appear on EVERY row, holding None when unrecorded.
 
-    `unpack_history` builds its key set from row 0 of the window, so a key that
-    is present on only some rows is dropped for the whole read whenever the
-    first row lacks it. A history window spanning the v8 migration -- old rows
-    with NULL duty, new rows with real duty -- would silently lose the duty
-    series entirely if these keys were emitted conditionally the way EXD is.
+    A history window spanning the v8 migration contains old rows with NULL
+    duty alongside new rows with real duty. The raw row contract distinguishes
+    unrecorded values from measured zero independently of chart alignment.
     """
     c.write_history(SAMPLE)  # no "duty" key at all, as pre-v8 rows have
     row = c.read_history()[0]

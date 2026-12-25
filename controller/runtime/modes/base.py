@@ -22,6 +22,7 @@ from common.clock_domain import ClockStamp, continuity_lost
 from common.learning_trajectory import TrajectoryBreakReason
 from common.modes import Mode, StatusState
 from common.process_mon import Process_Monitor
+from common.sear import sear_active
 from common.system import restart_control
 from common.timer import checkpoint_timer, parse_timer, pause_timer, restore_timer, start_timer
 from controller.runtime.heartbeat import stamp_control_heartbeat
@@ -36,7 +37,7 @@ from controller.runtime.logic.fan import start_fan
 from controller.runtime.logic.pwm import ramp_params
 from controller.runtime.logic.smartstart import profile_cycle
 from controller.runtime.system_commands import process_system_commands
-from controller.runtime.transitions import TransitionKind, evaluate_phase, request_transition
+from controller.runtime.transitions import TransitionKind, evaluate_phase, over_max_temp_guard, request_transition
 from distance.intervals import HOPPER_LEVEL_REFRESH_INTERVAL
 from probes.thermocouple_health import ThermocoupleEvidence
 from probes.thermocouple_inference import ThermocoupleExcitationContext
@@ -1487,6 +1488,7 @@ class ControlMode:
         self.state.manual_override = manual_override
 
         # ============ Main Work Cycle ============
+        over_limit_since = None
         while status == "Active":
             stamp = self._admit_clock()
             if stamp is None:
@@ -1567,8 +1569,34 @@ class ControlMode:
             if isinstance(ptemp, (int, float)):
                 self._last_valid_ptemp = ptemp
                 self._last_valid_ptemp_monotonic_s = self._last_probe_monotonic_s
-            # Manual outputs are fenced behind the fresh primary health check.
-            self._apply_manual_overrides(control, now, current_output_status)
+            # In ordinary Hold a small excursion cuts heat on the FIRST
+            # sample, but a latched Error needs a full second above the limit.
+            # Continue servicing health, operator commands and the clock while
+            # waiting; never run the controller or a manual override on a spike.
+            if mode == Mode.HOLD and over_max_temp_guard(self, ctx, control, ptemp, now):
+                if over_limit_since is None:
+                    over_limit_since = now
+                    self._on_safety_event("temperature_guard", now)
+                    if grill_platform.get_output_status()["auger"]:
+                        grill_platform.auger_off()
+                    if current_output_status["igniter"]:
+                        grill_platform.igniter_off()
+                    self._emit_trajectory_boundary(
+                        TrajectoryBreakReason.SAFETY, ctx.clock.wall_time(), "temperature-guard"
+                    )
+                if control["manual"]["change"] in ("auger", "igniter"):
+                    control["manual"]["change"] = False
+                    control["manual"]["output"] = False
+                    ctx.store.write_control_snapshot(control, origin="control")
+                excess = ptemp - self.settings["safety"]["maxtemp"]
+                margin = 5.0 if self.settings["globals"]["units"] == "F" else 5.0 / 1.8
+                if not sear_active(control) and excess < margin and now - over_limit_since < 1.0:
+                    ctx.clock.sleep(0.05)
+                    continue
+            else:
+                over_limit_since = None
+                # Manual outputs are fenced behind the fresh primary health check.
+                self._apply_manual_overrides(control, now, current_output_status)
 
             # ---- SAFETY (before mode-specific actuation) ----
             # Declarative pre_act guards, evaluated BEFORE the merged on_tick so
@@ -1577,12 +1605,13 @@ class ControlMode:
             # max-temp trip (walked first, so it keeps priority), then the mode's
             # flameout edges (GUARDS["Smoke"]/["Hold"]). A fired guard breaks.
             if evaluate_phase(self, ctx, "pre_act", now, ptemp):
-                self._emit_trajectory_boundary(
-                    TrajectoryBreakReason.SAFETY,
-                    ctx.clock.wall_time(),
-                    "temperature-guard",
-                )
-                self._on_safety_event("temperature_guard", now)
+                if over_limit_since is None:
+                    self._emit_trajectory_boundary(
+                        TrajectoryBreakReason.SAFETY,
+                        ctx.clock.wall_time(),
+                        "temperature-guard",
+                    )
+                    self._on_safety_event("temperature_guard", now)
                 break
 
             # ---- mode-specific per-tick safety check (base default no-op now

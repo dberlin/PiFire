@@ -81,6 +81,8 @@ type Paused = boolean;
 type Recipemode = boolean;
 type Step = number;
 type Safetymaxtemp = number;
+type Sear = boolean;
+type Searthermistorsonly = boolean;
 type Shutdownduration = number;
 type Smokeplus = boolean;
 type Startduration = number;
@@ -212,6 +214,8 @@ export interface DashSocketPayload {
   pwmControl: Pwmcontrol;
   recipeStatus: RecipeStatusPayload;
   safetyMaxTemp: Safetymaxtemp;
+  sear: Sear;
+  searThermistorsOnly: Searthermistorsonly;
   shutdownDuration: Shutdownduration;
   smokePlus: Smokeplus;
   startDuration: Startduration;

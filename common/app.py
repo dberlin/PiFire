@@ -20,12 +20,8 @@ from common.common import (
     metric_duration_display,
     seconds_to_string,
 )
-from common.control_delta import control_delta
 from common.defaults import metrics_items
 from common.modes import Mode
-from common.persistence.control import (
-    enqueue_control_delta,
-)
 from common.persistence.history import (
     read_all_metrics,
     read_history,
@@ -446,9 +442,8 @@ def save_settings_and_flag_update(settings, control, *flags, origin="app", ops=N
     control write" helper for the repeated persistence tail used by several
     settings/admin/socket_io actions.
 
-    Writes `settings` to disk, sets `control[flag] = True` for each flag name in
-    `flags`, then queues a delta naming ONLY those flags. Mutates `control` in
-    place.
+    Persist the requested flags in the same delta as any required safety
+    reload, then reflect the caller's flags in `control` in place.
 
     These are one-shot REQUEST flags: the control loop acts on them and clears
     them. Under the old whole-dict write, a concurrent writer's stale snapshot
@@ -468,10 +463,9 @@ def save_settings_and_flag_update(settings, control, *flags, origin="app", ops=N
     assignment). One envelope rather than two writes, so the flags and the ops
     cannot be drained a batch apart.
     """
-    write_settings(settings)
+    write_settings(settings, flags=flags, origin=origin, ops=ops)
     for flag in flags:
         control[flag] = True
-    enqueue_control_delta(control_delta(set_values={flag: True for flag in flags}, ops=ops), origin=origin)
 
 
 def api_response(result, message=None, data=None):

@@ -11,6 +11,7 @@ function stubCommand(): CommandClient {
     setMode: rs.fn(async () => OK),
     hold: rs.fn(async () => OK),
     setSmokePlus: rs.fn(async () => OK),
+    setSear: rs.fn(async () => OK),
     setPMode: rs.fn(async () => OK),
     prime: rs.fn(async () => OK),
     timerStart: rs.fn(async () => OK),
@@ -214,16 +215,23 @@ describe("buttonsForMode", () => {
   });
 
   it.each(["Startup", "Smoke", "Hold", "Reignite", "Shutdown", "SomeUnknownMode"])(
-    "%s (active/unknown mode) renders Smoke / Hold / Smoke+ / Shutdown / Stop",
+    "%s offers Sear only in Hold and keeps both exits",
     (mode) => {
       const buttons = buttonsForMode(at(mode));
-      expect(buttons.map((b) => b.label)).toEqual(["Smoke", "Hold", "Smoke+", "Shutdown", "Stop"]);
+      expect(buttons.map((b) => b.label)).toEqual([
+        "Smoke",
+        "Hold",
+        "Smoke+",
+        ...(mode === "Hold" ? ["Sear"] : []),
+        "Shutdown",
+        "Stop",
+      ]);
       expect(buttons[0].action.type).toBe("command");
       expect(buttons[1].action.type).toBe("setpoint");
       expect(buttons[2].action.type).toBe("command");
-      expect(buttons[3].action.type).toBe("confirm");
-      expect(buttons[4].action.type).toBe("confirm");
-      expect(buttons[4].variant).toBe("danger");
+      expect(buttons.at(-2)?.action.type).toBe("confirm");
+      expect(buttons.at(-1)?.action.type).toBe("confirm");
+      expect(buttons.at(-1)?.variant).toBe("danger");
     },
   );
 
@@ -261,6 +269,18 @@ describe("buttonsForMode", () => {
     const hold = buttonsForMode(at("Hold")).find((b) => b.label === "Hold");
     expect(hold?.disabled).toBeUndefined();
     expect(hold?.action.type).toBe("setpoint");
+  });
+
+  it.each([false, true])("toggles Sear directly from the reported state %s", async (sear) => {
+    const buttons = buttonsForMode(at("Hold", { sear }));
+    const toggle = buttons.find((b) => b.label === "Sear");
+    if (toggle?.action.type !== "command") throw new Error("Sear is not a direct command");
+    expect(toggle.variant).toBe(sear ? "accent" : undefined);
+    const command = stubCommand();
+    await toggle.action.run(command);
+    expect(command.setSear).toHaveBeenCalledWith(!sear);
+    expect(command.hold).not.toHaveBeenCalled();
+    expect(command.setMode).not.toHaveBeenCalled();
   });
 
   it("Smoke+ variant reflects dash.smokePlus and toggles the opposite value", async () => {
@@ -410,8 +430,10 @@ describe("buttonsForMode during a recipe", () => {
   it("keys off recipeStatus.recipeMode, not the mode string", () => {
     // The controller publishes the boolean; currentMode can read as the running
     // SUB-mode (controller/runtime/modes/base.py:478).
-    const labels = buttonsForMode(inRecipe({}, "Smoke")).map((b) => b.label);
-    expect(labels).toEqual(["Next Step", "Shutdown", "Stop"]);
+    for (const mode of ["Smoke", "Hold"]) {
+      const labels = buttonsForMode(inRecipe({}, mode)).map((b) => b.label);
+      expect(labels).toEqual(["Next Step", "Shutdown", "Stop"]);
+    }
   });
 
   it("is unaffected when recipeMode is false even in mode Recipe", () => {

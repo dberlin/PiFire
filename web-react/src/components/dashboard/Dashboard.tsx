@@ -358,6 +358,11 @@ export function Dashboard({
               )}
             </div>
 
+            {view.searWarning && (
+              <div role="status" className="pf-dash-sear-warning">
+                {view.searWarning}
+              </div>
+            )}
             <ControlButtons
               dash={dash}
               command={command}

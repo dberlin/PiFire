@@ -45,8 +45,9 @@ class _FakeNotifier:
     def __init__(self):
         self.sent = []
 
-    def send(self, name):
+    def send(self, name, *, temperature_trip=None):
         self.sent.append(name)
+        self.temperature_trip = temperature_trip
 
 
 class _FakeCtx:
@@ -187,6 +188,16 @@ def test_flameout_predicates_setup_vs_inloop_read_different_temps():
     assert transitions_mod.flameout_error_setup(mode_obj, None, control, ptemp=100, now=0) is False
     # inloop: ptemp 100 < 150 with retries 0 -> ERROR
     assert transitions_mod.flameout_error_inloop(mode_obj, None, control, ptemp=100, now=0) is True
+
+
+def test_sear_alarm_uses_effective_limit_before_transition_clears_hold():
+    control = _control("Hold", status="active", cook_id="cook-a", sear=True)
+    mode = _FakeMode("Hold", control, settings={"safety": {"maxtemp": 550}, "globals": {"units": "F"}})
+    notifier = _FakeNotifier()
+    ctx = _FakeCtx(_FakeStore(control), notifier)
+    assert evaluate_phase(mode, ctx, "pre_act", now=3, ptemp=800)
+    assert control["mode"] == "Error"
+    assert notifier.temperature_trip == (800, 800, "F")
 
 
 def test_over_max_temp_guard_reads_mode_settings():

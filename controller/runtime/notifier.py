@@ -5,7 +5,7 @@ from abc import ABC, abstractmethod
 
 class Notifier(ABC):
     @abstractmethod
-    def send(self, name): ...
+    def send(self, name, *, temperature_trip=None): ...
     @abstractmethod
     def check(self, settings, control, **kwargs): ...
     @abstractmethod
@@ -13,10 +13,10 @@ class Notifier(ABC):
 
 
 class LiveNotifier(Notifier):
-    def send(self, name):
+    def send(self, name, *, temperature_trip=None):
         from notify.notifications import send_notifications
 
-        send_notifications(name)
+        send_notifications(name, temperature_trip=temperature_trip)
 
     def check(self, settings, control, **kwargs):
         from notify.notifications import check_notify

@@ -16,6 +16,7 @@ function makeCommand() {
   return {
     setMode: jest.fn().mockResolvedValue({ ok: true, message: "" }),
     hold: jest.fn().mockResolvedValue({ ok: true, message: "" }),
+    setSear: jest.fn().mockResolvedValue({ ok: true, message: "" }),
   };
 }
 
@@ -67,6 +68,17 @@ describe("ControlRow", () => {
     expect(command.setMode).not.toHaveBeenCalled();
     pressAlertButton("Startup");
     await waitFor(() => expect(command.setMode).toHaveBeenCalledWith("startup"));
+  });
+
+  it("turns off active Sear in one press", async () => {
+    const command = makeCommand();
+    const dash = { ...dashInMode("Hold"), sear: true };
+    const { getByRole } = await render(
+      <ControlRow dash={dash} command={command as never} disabled={false} />,
+    );
+    fireEvent.press(getByRole("switch", { name: "Sear", checked: true }));
+    expect(command.setSear).toHaveBeenCalledWith(false);
+    expect(Alert.alert).not.toHaveBeenCalled();
   });
 
   it("confirms before dispatching Stop and Shutdown", async () => {

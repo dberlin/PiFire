@@ -192,17 +192,19 @@ def _wait_until(
     return result
 
 
-def _load_for(sequence: int) -> float:
+def _load_for(sequence: int, *, low_pulse: bool) -> float:
     if sequence >= _FIT_SAMPLES:
-        # Evaluation forecasts assume the origin load persists through the
-        # horizon; hold it steady so each score measures the models, not a
-        # deliberately false future-input assumption.
+        # Compare steady feed with a cutback lasting one pellet transport
+        # delay, followed by recovery. Neither model sees future fuel changes.
+        if low_pulse:
+            elapsed_s = (sequence - _FIT_SAMPLES) * _FRAME_SECONDS
+            return _LOAD_LEVELS[0] if elapsed_s < MAKGrillSim.DEADTIME else _LOAD_LEVELS[-1]
         return 0.55
     return _LOAD_LEVELS[(sequence // _LEVEL_DWELL_FRAMES) % len(_LOAD_LEVELS)]
 
 
-def _simulated_frame(plant: MAKGrillSim, sequence: int) -> FrameObservation:
-    normalized_load = _load_for(sequence)
+def _simulated_frame(plant: MAKGrillSim, sequence: int, *, low_pulse: bool) -> FrameObservation:
+    normalized_load = _load_for(sequence, low_pulse=low_pulse)
     auger_duty = normalized_load * _U_MAX
     for _ in range(_FRAME_SECONDS):
         plant.step(auger_duty, 1.0)
@@ -252,8 +254,9 @@ def _drive_frame(
     runner: ThreadedControllerRunner,
     gate: _FrameBoundaryGate,
     learning: HoldLearningRuntime,
+    low_pulse: bool = False,
 ) -> FrameObservation:
-    observation = _simulated_frame(plant, sequence)
+    observation = _simulated_frame(plant, sequence, low_pulse=low_pulse)
     auger_duty = observation.realized_auger_duty
     assert auger_duty is not None
     runner.submit(observation.temp_c)
@@ -906,9 +909,11 @@ def _identity(snapshot: dict[str, Any]) -> tuple[str, int]:
     ("fresh-v7", "upgraded-v6"),
     ids=("fresh-v7", "upgraded-v6"),
 )
+@pytest.mark.parametrize("low_pulse", (False, True), ids=("steady", "low-pulse"))
 def test_passive_online_learning_rejects_absolute_rmse_failure_and_restart_remains_inactive(
     ds,
     database_state: str,
+    low_pulse: bool,
 ) -> None:
     config: dict[str, Any] = dict(DEFAULT_MPC_CONFIG)
     config["enable_online_adaptation"] = True
@@ -1009,7 +1014,10 @@ def test_passive_online_learning_rejects_absolute_rmse_failure_and_restart_remai
         plant = MAKGrillSim(seed=7)
 
         def candidate_seed(theta: float, n_delay: int) -> EstimatorSeed:
-            loads = tuple(_load_for(sequence) for sequence in range(_MAX_EVALUATION_PUBLICATION_SEQUENCE + 1))
+            # The prepared candidate can only be seeded from completed frames.
+            loads = tuple(
+                _load_for(sequence, low_pulse=low_pulse) for sequence in range(round(plant.t / _FRAME_SECONDS))
+            )
             required = 0 if n_delay == 0 else min(180, ceil((3.0 * theta) / _FRAME_SECONDS))
             selected = loads[-required:] if required else ()
             delay_states = replay_delay_chain_arrays(
@@ -1129,6 +1137,7 @@ def test_passive_online_learning_rejects_absolute_rmse_failure_and_restart_remai
                 runner=runner,
                 gate=gate,
                 learning=learning,
+                low_pulse=low_pulse,
             )
             rejected_round = _poll_until(first_rejected_round, timeout_s=0.1)
             if rejected_round is not None:
@@ -1195,7 +1204,15 @@ def test_passive_online_learning_rejects_absolute_rmse_failure_and_restart_remai
     assert rejected_round.required_horizon_seconds == MPC_FORECAST_HORIZON_SECONDS
     assert rejected_round.completed_horizon_seconds == MPC_FORECAST_HORIZON_SECONDS
     assert rejected_assessment.decision_id == rejected_round.decision_id
-    assert rejected_assessment.rejection_reasons == expected_absolute_blockers
+    if low_pulse:
+        assert rejected_assessment.rejection_reasons == expected_absolute_blockers
+    else:
+        assert rejected_assessment.rejection_reasons == (
+            "absolute-rmse-300",
+            "absolute-rmse-400",
+            "challenger-horizon-600",
+            "absolute-rmse-600",
+        )
     assert rejected_assessment.fit_accepted
     assert rejected_assessment.identifiability_accepted
     assert rejected_assessment.native_build == "passed"
@@ -1247,7 +1264,17 @@ def test_passive_online_learning_rejects_absolute_rmse_failure_and_restart_remai
         challenger_rmse_c = sqrt(
             sum(forecast.challenger_error_c**2 for forecast in horizon_forecasts) / len(horizon_forecasts)
         )
-        assert challenger_rmse_c > forecast_horizon_spec(horizon_seconds).maximum_rmse_c
+        incumbent_rmse_c = sqrt(
+            sum(forecast.incumbent_error_c**2 for forecast in horizon_forecasts) / len(horizon_forecasts)
+        )
+        if low_pulse or horizon_seconds >= 300:
+            assert challenger_rmse_c > forecast_horizon_spec(horizon_seconds).maximum_rmse_c
+        else:
+            assert challenger_rmse_c <= forecast_horizon_spec(horizon_seconds).maximum_rmse_c
+        if low_pulse or horizon_seconds != 600:
+            assert challenger_rmse_c < incumbent_rmse_c
+        else:
+            assert challenger_rmse_c >= incumbent_rmse_c
     assert not [
         record
         for record in read_model_evidence(kind=EvidenceKind.ACTIVATION_LIFECYCLE)

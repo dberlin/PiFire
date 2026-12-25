@@ -9,10 +9,12 @@ flush/factory-reset path.
 """
 
 import copy
+import sqlite3
 
 import pytest
 
 from common.defaults import default_settings
+from common.persistence.control import read_pending_control_writes
 from common.persistence.runtime import read_settings, write_settings, write_settings_store
 from common.settings_schema import SettingsValidationError
 
@@ -21,6 +23,41 @@ from common.settings_schema import SettingsValidationError
 def store(ds):
     write_settings_store(default_settings())
     yield ds
+
+
+def test_write_settings_requests_reload_when_normalization_restores_default_max_temp(store):
+    settings = read_settings()
+    default_limit = settings["safety"]["maxtemp"]
+    settings["safety"]["maxtemp"] = default_limit + 50
+    write_settings_store(settings)
+    del settings["safety"]["maxtemp"]
+
+    write_settings(settings)
+
+    assert read_settings()["safety"]["maxtemp"] == default_limit
+    (pending,) = read_pending_control_writes()
+    assert pending["set"] == {"settings_update": True}
+
+
+def test_first_settings_write_does_not_request_a_reload(store):
+    store.delete_blob("settings:general")
+    write_settings(default_settings())
+    assert read_pending_control_writes() == ()
+
+
+def test_max_temp_change_rolls_back_if_reload_cannot_be_queued(store):
+    before = read_settings()
+    changed = copy.deepcopy(before)
+    changed["safety"]["maxtemp"] -= 50
+    store.execute_write(
+        "CREATE TEMP TRIGGER reject_reload BEFORE INSERT ON queue_control_write "
+        "BEGIN SELECT RAISE(ABORT, 'queue full'); END"
+    )
+
+    with pytest.raises(sqlite3.IntegrityError, match="queue full"):
+        write_settings(changed)
+
+    assert read_settings() == before
 
 
 def test_write_settings_rejects_invalid_tree_atomically(store):
