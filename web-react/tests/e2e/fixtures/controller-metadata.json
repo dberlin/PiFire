@@ -1,5 +1,33 @@
 {
   "metadata": {
+    "adaptive_hybrid": {
+      "attributions": [],
+      "author": "PiFire",
+      "config": [
+        {
+          "hidden": false,
+          "option_default": false,
+          "option_description": "Gradually correct a small, persistent difference between the steady grill temperature and the setpoint.",
+          "option_friendly_name": "Plateau trim",
+          "option_name": "plateau_trim",
+          "option_type": "bool"
+        }
+      ],
+      "contributors": [],
+      "dependencies": {
+        "modules": ["numpy"]
+      },
+      "description": "Adapts to how your grill heats up and cuts back the pellet feed when it predicts an overshoot.",
+      "friendly_name": "Adaptive Hybrid",
+      "image": "pid.png",
+      "link": "",
+      "module_name": "adaptive_hybrid",
+      "recommendations": {
+        "cycle": {
+          "cycle_ratio_max": 0.9
+        }
+      }
+    },
     "mpc": {
       "attributions": [],
       "author": "PiFire",

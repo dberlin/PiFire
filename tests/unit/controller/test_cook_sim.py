@@ -6,8 +6,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from controller.hybrid_control import CookProfile
 from tools.experiments.cook_inputs import CookTrace, load_cook
-from tools.experiments.cook_sim import CookGrillSim, CookProfile, fit_profile, replay, score_replay, split_prefix
+from tools.experiments.cook_sim import CookGrillSim, fit_profile, replay, score_replay, split_prefix
 
 
 def _trace(duty, *, dt=20, start=30.0, fan=0.65):

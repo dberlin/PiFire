@@ -466,6 +466,21 @@ def _add_pid_sp_identification_default(settings):
     return True
 
 
+def _add_adaptive_hybrid_defaults(settings):
+    """Seed the catalog entry on SQLite upgrades, which skip the defaults overlay."""
+    controller = settings.get("controller")
+    if not isinstance(controller, MutableMapping):
+        return False
+    config = controller.setdefault("config", {})
+    if not isinstance(config, MutableMapping):
+        return False
+    hybrid = config.setdefault("adaptive_hybrid", {})
+    if not isinstance(hybrid, MutableMapping) or "plateau_trim" in hybrid:
+        return False
+    hybrid["plateau_trim"] = False
+    return True
+
+
 def _acknowledge_thermocouple_health_settings(_settings):
     """Record the modeled settings addition; normalization supplies the default."""
     return False
@@ -488,6 +503,7 @@ _SHAPE_MIGRATIONS = [
     (10, _reset_uncalibrated_mpc_parameters),
     (11, _acknowledge_thermocouple_health_settings),
     (12, _add_pid_sp_identification_default),
+    (13, _add_adaptive_hybrid_defaults),
 ]
 
 

@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 if TYPE_CHECKING:
-    from tools.experiments.cook_sim import CookProfile
+    from controller.hybrid_control import CookProfile
 
 TAIL_S = 5 * 60
 
@@ -130,7 +130,7 @@ def _feedback_trial(plant, controller, target_f, duration_s, max_duty):
 
 def compare_feedback(factory, priors, traces, *, target_f, duration_s, max_duty, validation=None):
     """Independent feedback trials. Only the pre-Hold ambient proxy is shared with the test rig."""
-    from tools.experiments.coast_control import AdaptiveMPC, CoastController, HybridMPC, TrimmedHybridMPC
+    from controller.hybrid_control import AdaptiveMPC, CoastController, HybridMPC, TrimmedHybridMPC
     from tools.experiments.thermal_control import DisturbanceControl, LearnedMPC, SmithControl, conditional_rmse
 
     ambient = factory().T_amb
@@ -292,7 +292,7 @@ def run_comparison(
 
 
 def main(argv=None):
-    from tools.experiments.cook_sim import CookProfile
+    from controller.hybrid_control import CookProfile
 
     parser = argparse.ArgumentParser(description="Compare MPC on generic, MAK and cook-fitted grills.")
     parser.add_argument("profile", type=Path, help="JSON file containing CookProfile fields")

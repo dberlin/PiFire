@@ -2,8 +2,92 @@ import numpy as np
 import pytest
 
 from common.mpc_learning import MPC_OBSERVATION_FRAME_S
-from tools.experiments.coast_control import AdaptiveMPC, CoastController, HybridMPC, TrimmedHybridMPC
-from tools.experiments.cook_sim import CookProfile
+from controller.grill_sim import GrillSim, MAKGrillSim
+from controller.hybrid_control import (
+    AdaptiveMPC,
+    CoastController,
+    CookProfile,
+    HybridMPC,
+    TrimmedHybridMPC,
+    default_profiles,
+)
+from tools.experiments.cook_benchmark import _feedback_trial
+
+
+@pytest.mark.parametrize("plant_type", [GrillSim, MAKGrillSim])
+@pytest.mark.parametrize("controller_type", [HybridMPC, TrimmedHybridMPC])
+def test_archive_free_controller_reaches_and_holds_target_with_physical_pulses(plant_type, controller_type):
+    plant = plant_type(seed=0)
+    controller = controller_type(default_profiles(), ambient_c=plant.T_amb, maximum=0.8)
+    result = _feedback_trial(plant, controller, target_f=225, duration_s=1500, max_duty=0.8)
+    assert result["first_crossing_s"] is not None
+    assert result["tail_mae_f"] < 5
+    assert result["overshoot_f"] < 15
+
+
+@pytest.mark.parametrize(
+    ("controller_type", "final_duty"),
+    [
+        (CoastController, 0.581176415171679),
+        (AdaptiveMPC, 0.08888888888888889),
+        (HybridMPC, 0.2621488985451961),
+        (TrimmedHybridMPC, 0.26964350840756246),
+    ],
+)
+def test_supplied_profiles_preserve_experimental_decisions(controller_type, final_duty):
+    priors = [CookProfile(), CookProfile(burn_s=55, initial_load=0.1, fan_loss=0.15)]
+    controller = controller_type(priors, ambient_c=20, maximum=0.8)
+    for temp, delivered in [(75, 0), (85, 0.35), (95, 0.1), (95, 0.1), (95, 0.15), (95, 0.15), (95, 0.15)]:
+        controller.request(temp, 100)
+        controller.observe_delivery(delivered)
+    assert controller.request(96, 100) == pytest.approx(final_duty, abs=1e-12)
+
+
+@pytest.mark.parametrize("controller_type", [HybridMPC, TrimmedHybridMPC])
+def test_refresh_changes_move_without_consuming_frame_or_penalizing_intermediate_moves(controller_type):
+    priors = [CookProfile(), CookProfile(burn_s=55, initial_load=0.1, fan_loss=0.15)]
+    live = controller_type(priors, ambient_c=20, maximum=0.8)
+    reference = controller_type(priors, ambient_c=20, maximum=0.8)
+    with pytest.raises(RuntimeError):
+        live.refresh(75, 100)
+    for controller in (reference, live):
+        controller.request(75, 100)
+        controller.observe_delivery(0)
+    original = reference.request(79, 101)
+    assert live.request(79, 101) == original
+    assert live.refresh(110, 101) == 0
+    assert live.refresh(79, 65) == 0
+    assert live.refresh(79, 101) == live.last == original
+    assert live.refresh(90, 101) < original
+    with pytest.raises(RuntimeError):
+        live.request(90, 101)
+    for controller in (reference, live):
+        controller.observe_delivery(0.12)
+    with pytest.raises(RuntimeError):
+        live.refresh(90, 101)
+    np.testing.assert_array_equal(live.expected, reference.expected)
+    np.testing.assert_array_equal(live.score, reference.score)
+    np.testing.assert_array_equal(live.burning, reference.burning)
+    np.testing.assert_array_equal(live.history, reference.history)
+
+
+def test_refresh_uses_existing_plateau_trim_only_for_its_target():
+    trimmed = TrimmedHybridMPC([CookProfile()], ambient_c=20, maximum=0.8)
+    plain = HybridMPC([CookProfile()], ambient_c=20, maximum=0.8)
+    for controller in (plain, trimmed):
+        for _ in range(5):
+            controller.request(95, 100)
+            controller.observe_delivery(0.15)
+        controller.request(96, 100)
+    trim = trimmed.trim_c
+    assert trim > 0
+    for _ in range(8):
+        assert trimmed.refresh(96, 100) > plain.refresh(96, 100)
+        assert trimmed.refresh(96, 99) == pytest.approx(plain.refresh(96, 99))
+    assert trimmed.trim_c == trim
+    trimmed.observe_delivery(0.15)
+    trimmed.request(96, 100)
+    assert trimmed.trim_c == pytest.approx(trim + (100 - (4 * 95 + 2 * 96) / 6) * MPC_OBSERVATION_FRAME_S / 300)
 
 
 @pytest.mark.parametrize("controller_type", [CoastController, HybridMPC, TrimmedHybridMPC])

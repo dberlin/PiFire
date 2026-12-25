@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from common.control_trace import (
     ActuationMode,
+    AdaptiveHybridUpdatePayload,
     AllocationPayload,
     AppliedOutputPayload,
     ControllerType,
@@ -208,7 +209,7 @@ class ControlTraceSession:
         self._pending_model_events: list[tuple[ModelEventPayload, int]] = []
         self._closed = False
         self._model_authority: TraceModelAuthority | None = None
-        self._last_update_payload: MpcUpdatePayload | PidUpdatePayload | PidSpUpdatePayload | None = None
+        self._last_update_payload: MpcUpdatePayload | None = None
         self._runner_snapshot_fallback_safe = True
         self._update_state = TraceUpdateState()
         self._applied_state = TraceAppliedState()
@@ -274,22 +275,7 @@ class ControlTraceSession:
         ):
             return None
 
-        authority = self._model_authority
-        if authority is None and context.submitted_model is not None:
-            authority = self._validated_authority(
-                context.submitted_model.snapshot,
-                context.submitted_model.provenance,
-            )
-        if (
-            authority is None
-            and self._runner_snapshot_fallback_safe
-            and context.runner_snapshot_fallback_safe
-            and context.fallback_model is not None
-        ):
-            authority = self._validated_authority(
-                context.fallback_model.snapshot,
-                context.fallback_model.provenance,
-            )
+        authority = self._session_authority(context)
         revision = self._authority_revision(authority)
         provenance = authority.provenance if authority is not None and revision is not None else None
         payload = SessionPayload(
@@ -328,6 +314,27 @@ class ControlTraceSession:
             return None
         self.flush_pending()
         return identity
+
+    def _session_authority(self, context: TraceSessionContext) -> TraceModelAuthority | None:
+        if context.controller is ControllerType.ADAPTIVE_HYBRID:
+            return None
+        authority = self._model_authority
+        if authority is None and context.submitted_model is not None:
+            authority = self._validated_authority(
+                context.submitted_model.snapshot,
+                context.submitted_model.provenance,
+            )
+        if (
+            authority is None
+            and self._runner_snapshot_fallback_safe
+            and context.runner_snapshot_fallback_safe
+            and context.fallback_model is not None
+        ):
+            authority = self._validated_authority(
+                context.fallback_model.snapshot,
+                context.fallback_model.provenance,
+            )
+        return authority
 
     def record(self, event_kind: TraceEventKind, payload: ControlTracePayload, timestamp_ms: int) -> bool:
         identity = self._identity
@@ -499,6 +506,10 @@ class ControlTraceSession:
         if result.revision == 0:
             return False
         diagnostics = result.diagnostics
+        if diagnostics is None and (
+            self._identity is None or self._identity.controller is not ControllerType.ADAPTIVE_HYBRID
+        ):
+            return False
         stale_observation = (
             isinstance(diagnostics, MpcTraceDiagnostics)
             and result.revision == self._update_state.result_revision
@@ -524,8 +535,35 @@ class ControlTraceSession:
             self._last_update_payload = payload
             self._update_state = TraceUpdateState(result.revision, True)
             return True
-        if diagnostics is None or result.completed_wall_time is None or result.solve_end_monotonic is None:
+        if result.completed_wall_time is None or result.solve_end_monotonic is None:
             return False
+        wall_ms = int(result.completed_wall_time * 1_000)
+        monotonic_ms = round(result.solve_end_monotonic * 1_000)
+        result_age_ms = max(0, int(result.result_age_seconds * 1_000))
+        requested_fan_duty = result.fan["duty"] if result.fan is not None else None
+        source = classify_output_source(
+            lid_open=context.lid_open,
+            manual_override_active=context.manual_override_active,
+        )
+        inhibit = InhibitReason.LID_OPEN if context.lid_open else InhibitReason.NONE
+        if diagnostics is None:
+            return self._publish_update(
+                context,
+                AdaptiveHybridUpdatePayload(
+                    monotonic_ms=monotonic_ms,
+                    wall_ms=wall_ms,
+                    result_revision=result.revision,
+                    result_age_ms=result_age_ms,
+                    control_period_seconds=context.controller_interval_seconds,
+                    setpoint=context.setpoint,
+                    measured_temperature=result.input_temperature,
+                    requested_auger_duty=result.cycle_ratio,
+                    requested_fan_duty=requested_fan_duty,
+                    actuation_mode=ActuationMode.FRAMED_PULSE,
+                    output_source=source,
+                    inhibit_reason=inhibit,
+                ),
+            )
         learning = (
             None
             if result.learning is None
@@ -535,9 +573,6 @@ class ControlTraceSession:
             )
         )
 
-        wall_ms = int(result.completed_wall_time * 1_000)
-        monotonic_ms = round(result.solve_end_monotonic * 1_000)
-        result_age_ms = max(0, int(result.result_age_seconds * 1_000))
         observed_dt_seconds = (
             diagnostics.observed_dt_seconds
             if isinstance(diagnostics, PidTraceDiagnostics)
@@ -557,14 +592,6 @@ class ControlTraceSession:
             if isinstance(diagnostics, PidTraceDiagnostics)
             else diagnostics.bounded_firing_load
         )
-        requested_fan_duty = result.fan["duty"] if result.fan is not None else None
-        source = classify_output_source(
-            lid_open=context.lid_open,
-            manual_override_active=context.manual_override_active,
-        )
-        inhibit = InhibitReason.LID_OPEN if context.lid_open else InhibitReason.NONE
-        allocation_payload: AllocationPayload | None = None
-
         if isinstance(diagnostics, PidSpTraceDiagnostics):
             payload: MpcUpdatePayload | PidUpdatePayload | PidSpUpdatePayload = PidSpUpdatePayload(
                 monotonic_ms=monotonic_ms,
@@ -613,22 +640,6 @@ class ControlTraceSession:
                 target_change_ms=max(0, int(diagnostics.target_change_time * 1_000)),
                 branch=diagnostics.branch,
             )
-            allocation = result.allocation
-            if allocation is not None:
-                allocation_payload = AllocationPayload(
-                    result_revision=result.revision,
-                    normalized_combustion_load=allocation.normalized_combustion_load,
-                    requested_auger_duty=allocation.auger_duty,
-                    requested_fan_duty=allocation.fan_duty,
-                    u_max=allocation.u_max,
-                    fan_min_pct=allocation.fan_min_pct,
-                    fan_max_pct=allocation.fan_max_pct,
-                    fan_enabled=allocation.fan_enabled,
-                    mpc_has_fan_authority=False,
-                    auger_clamp_reason=allocation.auger_clamp_reason,
-                    fan_clamp_reason=allocation.fan_clamp_reason,
-                    allocator_revision=allocation.allocator_revision,
-                )
         elif isinstance(diagnostics, PidTraceDiagnostics):
             payload = PidUpdatePayload(
                 monotonic_ms=monotonic_ms,
@@ -714,9 +725,29 @@ class ControlTraceSession:
                 consecutive_deadline_miss_count=result.consecutive_deadline_miss_count,
                 stale_state=result.stale_state,
             )
-            allocation = result.allocation
-            if allocation is not None:
-                allocation_payload = AllocationPayload(
+        else:
+            return False
+        return self._publish_update(context, payload)
+
+    def _publish_update(
+        self,
+        context: TraceUpdateContext,
+        payload: MpcUpdatePayload | PidUpdatePayload | PidSpUpdatePayload | AdaptiveHybridUpdatePayload,
+    ) -> bool:
+        result = context.result
+        self._update_state = TraceUpdateState(
+            result.revision,
+            isinstance(payload, MpcUpdatePayload) and result.stale_state is ResultStaleState.STALE,
+        )
+        self.record(TraceEventKind.CONTROL_UPDATE, payload, context.timestamp_ms)
+        self._last_update_payload = payload if isinstance(payload, MpcUpdatePayload) else None
+        if context.lifecycle_event is not None and isinstance(payload, MpcUpdatePayload):
+            self.queue_model_event(context.lifecycle_event, context.timestamp_ms)
+        allocation = result.allocation
+        if allocation is not None and not isinstance(payload, PidUpdatePayload):
+            self.record(
+                TraceEventKind.ALLOCATION,
+                AllocationPayload(
                     result_revision=result.revision,
                     normalized_combustion_load=allocation.normalized_combustion_load,
                     requested_auger_duty=allocation.auger_duty,
@@ -725,24 +756,13 @@ class ControlTraceSession:
                     fan_min_pct=allocation.fan_min_pct,
                     fan_max_pct=allocation.fan_max_pct,
                     fan_enabled=allocation.fan_enabled,
-                    mpc_has_fan_authority=context.controls_fan,
+                    mpc_has_fan_authority=isinstance(payload, MpcUpdatePayload) and context.controls_fan,
                     auger_clamp_reason=allocation.auger_clamp_reason,
                     fan_clamp_reason=allocation.fan_clamp_reason,
                     allocator_revision=allocation.allocator_revision,
-                )
-        else:
-            return False
-
-        self._update_state = TraceUpdateState(
-            result.revision,
-            isinstance(diagnostics, MpcTraceDiagnostics) and result.stale_state is ResultStaleState.STALE,
-        )
-        self.record(TraceEventKind.CONTROL_UPDATE, payload, context.timestamp_ms)
-        self._last_update_payload = payload
-        if context.lifecycle_event is not None and isinstance(diagnostics, MpcTraceDiagnostics):
-            self.queue_model_event(context.lifecycle_event, context.timestamp_ms)
-        if allocation_payload is not None:
-            self.record(TraceEventKind.ALLOCATION, allocation_payload, context.timestamp_ms)
+                ),
+                context.timestamp_ms,
+            )
         return True
 
     def record_frame(self, context: TraceFrameContext) -> bool:

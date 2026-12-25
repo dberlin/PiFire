@@ -38,10 +38,11 @@ from pydantic import (
     Field,
     StringConstraints,
     ValidationError,
+    field_validator,
     model_serializer,
     model_validator,
 )
-from pydantic_core import ErrorDetails
+from pydantic_core import ErrorDetails, PydanticCustomError
 from pydantic_partial import create_partial_model
 
 from common.common import deep_update, write_log
@@ -339,9 +340,20 @@ class GlobalSettings(_Section):
 class ControllerSettings(_Section):
     # Mirrors defaults.py settings["controller"].
     # config is keyed by controller name (from controller/controllers.json);
-    # each controller's option set/types are controller-specific and loose.
+    # keep the mapping open to installed controllers and their legacy options.
     selected: str = "pid"
     config: dict[str, dict[str, float | int | bool | str]] = {}
+
+    @field_validator("config")
+    @classmethod
+    def _check_adaptive_hybrid(cls, config):
+        # A sparse delta may omit the switch. Never treat e.g. "false" as on.
+        hybrid = config.get("adaptive_hybrid")
+        if hybrid and (len(hybrid) != 1 or not isinstance(hybrid.get("plateau_trim"), bool)):
+            raise PydanticCustomError(
+                "adaptive_hybrid_config", "Adaptive Hybrid accepts only a boolean plateau_trim option"
+            )
+        return config
 
 
 class DisplaySettings(_Section):
@@ -654,7 +666,7 @@ class Recipe(_Section):
 #: It lives at the top level of the tree rather than beside versions.server /
 #: versions.build, so that nothing suggests the three move together. They do
 #: not: versions is the RELEASE, read from updater/updater_manifest.json.
-SETTINGS_SCHEMA_VERSION = 12
+SETTINGS_SCHEMA_VERSION = 13
 
 
 class SettingsSchema(_Section):

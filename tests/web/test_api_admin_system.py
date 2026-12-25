@@ -162,6 +162,8 @@ def test_factory_reset_restores_defaults_and_restarts(hazard, caplog):
 
     settings = read_settings()
     settings["globals"]["grill_name"] = "Not A Default"
+    settings["controller"]["selected"] = "adaptive_hybrid"
+    settings["controller"]["config"]["adaptive_hybrid"]["plateau_trim"] = True
     write_settings(settings)
 
     store = SqliteStore()
@@ -187,7 +189,10 @@ def test_factory_reset_restores_defaults_and_restarts(hazard, caplog):
 
     resp = hazard["client"].post("/api/admin/factory-reset", json={})
     assert resp.status_code == 200
-    assert read_settings()["globals"]["grill_name"] != "Not A Default"
+    restored = read_settings()
+    assert restored["globals"]["grill_name"] != "Not A Default"
+    assert restored["controller"]["selected"] == "pid"
+    assert restored["controller"]["config"]["adaptive_hybrid"]["plateau_trim"] is False
     assert [c[0] for c in hazard["calls"]] == ["restart_scripts"]
     assert_nothing_hazardous_ran(hazard)
 

@@ -13,7 +13,7 @@ from common.web_contracts.settings import (
 
 CATALOG = Path(__file__).resolve().parents[3] / "controller" / "controllers.json"
 FIXTURE = Path(__file__).resolve().parents[3] / "web-react" / "tests" / "e2e" / "fixtures" / "controller-metadata.json"
-RETAINED = {"pid", "pid_sp", "mpc"}
+RETAINED = {"pid", "pid_sp", "mpc", "adaptive_hybrid"}
 
 OPTION_TYPES = {
     "float": float,

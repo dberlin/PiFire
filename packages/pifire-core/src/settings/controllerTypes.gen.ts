@@ -1,6 +1,7 @@
 /* oxlint-disable */
 // GENERATED from Pydantic web contracts — do not edit. Regenerate: bun run gen:types
 
+type PlateauTrim = boolean;
 type Enabled = boolean;
 type Locations = string[];
 type Hidden = boolean;
@@ -347,6 +348,13 @@ export interface PiFireControllerWebContracts {
 }
 /**
  * This interface was referenced by `PiFireControllerWebContracts`'s JSON-Schema
+ * via the `definition` "AdaptiveHybridConfig".
+ */
+export interface AdaptiveHybridConfig {
+  plateau_trim?: PlateauTrim;
+}
+/**
+ * This interface was referenced by `PiFireControllerWebContracts`'s JSON-Schema
  * via the `definition` "BoolControllerOption".
  */
 export interface BoolControllerOption {
@@ -480,6 +488,7 @@ export interface ControllerCycleRecommendation {
  * via the `definition` "ControllerConfigs".
  */
 export interface ControllerConfigs {
+  adaptive_hybrid?: AdaptiveHybridConfig;
   mpc?: MpcConfig;
   pid?: PidConfig;
   pid_sp?: PidSpConfig;

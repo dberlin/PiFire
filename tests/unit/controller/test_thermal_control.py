@@ -3,8 +3,9 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
+from controller.hybrid_control import CookProfile
 from tools.experiments.cook_benchmark import _excite
-from tools.experiments.cook_sim import CookGrillSim, CookProfile
+from tools.experiments.cook_sim import CookGrillSim
 from tools.experiments.thermal_control import DisturbanceControl, LearnedMPC, SmithControl, conditional_rmse
 
 

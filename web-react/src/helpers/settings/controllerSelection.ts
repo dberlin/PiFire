@@ -1,12 +1,7 @@
 import type { ControllerCatalog } from "@pifire/core/settings/controllerTypes";
 import type { SettingsSchema } from "@pifire/core/settings/settingsTypes";
 
-/** The catalog's first controller — what an install falls back to when
- *  `controller.selected` names one this build does not ship. */
-function firstControllerKey(meta: ControllerCatalog | null): string {
-  if (!meta) return "";
-  return Object.keys(meta.metadata)[0] ?? "";
-}
+import { SETTINGS_DEFAULTS } from "./settingsDefaults.gen";
 
 /**
  * Which controller the grill is configured to run.
@@ -22,5 +17,8 @@ function firstControllerKey(meta: ControllerCatalog | null): string {
 export function readSelected(settings: SettingsSchema, meta: ControllerCatalog | null): string {
   const sel = settings.controller?.selected;
   if (typeof sel === "string" && meta?.metadata[sel]) return sel;
-  return firstControllerKey(meta);
+  if (!meta) return "";
+  // JSON key sorting can put a newly installed controller ahead of the default.
+  const fallback = SETTINGS_DEFAULTS.controller.selected;
+  return meta.metadata[fallback] ? fallback : (Object.keys(meta.metadata)[0] ?? "");
 }

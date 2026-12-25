@@ -191,7 +191,7 @@ class ControllerBase:
         that never drives the plant beyond what it was asked for ignores it.
         """
 
-    def get_control_period(self):
+    def get_control_period(self) -> float | None:
         """
         Desired re-solve / actuation period in seconds. Return None to delegate
         to Hold's framed duration. Controllers that run faster than the auger

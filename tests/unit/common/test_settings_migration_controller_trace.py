@@ -36,12 +36,12 @@ def test_later_schema_versions_preserve_the_v4_logging_cutover():
 
     assert _apply_shape_migrations(settings, SETTINGS_SCHEMA_VERSION) is True
 
-    assert SETTINGS_SCHEMA_VERSION == 12
     assert settings == {
-        "schema_version": 12,
+        "schema_version": SETTINGS_SCHEMA_VERSION,
         "controller": {
             "selected": "mpc",
             "config": {
+                "adaptive_hybrid": {"plateau_trim": False},
                 "mpc": dict(FITTED_PASTE),
                 "pid": {"PB": 60.0},
             },

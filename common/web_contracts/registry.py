@@ -233,6 +233,7 @@ from .operations import (
     UpdateStatus,
 )
 from .settings import (
+    AdaptiveHybridConfig,
     BoolControllerOption,
     ControllerCatalog,
     ControllerConfigs,
@@ -435,6 +436,7 @@ WEB_CONTRACT_BUNDLES: tuple[ContractBundle, ...] = (
     ContractBundle(
         name="controller",
         models=(
+            AdaptiveHybridConfig,
             BoolControllerOption,
             ControllerCatalog,
             ControllerConfigs,

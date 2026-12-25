@@ -1,5 +1,17 @@
 {
   "$defs": {
+    "AdaptiveHybridConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "plateau_trim": {
+          "default": false,
+          "title": "Plateau Trim",
+          "type": "boolean"
+        }
+      },
+      "title": "AdaptiveHybridConfig",
+      "type": "object"
+    },
     "AppriseService": {
       "additionalProperties": false,
       "properties": {
@@ -112,6 +124,9 @@
     "ControllerConfigs": {
       "additionalProperties": false,
       "properties": {
+        "adaptive_hybrid": {
+          "$ref": "#/$defs/AdaptiveHybridConfig"
+        },
         "mpc": {
           "$ref": "#/$defs/MpcConfig"
         },
@@ -2194,7 +2209,7 @@
           }
         },
         "schema_version": {
-          "default": 12,
+          "default": 13,
           "title": "Schema Version",
           "type": "integer"
         },
@@ -3501,6 +3516,7 @@
   },
   "title": "PiFire controller web contracts",
   "x-pifire-typescript-exports": [
+    "AdaptiveHybridConfig",
     "BoolControllerOption",
     "ControllerCatalog",
     "ControllerConfigs",

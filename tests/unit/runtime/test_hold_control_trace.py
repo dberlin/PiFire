@@ -11,6 +11,7 @@ import pytest
 from common import datastore
 from common.control_trace import (
     ActuationMode,
+    AdaptiveHybridUpdatePayload,
     AllocationClampReason,
     AllocationPayload,
     AmbientSource,
@@ -18,6 +19,8 @@ from common.control_trace import (
     AppliedOutputPayload,
     ControllerBranch,
     ControllerType,
+    ControlTraceRecord,
+    FramedPulseFramePayload,
     InhibitReason,
     ModelEvaluationPayload,
     ModelObservationPayload,
@@ -26,6 +29,7 @@ from common.control_trace import (
     RecorderGapPayload,
     ResultStaleState,
     SafetyEventType,
+    SessionPayload,
     TraceEventKind,
 )
 from common.controller_model_state import CheckpointSaveOutcome
@@ -41,6 +45,7 @@ from controller.base import (
     PidTraceDiagnostics,
 )
 from controller.control_trace_replay import ReplayIssueCode, validate_records
+from controller.learning_report import controller_learning_report
 from controller.model_learning.contracts import CandidateOrigin, FrameObservation
 from controller.mpc import Controller
 from controller.mpc_allocator import allocate
@@ -537,6 +542,48 @@ def test_pid_family_hold_records_completed_framed_pulse(hold_cycle, monkeypatch,
     frames = [record for record in recorder.records if record.event_kind is TraceEventKind.ACTUATION_FRAME]
     assert frames and all(record.controller.value == controller for record in frames)
     assert (replay := validate_records(recorder.records)).valid, [(issue.code, issue.detail) for issue in replay.issues]
+
+
+def test_real_adaptive_hybrid_hold_replays_delivery_without_learning_evidence(hold_cycle, monkeypatch, request):
+    import controller.runtime.runner as runner_module
+
+    clock = ManualClock(wall_start=1_700_000_000.0, monotonic_start=100.0)
+    recorder = _install_recorder(monkeypatch)
+    mode = hold_cycle(None, controller="adaptive_hybrid", clock=clock)
+    monkeypatch.setattr(runner_module, "build_runner", build_runner)
+    mode.setup()
+    request.addfinalizer(lambda: mode.teardown(220.0, acquired_at_s=None))
+    mode.control["cook_id"] = "cook-adaptive-hybrid"
+    assert isinstance(mode._runner, SyncControllerRunner)
+    for _ in range(65):
+        clock.advance(1.0)
+        mode.on_tick(clock.monotonic(), 220.0, mode.grill.get_output_status())
+
+    records = [ControlTraceRecord.from_db_row(record.to_db_row()) for record in recorder.records]
+    assert {record.event_kind for record in records} == {
+        TraceEventKind.SESSION,
+        TraceEventKind.CONTROL_UPDATE,
+        TraceEventKind.ALLOCATION,
+        TraceEventKind.ACTUATION_FRAME,
+        TraceEventKind.APPLIED_OUTPUT,
+    }
+    assert all(record.controller is ControllerType.ADAPTIVE_HYBRID for record in records)
+    header = records[0].payload
+    assert isinstance(header, SessionPayload)
+    assert header.model_revision is None and header.model_provenance is None
+    assert controller_learning_report(header.controller.value) is None
+    frames = [record.payload for record in records if isinstance(record.payload, FramedPulseFramePayload)]
+    assert len(frames) >= 2
+    assert all(
+        not frame.skipped
+        and frame.reset_reason is None
+        and frame.frame_end_ms - frame.frame_start_ms == frame.frame_seconds * 1_000
+        for frame in frames
+    )
+    assert mode._runner.controller_state()["delivered_duty"] == pytest.approx(frames[-1].delivered_on_seconds / 20.0)
+    updates = [record.payload for record in records if isinstance(record.payload, AdaptiveHybridUpdatePayload)]
+    assert {update.measured_temperature for update in updates} == {220.0}
+    assert (report := validate_records(records)).valid, report.issues
 
 
 @pytest.mark.parametrize("controller,payload_type", [("pid", PidUpdatePayload), ("pid_sp", PidSpUpdatePayload)])

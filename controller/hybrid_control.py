@@ -1,27 +1,22 @@
-"""Offline alternative to MPC: constrain the peak after the next feed.
+"""Bound predictive auger moves by the peak after the next feed.
 
-Every prior comes from the same grill. Each runs several possible pellet
-transport lags, because combustion already in progress at Hold entry is not
-repeatable. Weigh their predictions by recent one-frame errors. The proposed
-feed is never used as evidence of what actually reached the fire.
+Run each thermal prior over a range of pellet transport lags. Weigh their
+predictions by recent one-frame errors. The proposed feed is never used as
+evidence of what actually reached the fire.
 """
 
 from __future__ import annotations
 
 import math
 from collections import deque
-from typing import TYPE_CHECKING
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass
 
 import numpy as np
 
 from common.mpc_learning import MPC_OBSERVATION_FRAME_S
 
-if TYPE_CHECKING:
-    from collections.abc import Sequence
-
-    from tools.experiments.cook_sim import CookProfile
-
-# Experimental assumptions, not safety bounds or production MPC settings.
+# Model assumptions, not safety bounds.
 _FRAME = MPC_OBSERVATION_FRAME_S
 _MAX_LAG_S = 300
 _COAST_S = 600
@@ -29,6 +24,50 @@ _NOISE_C = 0.5
 _CORRECTION = 0.25
 _BAND_C = 5 / 1.8
 _TRIM_LIMIT_C = 10 / 1.8
+
+
+@dataclass(frozen=True, slots=True)
+class CookProfile:
+    """Effective dynamics, not separately identifiable masses or fuel energies."""
+
+    dead_s: float = 100.0
+    burn_s: float = 100.0
+    heat_c_s: float = 0.25
+    cool_s: float = 2200.0
+    initial_load: float = 0.25
+    ambient_c: float = 20.0
+    fan_loss: float = 0.0
+
+    def __post_init__(self):
+        if not all(math.isfinite(v) for v in asdict(self).values()):
+            raise ValueError("non-finite grill profile")
+        if self.dead_s < 0 or min(self.burn_s, self.heat_c_s, self.cool_s) <= 0:
+            raise ValueError("invalid thermal dynamics")
+        if not 0 <= self.initial_load <= 1 or not 0 <= self.fan_loss <= 1:
+            raise ValueError("invalid initial load or fan loss")
+
+
+def default_profiles() -> tuple[CookProfile, ...]:
+    """Archive-free full-fan priors spanning light and heavy chambers.
+
+    Reduce the generic and MAK calibrations in controller.grill_sim to H/C
+    and C/loss. Near 225 F, loss is about 0.77 (0.42 * 1.3 convection plus
+    ~0.22 radiation). Lump burn, firepot transfer and probe lag into 19 s
+    (1/0.11 + 9/1.69 + 4.5). The observer sweeps transport delay separately.
+    """
+    return tuple(
+        CookProfile(
+            dead_s=delay,
+            burn_s=19.0,
+            heat_c_s=heat / capacity,
+            cool_s=capacity / 0.77,
+            initial_load=load,
+            ambient_c=ambient,
+        )
+        for capacity, heat, delay, ambient in ((300.0, 420.0, 20.0, 17.0), (3115.9, 958.8, 100.0, 20.0))
+        # Hold may begin with an empty auger path or an established fire.
+        for load in (0.0, 0.25, 0.5)
+    )
 
 
 class CoastController:
@@ -75,6 +114,8 @@ class CoastController:
             self.reserve[i] = self.reserve[i - 1] * self.cool + self.fire_gain * self.decay**i
             self.new_fuel[i] = self.new_fuel[i - 1] * self.cool + self.fire_gain * remaining
             remaining *= self.decay
+        # A revised probe reading decays through transit and the coast horizon.
+        self._probe_gain = self.chamber * self.cool**self.lag
 
     def request(self, measured_c: float, target_c: float) -> float:
         if self.temperature is not None:
@@ -93,10 +134,24 @@ class CoastController:
             waiting = self.lag > age
             chamber = np.where(waiting, self.cool * chamber + self.fire_gain * fire + self.feed_gain * past, chamber)
             fire = np.where(waiting, self.decay * fire + (1 - self.decay) * past, fire)
-        headroom = target_c - self.ambient_c - self.chamber * chamber - self.reserve * fire
+        self._frame_target_c = target_c
+        self._headroom = target_c - self.ambient_c - self.chamber * chamber - self.reserve * fire
         best = self.score.min()
         weights = np.exp(-0.5 * (self.score - best) / (_NOISE_C**2 + best / 10))
-        return self._choose(headroom, weights / weights.sum())
+        self._weights = weights / weights.sum()
+        return self._choose(self._headroom, self._weights)
+
+    def refresh(self, measured_c: float, target_c: float) -> float:
+        """Revise an open frame's move without changing its observation or time base."""
+        if self.temperature is None:
+            raise RuntimeError("request a frame before refreshing it")
+        # Only these two affine terms change. Keep the opening temperature
+        # for the prediction against which the next frame will be scored.
+        delta = measured_c - self.ambient_c - self.temperature
+        headroom = self._probe_gain * -delta
+        headroom += target_c - self._frame_target_c
+        headroom += self._headroom
+        return self._choose(headroom, self._weights)
 
     def _choose(self, headroom, weights):
         # Use predicted headroom at arrival, not the instantaneous reading:
@@ -129,6 +184,12 @@ class AdaptiveMPC(CoastController):
         self.maintenance[5:] = response[:-5]
         self.move = response - self.maintenance
         self.last = 0.0
+        self._previous_move = 0.0
+
+    def observe_delivery(self, duty: float) -> None:
+        super().observe_delivery(duty)
+        # Intermediate refreshes must not become additional moves in the cost.
+        self._previous_move = self.last
 
     def _choose(self, headroom, weights):
         # Each hypothesis starts its cost at the first controllable instant.
@@ -136,7 +197,7 @@ class AdaptiveMPC(CoastController):
         forecast = error + (self.move @ weights)[:, None] * self.first
         forecast += (self.maintenance @ weights)[:, None] * self.tail
         cost = (forecast**2 * (1 + 4 * (forecast > 0))).mean(axis=0)
-        cost += 2 * ((self.first - self.last) ** 2 + (self.first - self.tail) ** 2)
+        cost += 2 * ((self.first - self._previous_move) ** 2 + (self.first - self.tail) ** 2)
         self.last = float(self.first[cost.argmin()])
         return self.last
 
@@ -176,9 +237,16 @@ class TrimmedHybridMPC(HybridMPC):
             self._update_trim(measured_c, target_c)
         return super().request(measured_c, target_c + self.trim_c)
 
+    def refresh(self, measured_c: float, target_c: float) -> float:
+        trim = 0.0 if self._plateau_changed(measured_c, target_c) else self.trim_c
+        return super().refresh(measured_c, target_c + trim)
+
+    def _plateau_changed(self, measured_c: float, target_c: float) -> bool:
+        return target_c != self._target_c or abs(measured_c - self._past[-1]) > 10 / 1.8
+
     def _update_trim(self, measured_c: float, target_c: float) -> None:
         past = self._past
-        if target_c != self._target_c or (past and abs(measured_c - past[-1]) > 10 / 1.8):
+        if self._plateau_changed(measured_c, target_c):
             past.clear()
             self.trim_c = 0.0
             self._target_c = target_c

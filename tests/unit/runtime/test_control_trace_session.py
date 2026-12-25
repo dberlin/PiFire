@@ -6,6 +6,8 @@ import pytest
 
 from common.control_trace import (
     TRACE_SCHEMA_VERSION,
+    AdaptiveHybridUpdatePayload,
+    AllocationPayload,
     CalibrationEventType,
     CalibrationTracePayload,
     ControllerBranch,
@@ -20,8 +22,11 @@ from common.control_trace import (
     RecorderGapPayload,
     ResultStaleState,
     SafetyEventType,
+    SessionPayload,
     TraceEventKind,
 )
+from common.cook_diagnostics import collect_cook_learning_diagnostics
+from common.persistence.control_trace import append_control_trace
 from controller.applied_output import AppliedOutput, FrameFeedbackDisposition, OutputSource, seed_output
 from controller.base import (
     ControllerLearningDiagnostics,
@@ -29,6 +34,8 @@ from controller.base import (
     PidSpTraceDiagnostics,
     PidTraceDiagnostics,
 )
+from controller.control_trace_replay import ReplayIssueCode, validate_records
+from controller.learning_report import controller_learning_report
 from controller.mpc_allocator import allocate
 from controller.runtime.control_trace_session import (
     ControlTraceSession,
@@ -376,6 +383,63 @@ def test_model_authority_validation_and_explicit_fallback_policy() -> None:
     session.ensure_open(_context(fallback_model=fallback), timestamp_ms=3_000)
     third = recorder.records[-1].payload
     assert (third.model_revision, third.model_provenance) == (3, "runner")
+
+
+def test_adaptive_hybrid_requires_reproducible_allocations_without_model_authority(ds) -> None:
+    recorder = _Recorder()
+    warnings: list[str] = []
+    session = ControlTraceSession(recorder, warning=warnings.append)
+    context = replace(
+        _context(
+            controller=ControllerType.ADAPTIVE_HYBRID,
+            fallback_model=TraceModelAuthority({"revision": 9}, "runner"),
+        ),
+        controller_config={"plateau_trim": True},
+    )
+    assert session.ensure_open(context, timestamp_ms=1_000) is not None
+    allocation = allocate(0.625, u_max=0.8, fan_min_pct=30.0, fan_max_pct=100.0, enable_fan=True)
+    assert allocation.fan_duty is not None
+    result = ControllerUpdateResult(
+        cycle_ratio=allocation.auger_duty,
+        fan={"duty": allocation.fan_duty},
+        input_temperature=216.5,
+        allocation=allocation,
+        revision=5,
+        solve_start_monotonic=1.0,
+        solve_end_monotonic=1.5,
+        solve_duration_seconds=0.5,
+        completed_wall_time=1.5,
+    )
+    update = _update_context(result)
+    assert session.record_update(update)
+    assert not session.record_update(update)
+    assert warnings == []
+    append_control_trace(recorder.records)
+    diagnostics = collect_cook_learning_diagnostics(context.cook_id, controller_learning_report)
+    assert diagnostics.capture_errors == ()
+    assert diagnostics.controllers == ("adaptive_hybrid",)
+    assert diagnostics.reports == ()
+    assert diagnostics.model_evidence.records == ()
+    assert diagnostics.trajectory_segments == ()
+    header, command, allocated = diagnostics.control_trace.records
+    assert isinstance(header.payload, SessionPayload)
+    assert isinstance(command.payload, AdaptiveHybridUpdatePayload)
+    assert isinstance(allocated.payload, AllocationPayload)
+    assert [(entry.key, entry.value) for entry in header.payload.controller_config] == [("plateau_trim", True)]
+    assert header.payload.model_revision is None
+    assert header.payload.model_provenance is None
+    assert command.payload.measured_temperature == 216.5
+    assert command.payload.requested_auger_duty == 0.5
+    assert command.payload.requested_fan_duty == 73.75
+    assert not allocated.payload.mpc_has_fan_authority
+    assert validate_records(diagnostics.control_trace.records).valid
+
+    missing = validate_records([header, command])
+    assert [issue.code for issue in missing.issues] == [ReplayIssueCode.MISSING_ALLOCATION]
+    for change in ({"requested_auger_duty": 0.45}, {"requested_fan_duty": None}):
+        changed = command.model_copy(update={"payload": replace(command.payload, **change)})
+        mismatch = validate_records([header, changed, allocated])
+        assert [issue.code for issue in mismatch.issues] == [ReplayIssueCode.ALLOCATION_MISMATCH]
 
 
 def test_record_failures_warn_once_until_successful_recovery() -> None:

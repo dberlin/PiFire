@@ -308,6 +308,48 @@ test("a min >= max duty cycle is refused client-side without issuing any request
   expect(JSON.stringify(afterBody.settings)).toBe(beforeSnapshot);
 });
 
+test("Adaptive Hybrid saves without a prompt and plateau trim is opt-in", async ({ page }) => {
+  const before = await page.request.get("/api/settings");
+  const { controller } = (await before.json()).settings;
+  const originalTrim = controller.config.adaptive_hybrid?.plateau_trim ?? false;
+  const select = page.getByLabel("Controller");
+  const trim = page.getByRole("button", { name: "Plateau trim" });
+  const save = page.getByRole("button", { name: "Save" });
+
+  try {
+    await page.goto("/settings/controller");
+    await expect(select).toHaveValue(controller.selected);
+    await select.selectOption({ label: "Adaptive Hybrid" });
+    await expect(trim).toHaveAttribute("aria-pressed", String(originalTrim));
+    if (controller.selected !== "adaptive_hybrid") {
+      await save.click();
+      await expect(page.getByText("Saved ✓")).toBeVisible();
+      await page.reload();
+      await expect(select).toHaveValue("adaptive_hybrid");
+    }
+    await trim.click();
+    await save.click();
+    await expect(page.getByText("Saved ✓")).toBeVisible();
+    await page.reload();
+    await expect(select).toHaveValue("adaptive_hybrid");
+    await expect(trim).toHaveAttribute("aria-pressed", String(!originalTrim));
+    await expect(page.getByRole("main").getByText(/experimental/i)).toHaveCount(0);
+  } finally {
+    const response = await page.request.post("/api/settings_update", {
+      data: {
+        settings: {
+          controller: {
+            selected: controller.selected,
+            config: { adaptive_hybrid: { plateau_trim: originalTrim } },
+          },
+        },
+        flags: ["controller_update"],
+      },
+    });
+    expect((await response.json()).result).toBe("success");
+  }
+});
+
 test("controller tab shows the live controller, and PB round-trips where the controller has one", async ({
   page,
 }) => {

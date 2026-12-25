@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, rs } from "@rstest/core";
 import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 
 import { ControllerTab } from "../../../../../src/components/settings/tabs/ControllerTab";
+import catalog from "../../../../e2e/fixtures/controller-metadata.json";
 import { renderRoute } from "../../../test-utils";
 
 const NEURAL_WARNING_REGEX = /pre-trained neural policy|full optimisation until it is retrained/i;
@@ -176,6 +177,30 @@ describe("ControllerTab", () => {
     expect(screen.getByDisplayValue("45")).toBeInTheDocument(); // Td default
     expect(screen.getByDisplayValue("180")).toBeInTheDocument(); // Ti default
     expect(screen.getByDisplayValue("0.5")).toBeInTheDocument(); // center default
+  });
+
+  it("offers Adaptive Hybrid with just the opt-in Plateau trim switch on older settings", async () => {
+    renderRoute(
+      <ControllerTab />,
+      makeContext({ controllerMeta: catalog as unknown as ControllerCatalog }),
+    );
+    const choice = screen.getByRole("option", { name: "Adaptive Hybrid" });
+    expect(choice).toHaveValue("adaptive_hybrid");
+    fireEvent.change(screen.getByLabelText("Controller"), { target: { value: "adaptive_hybrid" } });
+
+    const trim = screen.getByRole("button", { name: "Plateau trim" });
+    expect(trim).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.click(trim);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    const config: ControllerConfigs = { adaptive_hybrid: { plateau_trim: true } };
+    await waitFor(() =>
+      expect(saveMock).toHaveBeenCalledWith(
+        { controller: { selected: "adaptive_hybrid", config } },
+        ["controller_update"],
+      ),
+    );
   });
 
   it("selecting MPC renders its field and saves into the MPC config", async () => {

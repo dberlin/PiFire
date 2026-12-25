@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from common.control_trace import (
     TRACE_SCHEMA_VERSION,
     ActuationMode,
+    AdaptiveHybridUpdatePayload,
     AllocationClampReason,
     AllocationPayload,
     AmbientSource,
@@ -53,7 +54,12 @@ from controller.applied_output import OutputSource
 
 
 def test_trace_enums_have_exact_members():
-    assert set(ControllerType) == {ControllerType.PID, ControllerType.PID_SP, ControllerType.MPC}
+    assert set(ControllerType) == {
+        ControllerType.PID,
+        ControllerType.PID_SP,
+        ControllerType.MPC,
+        ControllerType.ADAPTIVE_HYBRID,
+    }
     assert set(TraceEventKind) == {
         TraceEventKind.SESSION,
         TraceEventKind.CONTROL_UPDATE,
@@ -498,6 +504,24 @@ def _payload_cases():
             ControllerType.MPC,
             TraceEventKind.CHALLENGER_PROGRESS,
             _challenger_progress_trace_payload(),
+        ),
+        (
+            ControllerType.ADAPTIVE_HYBRID,
+            TraceEventKind.CONTROL_UPDATE,
+            AdaptiveHybridUpdatePayload(
+                monotonic_ms=10,
+                wall_ms=20,
+                result_revision=2,
+                result_age_ms=1,
+                control_period_seconds=2.0,
+                setpoint=225.0,
+                measured_temperature=220.0,
+                requested_auger_duty=0.45,
+                requested_fan_duty=None,
+                actuation_mode=ActuationMode.FRAMED_PULSE,
+                output_source=OutputSource.CONTROLLER,
+                inhibit_reason=InhibitReason.NONE,
+            ),
         ),
     ]
 
@@ -1002,8 +1026,43 @@ def test_segmented_learning_payloads_reject_coercible_scalar_values(factory, rep
         replace(factory(), **replacement)
 
 
+@pytest.mark.parametrize(
+    ("event_kind", "payload"),
+    [
+        (kind, payload)
+        for _, kind, payload in _payload_cases()
+        if isinstance(
+            payload, (ModelEventPayload, AllocationPayload, PidUpdatePayload, PidSpUpdatePayload, MpcUpdatePayload)
+        )
+    ],
+)
+def test_adaptive_hybrid_rejects_foreign_diagnostics_and_mpc_authority(event_kind, payload):
+    with pytest.raises(ValidationError, match="diagnostics|model events|MPC fan authority"):
+        ControlTraceRecord(
+            ts_ms=1,
+            session_id="session",
+            controller=ControllerType.ADAPTIVE_HYBRID,
+            event_kind=event_kind,
+            payload=payload,
+        )
+
+
+def test_adaptive_hybrid_cannot_claim_a_model_or_impersonate_a_pid_update():
+    with pytest.raises(ValidationError, match="model authority"):
+        replace(_mpc_session_payload(), controller=ControllerType.ADAPTIVE_HYBRID)
+    command = next(payload for _, _, payload in _payload_cases() if isinstance(payload, AdaptiveHybridUpdatePayload))
+    with pytest.raises(ValidationError, match="Adaptive Hybrid command"):
+        ControlTraceRecord(
+            ts_ms=1,
+            session_id="session",
+            controller=ControllerType.PID,
+            event_kind=TraceEventKind.CONTROL_UPDATE,
+            payload=command,
+        )
+
+
 @pytest.mark.parametrize(("event_kind", "payload"), _mpc_only_learning_trace_payload_cases())
-@pytest.mark.parametrize("controller", (ControllerType.PID, ControllerType.PID_SP))
+@pytest.mark.parametrize("controller", (ControllerType.PID, ControllerType.PID_SP, ControllerType.ADAPTIVE_HYBRID))
 def test_non_observation_learning_payloads_are_mpc_only(controller, event_kind, payload) -> None:
     with pytest.raises(ValidationError, match="MPC-only"):
         ControlTraceRecord(
@@ -1034,13 +1093,14 @@ def test_pid_sp_trajectory_segment_round_trips_through_db() -> None:
     assert restored.payload == payload
 
 
-def test_pid_trajectory_segment_is_rejected() -> None:
+@pytest.mark.parametrize("controller", (ControllerType.PID, ControllerType.ADAPTIVE_HYBRID))
+def test_non_corpus_trajectory_segment_is_rejected(controller) -> None:
     with pytest.raises(ValidationError, match="MPC or PID-SP"):
         ControlTraceRecord(
             ts_ms=25_000,
             session_id="trace-session-2",
             cook_id="cook-1",
-            controller=ControllerType.PID,
+            controller=controller,
             event_kind=TraceEventKind.TRAJECTORY_SEGMENT,
             payload=_trajectory_segment_trace_payload(),
         )
@@ -1064,13 +1124,14 @@ def test_pid_sp_model_observation_round_trips_through_db() -> None:
     assert restored.payload == payload
 
 
-def test_pid_model_observation_is_rejected() -> None:
+@pytest.mark.parametrize("controller", (ControllerType.PID, ControllerType.ADAPTIVE_HYBRID))
+def test_non_corpus_model_observation_is_rejected(controller) -> None:
     with pytest.raises(ValidationError, match="MPC or PID-SP"):
         ControlTraceRecord(
             ts_ms=25_000,
             session_id="trace-session-2",
             cook_id="cook-1",
-            controller=ControllerType.PID,
+            controller=controller,
             event_kind=TraceEventKind.MODEL_OBSERVATION,
             payload=_canonical_observation_payload(calibration=False),
         )
@@ -1993,7 +2054,7 @@ def test_old_fit_window_trace_row_migrates_to_corpus_lifecycle_identity():
     assert "window_id" not in migrated_payload
 
 
-@pytest.mark.parametrize("controller", [ControllerType.PID, ControllerType.PID_SP, ControllerType.MPC])
+@pytest.mark.parametrize("controller", tuple(ControllerType))
 def test_framed_sessions_round_trip_for_every_controller(controller):
     payload = replace(_pid_session_payload(), controller=controller)
     record = ControlTraceRecord(
@@ -2007,7 +2068,7 @@ def test_framed_sessions_round_trip_for_every_controller(controller):
     assert ControlTraceRecord.from_db_row(record.to_db_row()) == record
 
 
-@pytest.mark.parametrize("controller", [ControllerType.PID, ControllerType.PID_SP, ControllerType.MPC])
+@pytest.mark.parametrize("controller", tuple(ControllerType))
 def test_envelope_accepts_framed_payload_for_every_controller(controller):
     frame = next(payload for _, _, payload in _payload_cases() if isinstance(payload, FramedPulseFramePayload))
     record = ControlTraceRecord(

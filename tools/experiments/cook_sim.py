@@ -16,36 +16,17 @@ import json
 import math
 import re
 from collections import deque
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
 from scipy.optimize import least_squares
 
+from controller.hybrid_control import CookProfile
+
 if TYPE_CHECKING:
     from tools.experiments.cook_inputs import CookTrace
-
-
-@dataclass(frozen=True, slots=True)
-class CookProfile:
-    """Effective dynamics, not separately identifiable masses or fuel energies."""
-
-    dead_s: float = 100.0
-    burn_s: float = 100.0
-    heat_c_s: float = 0.25
-    cool_s: float = 2200.0
-    initial_load: float = 0.25
-    ambient_c: float = 20.0
-    fan_loss: float = 0.0
-
-    def __post_init__(self):
-        if not all(math.isfinite(v) for v in asdict(self).values()):
-            raise ValueError("non-finite grill profile")
-        if self.dead_s < 0 or min(self.burn_s, self.heat_c_s, self.cool_s) <= 0:
-            raise ValueError("invalid thermal dynamics")
-        if not 0 <= self.initial_load <= 1 or not 0 <= self.fan_loss <= 1:
-            raise ValueError("invalid initial load or fan loss")
 
 
 class CookGrillSim:

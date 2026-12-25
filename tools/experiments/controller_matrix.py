@@ -26,6 +26,7 @@ from typing import Protocol
 
 import numpy as np
 
+from controller.applied_output import AppliedOutput, FrameFeedbackDisposition, OutputSource
 from controller.grill_sim import GrillSim, MAKGrillSim  # noqa: E402
 from controller.runtime.clock import ManualClock  # noqa: E402
 from controller.runtime.logic.pulse import PulseResetReason, PulseScheduler  # noqa: E402
@@ -170,9 +171,21 @@ def _report(core, ratio, source_name, t, requested=None):
     setter = getattr(core, "set_output", None)
     if setter is None:
         return
-    from controller.applied_output import AppliedOutput, OutputSource
-
     setter(AppliedOutput(ratio=ratio, source=OutputSource(source_name), timestamp=float(t), requested=requested))
+
+
+def _report_hybrid_frame(core, frame):
+    """Match Hold's terminal physical feedback, not an intra-frame solve interval."""
+    core.set_output(
+        AppliedOutput(
+            ratio=frame.delivered_on_s / (frame.ended_at_s - frame.nominal_start_s),
+            source=OutputSource.CONTROLLER,
+            timestamp=frame.ended_at_s,
+            requested=frame.latched_request,
+            feedback_disposition=FrameFeedbackDisposition.COMPLETE,
+            sample_complete=True,
+        )
+    )
 
 
 def _role_generation(core) -> int:
@@ -343,7 +356,8 @@ def run_scenario(
     )
     clock = ManualClock(wall_start=1_700_000_000.0, monotonic_start=-float(AUGER_TIMING.frame_s))
     mod = importlib.import_module(f"controller.{controller}")
-    clock_options = {"clock": clock} if controller in {"pid", "pid_sp"} else {}
+    hybrid = controller == "adaptive_hybrid"
+    clock_options = {"clock": clock} if controller in {"pid", "pid_sp", "adaptive_hybrid"} else {}
     core = mod.Controller(dict(core_config), "F", dict(cycle_data), **clock_options)
     if core_setup is not None:
         core_setup(core)
@@ -495,6 +509,8 @@ def run_scenario(
                     sample_complete=False,
                 )
             scheduler.reset(reset_reason)
+            if hybrid:
+                _report(core, 0.0, "manual_override" if manual_start else "lid_open", t)
             frame_wall_start_ms = None
             actual_auger_on = False
             # PulseScheduler retains its monotone total across reset;
@@ -521,6 +537,8 @@ def run_scenario(
                     delivered_request_s += frame.latched_request * window_s
                     delivered_actual_s += frame.delivered_on_s
                     delivered_window_s += window_s
+                    if hybrid:
+                        _report_hybrid_frame(core, frame)
                 observation_sequence += 1
                 _observe_frame(
                     core,
@@ -583,6 +601,8 @@ def run_scenario(
             delivered_request_s += frame.latched_request * window_s
             delivered_actual_s += frame.delivered_on_s
             delivered_window_s += window_s
+            if hybrid:
+                _report_hybrid_frame(core, frame)
 
     temps = np.asarray(temps)
     duties = np.asarray(duties)

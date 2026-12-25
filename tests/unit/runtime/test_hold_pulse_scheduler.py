@@ -346,6 +346,7 @@ def test_normal_tick_decides_then_commands_hardware_before_feedback(hold_cycle, 
         ("pid", ControllerType.PID),
         ("pid_sp", ControllerType.PID_SP),
         ("mpc", ControllerType.MPC),
+        ("adaptive_hybrid", ControllerType.ADAPTIVE_HYBRID),
     ],
 )
 def test_every_production_controller_builds_one_pulse_scheduler_and_starts_off(hold_cycle, controller, controller_type):

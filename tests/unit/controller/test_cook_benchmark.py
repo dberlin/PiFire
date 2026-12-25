@@ -6,8 +6,8 @@ from dataclasses import asdict
 import numpy as np
 import pytest
 
+from controller.hybrid_control import CookProfile
 from tools.experiments.cook_benchmark import _coast_metrics, _tracking_metrics, main, run_comparison
-from tools.experiments.cook_sim import CookProfile
 
 
 def test_warm_start_and_overrides_are_shared_without_training_mpc_on_the_plant():

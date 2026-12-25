@@ -306,6 +306,13 @@ class HoldMode(ControlMode):
         generation = source.get("role_generation", 0)
         return generation if isinstance(generation, int) and not isinstance(generation, bool) and generation >= 0 else 0
 
+    def _controller_ambient_c(self, config) -> float:
+        if self._controller_name == ControllerType.ADAPTIVE_HYBRID.value:
+            from controller.adaptive_hybrid import AMBIENT_C
+
+            return AMBIENT_C
+        return float(config.get("T_amb", 0.0)) if isinstance(config, Mapping) else 0.0
+
     def _framed_sample(self, ptemp: float | None, *, acquired_at_s: float | None) -> FramedPulseSample:
         control = self.control
         if control is None:
@@ -315,7 +322,7 @@ class HoldMode(ControlMode):
         selected = config.get(self._controller_name, {}) if isinstance(config, Mapping) else {}
         globals_settings = self.settings.get("globals", {})
         units = globals_settings.get("units", "F") if isinstance(globals_settings, Mapping) else "F"
-        ambient_c = float(selected.get("T_amb", 0.0)) if isinstance(selected, Mapping) else 0.0
+        ambient_c = self._controller_ambient_c(selected)
         return FramedPulseSample(
             temperature=ptemp,
             setpoint=float(control["primary_setpoint"]),
@@ -681,7 +688,7 @@ class HoldMode(ControlMode):
             config = {}
         globals_settings = self.settings.get("globals", {})
         temperature_unit = str(globals_settings.get("units", "F")) if isinstance(globals_settings, Mapping) else "F"
-        ambient_celsius = float(config.get("T_amb", 0.0))
+        ambient_celsius = self._controller_ambient_c(config)
         ambient = ambient_celsius * 9.0 / 5.0 + 32.0 if temperature_unit == "F" else ambient_celsius
         fallback_safe = not runner.runs_async()
         submitted_model = None if learning is None else learning.submitted_restore_authority
@@ -982,6 +989,7 @@ class HoldMode(ControlMode):
             self._framed_pulse.configure(
                 self._runner.actuation_mode(),
                 controller=cast(PulseControllerState, self.state.controller),
+                collect_observations=self._controller_name != ControllerType.ADAPTIVE_HYBRID.value,
                 timing=self.grill.auger_timing(),
                 now=self.ctx.clock.monotonic(),
                 calibration_command_revision=self._calibration_command_high_water,
@@ -1116,6 +1124,9 @@ class HoldMode(ControlMode):
             return
         if self._controller_name != ControllerType.MPC.value:
             self._estimator_seeded = True
+            # Open the observer on the same reading that starts the first
+            # pulse, rather than collecting an uncommanded seed frame.
+            self._first_solve_pending = self._controller_name == ControllerType.ADAPTIVE_HYBRID.value
             return
 
         from controller.mpc_model import EstimatorSeed
@@ -1335,6 +1346,7 @@ class HoldMode(ControlMode):
         runtime.configure(
             runner.actuation_mode(),
             controller=cast(PulseControllerState, self.state.controller),
+            collect_observations=self._controller_name != ControllerType.ADAPTIVE_HYBRID.value,
             timing=self.grill.auger_timing(),
             now=self.ctx.clock.monotonic(),
             calibration_command_revision=self._calibration_command_high_water,

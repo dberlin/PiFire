@@ -2,9 +2,12 @@
   "settings": {
     "controller": {
       "config": {
+        "adaptive_hybrid": {
+          "plateau_trim": false
+        },
         "mpc": {
           "C_c": 320.0,
-          "K_Q": 3.5,
+          "K_Q": 350.0,
           "Q_w": 1.0,
           "R_dQ": 0.1,
           "T_amb": 20.0,
@@ -34,9 +37,8 @@
           "Td": 45.0,
           "Ti": 180.0,
           "center_factor": 0.001,
-          "stable_window": 12,
-          "tau": 115,
-          "theta": 65
+          "enable_identification": true,
+          "stable_window": 12
         }
       },
       "selected": "pid"
@@ -605,7 +607,7 @@
         "primary": "Grill"
       }
     },
-    "schema_version": 9,
+    "schema_version": 13,
     "safety": {
       "allow_manual_changes": false,
       "manual_override_time": 30,

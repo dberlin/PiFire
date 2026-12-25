@@ -59,6 +59,7 @@ class ControllerType(StrEnum):
     PID = "pid"
     PID_SP = "pid_sp"
     MPC = "mpc"
+    ADAPTIVE_HYBRID = "adaptive_hybrid"
 
 
 class TraceEventKind(StrEnum):
@@ -247,12 +248,35 @@ class SessionPayload:
 
     @model_validator(mode="after")
     def validate_authority(self) -> SessionPayload:
+        if self.controller is ControllerType.ADAPTIVE_HYBRID and (
+            self.model_revision is not None or self.model_provenance is not None
+        ):
+            raise ValueError("Adaptive Hybrid sessions cannot claim model authority")
         if self.fan_min_duty > self.fan_max_duty:
             raise ValueError("fan_min_duty must not exceed fan_max_duty")
         slots = self.pulse_frame_seconds / self.pulse_slot_seconds
         if not math.isclose(slots, round(slots), rel_tol=0, abs_tol=1e-9):
             raise ValueError("pulse frame must be divisible by pulse slot")
         return self
+
+
+@dataclass(frozen=True, slots=True, config=_DATACLASS_CONFIG)
+class AdaptiveHybridUpdatePayload:
+    """Completed runner command, without policy internals or a learning snapshot."""
+
+    monotonic_ms: NonNegativeInt
+    wall_ms: NonNegativeInt
+    result_revision: PositiveInt
+    result_age_ms: NonNegativeInt
+    control_period_seconds: PositiveFloat
+    setpoint: FiniteFloat
+    measured_temperature: FiniteFloat
+    requested_auger_duty: BoundedLoad
+    requested_fan_duty: FiniteFloat | None
+    actuation_mode: ActuationMode
+    output_source: OutputSource
+    inhibit_reason: InhibitReason
+    payload_type: Literal["adaptive_hybrid_update"] = "adaptive_hybrid_update"
 
 
 @dataclass(frozen=True, slots=True, config=_DATACLASS_CONFIG)
@@ -1078,6 +1102,7 @@ class RecorderGapPayload:
 
 type ControlTracePayload = Annotated[
     SessionPayload
+    | AdaptiveHybridUpdatePayload
     | PidUpdatePayload
     | PidSpUpdatePayload
     | MpcUpdatePayload
@@ -1134,6 +1159,13 @@ class ControlTraceRecord(BaseModel):
         expected_event = _payload_event_kind(self.payload)
         if self.event_kind is not expected_event:
             raise ValueError("event_kind does not match payload_type")
+        if self.controller is ControllerType.ADAPTIVE_HYBRID:
+            if self.schema_version < 10:
+                raise ValueError("Adaptive Hybrid requires trace schema version 10 or later")
+            if isinstance(self.payload, ModelEventPayload):
+                raise ValueError("Adaptive Hybrid cannot publish model events")
+            if isinstance(self.payload, AllocationPayload) and self.payload.mpc_has_fan_authority:
+                raise ValueError("Adaptive Hybrid cannot grant MPC fan authority")
         if (
             self.schema_version >= 10
             and isinstance(self.payload, (ModelObservationPayload, FramedPulseFramePayload))
@@ -1230,6 +1262,11 @@ class ControlTraceRecord(BaseModel):
 
         if isinstance(self.payload, SessionPayload) and self.controller is not self.payload.controller:
             raise ValueError("controller does not match session payload")
+        if (
+            isinstance(self.payload, AdaptiveHybridUpdatePayload)
+            and self.controller is not ControllerType.ADAPTIVE_HYBRID
+        ):
+            raise ValueError("controller does not match Adaptive Hybrid command")
         if isinstance(self.payload, PidUpdatePayload) and self.controller is not ControllerType.PID:
             raise ValueError("controller does not match PID diagnostics")
         if isinstance(self.payload, PidSpUpdatePayload) and self.controller is not ControllerType.PID_SP:
@@ -1239,8 +1276,9 @@ class ControlTraceRecord(BaseModel):
         if isinstance(self.payload, AllocationPayload) and self.controller not in (
             ControllerType.MPC,
             ControllerType.PID_SP,
+            ControllerType.ADAPTIVE_HYBRID,
         ):
-            raise ValueError("allocation records require MPC or PID-SP")
+            raise ValueError("allocation records require Adaptive Hybrid, MPC or PID-SP")
         if isinstance(self.payload, ModelObservationPayload) and self.controller not in (
             ControllerType.MPC,
             ControllerType.PID_SP,
@@ -1361,7 +1399,7 @@ class ControlTraceRecord(BaseModel):
 def _payload_event_kind(payload: ControlTracePayload) -> TraceEventKind:
     if isinstance(payload, SessionPayload):
         return TraceEventKind.SESSION
-    if isinstance(payload, (PidUpdatePayload, PidSpUpdatePayload, MpcUpdatePayload)):
+    if isinstance(payload, (PidUpdatePayload, PidSpUpdatePayload, MpcUpdatePayload, AdaptiveHybridUpdatePayload)):
         return TraceEventKind.CONTROL_UPDATE
     if isinstance(payload, AllocationPayload):
         return TraceEventKind.ALLOCATION

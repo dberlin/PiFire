@@ -205,3 +205,4 @@ ControllerConfigs = _create_wire_model(
 PidConfig = CONTROLLER_CONFIG_MODELS["pid"]
 PidSpConfig = CONTROLLER_CONFIG_MODELS["pid_sp"]
 MpcConfig = CONTROLLER_CONFIG_MODELS["mpc"]
+AdaptiveHybridConfig = CONTROLLER_CONFIG_MODELS["adaptive_hybrid"]

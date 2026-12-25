@@ -17,7 +17,7 @@ RETIRED = (
     "fuzzy",
     "ml",
 )
-RETAINED = ("pid", "pid_sp", "mpc")
+RETAINED = ("pid", "pid_sp", "mpc", "adaptive_hybrid")
 
 
 def _settings(selected="pid"):

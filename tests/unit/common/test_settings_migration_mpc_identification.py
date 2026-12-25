@@ -41,12 +41,12 @@ def test_current_schema_includes_v6_identification_choice_removal():
 
     assert _apply_shape_migrations(settings, SETTINGS_SCHEMA_VERSION) is True
 
-    assert SETTINGS_SCHEMA_VERSION == 12
     assert settings == {
-        "schema_version": 12,
+        "schema_version": SETTINGS_SCHEMA_VERSION,
         "controller": {
             "selected": "mpc",
             "config": {
+                "adaptive_hybrid": {"plateau_trim": False},
                 "mpc": dict(FITTED_PASTE),
                 "pid": {"PB": 60.0, "cycle": 17},
                 "pid_sp": {
@@ -106,7 +106,8 @@ def _v11_settings(pid_sp_choice=...):
 def test_v12_inserts_pid_sp_learning_only_when_key_is_absent():
     settings = _v11_settings()
     expected = deepcopy(settings)
-    expected["schema_version"] = 12
+    expected["schema_version"] = SETTINGS_SCHEMA_VERSION
+    expected["controller"]["config"]["adaptive_hybrid"] = {"plateau_trim": False}
     expected["controller"]["config"]["pid_sp"]["enable_identification"] = True
 
     assert _apply_shape_migrations(settings, SETTINGS_SCHEMA_VERSION) is True
@@ -119,7 +120,8 @@ def test_v12_preserves_each_explicit_pid_sp_learning_choice():
     for stored in (False, True):
         settings = _v11_settings(stored)
         expected = deepcopy(settings)
-        expected["schema_version"] = 12
+        expected["schema_version"] = SETTINGS_SCHEMA_VERSION
+        expected["controller"]["config"]["adaptive_hybrid"] = {"plateau_trim": False}
 
         assert _apply_shape_migrations(settings, SETTINGS_SCHEMA_VERSION) is True
 

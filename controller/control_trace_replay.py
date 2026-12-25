@@ -16,6 +16,7 @@ from typing import Protocol, cast
 from common.control_trace import (
     COMPATIBLE_TRACE_SCHEMA_VERSIONS,
     ActuationMode,
+    AdaptiveHybridUpdatePayload,
     AllocationClampReason,
     AllocationPayload,
     AppliedOutputPayload,
@@ -47,7 +48,7 @@ class _TraceSessionReader(Protocol):
 
 
 _FLOAT_TOLERANCE = 1e-6
-UpdatePayload = PidUpdatePayload | PidSpUpdatePayload | MpcUpdatePayload
+UpdatePayload = PidUpdatePayload | PidSpUpdatePayload | MpcUpdatePayload | AdaptiveHybridUpdatePayload
 IssueAdder = Callable[["ReplayIssueCode", str, int | None], None]
 
 
@@ -195,7 +196,7 @@ def validate_records(records: Sequence[ControlTraceRecord]) -> ReplayReport:
             lid_active, manual_active, safety_active = _advance_safety(
                 payload, lid_active, manual_active, safety_active, add, index
             )
-        elif isinstance(payload, (PidUpdatePayload, PidSpUpdatePayload, MpcUpdatePayload)):
+        elif isinstance(payload, UpdatePayload):
             prior_update = updates.get(payload.result_revision)
             if payload.result_revision < last_revision or (
                 payload.result_revision == last_revision
@@ -249,10 +250,12 @@ def validate_records(records: Sequence[ControlTraceRecord]) -> ReplayReport:
     _validate_framed_allocations(framed_frames, allocations, add)
     _validate_framed_timeline(framed_frames, add)
     for revision, (index, payload) in updates.items():
-        if isinstance(payload, (MpcUpdatePayload, PidSpUpdatePayload)) and revision not in allocations:
+        if isinstance(payload, (MpcUpdatePayload, PidSpUpdatePayload, AdaptiveHybridUpdatePayload)) and (
+            revision not in allocations
+        ):
             add(
                 ReplayIssueCode.MISSING_ALLOCATION,
-                "accepted learning update has no joined allocation",
+                "accepted controller update has no joined allocation",
                 index,
             )
     _validate_applied_outputs(applied_outputs, framed_frames, updates, ordered, safety_events, add)
@@ -412,7 +415,7 @@ def _validate_allocations(
                 index,
             )
             continue
-        if isinstance(update_payload, MpcUpdatePayload):
+        if isinstance(update_payload, (MpcUpdatePayload, AdaptiveHybridUpdatePayload)):
             expected = allocate(
                 payload.normalized_combustion_load,
                 u_max=payload.u_max,
@@ -420,8 +423,14 @@ def _validate_allocations(
                 fan_max_pct=payload.fan_max_pct,
                 enable_fan=payload.fan_enabled,
             )
+            if isinstance(update_payload, MpcUpdatePayload):
+                command_matches = _close(payload.normalized_combustion_load, update_payload.bounded_firing_load)
+            else:
+                command_matches = _close(payload.requested_auger_duty, update_payload.requested_auger_duty) and (
+                    _optional_close(payload.requested_fan_duty, update_payload.requested_fan_duty)
+                )
             matches = (
-                _close(payload.normalized_combustion_load, update_payload.bounded_firing_load)
+                command_matches
                 and _close(payload.normalized_combustion_load, expected.normalized_combustion_load)
                 and _close(payload.requested_auger_duty, expected.auger_duty)
                 and _optional_close(payload.requested_fan_duty, expected.fan_duty)
@@ -450,7 +459,7 @@ def _validate_allocations(
                 and payload.fan_clamp_reason is AllocationClampReason.NONE
             )
         else:
-            add(ReplayIssueCode.ALLOCATION_MISMATCH, "allocation can join only an MPC or PID-SP update", index)
+            add(ReplayIssueCode.ALLOCATION_MISMATCH, "PID updates cannot join an allocation", index)
             continue
         if not matches:
             add(ReplayIssueCode.ALLOCATION_MISMATCH, "allocation outputs do not reproduce from recorded inputs", index)

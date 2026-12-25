@@ -68,7 +68,33 @@ def test_a_sparse_pre_setting_tree_backfills_observe_without_a_schema_bump(ds, t
 
     assert normalized["thermocouple_health"] == {"inference_policy": "observe"}
     assert normalized["schema_version"] == original_schema_version
-    assert SETTINGS_SCHEMA_VERSION == original_schema_version == 12
+    assert SETTINGS_SCHEMA_VERSION == original_schema_version
+
+
+@pytest.mark.parametrize("selected", ["pid", "pid_sp", "mpc"])
+def test_v12_store_gains_adaptive_hybrid_without_changing_the_active_controller(ds, selected):
+    controller = {"selected": selected, "config": {"pid": {"PB": 57.0}, "pid_sp": {"enable_identification": False}}}
+    write_settings_store({"schema_version": 12, "controller": controller})
+
+    datastore._upgrade_settings_in_store()
+
+    stored = read_settings_store()
+    assert stored["schema_version"] == SETTINGS_SCHEMA_VERSION == 13
+    assert stored["controller"] == {
+        "selected": selected,
+        "config": {**controller["config"], "adaptive_hybrid": {"plateau_trim": False}},
+    }
+
+
+def test_v12_upgrade_keeps_an_explicit_trim_choice():
+    settings = {
+        "schema_version": 12,
+        "controller": {"selected": "adaptive_hybrid", "config": {"adaptive_hybrid": {"plateau_trim": True}}},
+    }
+    before = copy.deepcopy(settings["controller"])
+    assert settings_migration._apply_shape_migrations(settings, SETTINGS_SCHEMA_VERSION) is True
+    assert settings["controller"] == before
+    assert settings_migration._apply_shape_migrations(settings, SETTINGS_SCHEMA_VERSION) is False
 
 
 def test_only_the_steps_above_the_stamp_run(ds, monkeypatch):

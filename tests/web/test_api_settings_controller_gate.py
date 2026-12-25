@@ -1,4 +1,4 @@
-"""The settings API gates MPC selection on the published acados native release."""
+"""Settings API controller selection, configuration and dependency gates."""
 
 import json
 
@@ -20,6 +20,48 @@ def _native_failure(monkeypatch, detail="native publication is missing"):
 def _select_mpc(client):
     body = {"settings": {"controller": {"selected": "mpc"}}, "flags": ["controller_update"]}
     return client.post("/api/settings_update", data=json.dumps(body), content_type="application/json")
+
+
+def test_adaptive_hybrid_round_trips_without_acados_and_keeps_pid_settings(client, monkeypatch):
+    _native_failure(monkeypatch)
+    before = read_settings()["controller"]
+    assert before["selected"] == "pid"
+    assert before["config"]["adaptive_hybrid"] == {"plateau_trim": False}
+
+    for trim in (True, False):
+        controller = {"selected": "adaptive_hybrid", "config": {"adaptive_hybrid": {"plateau_trim": trim}}}
+        body = {"settings": {"controller": controller}, "flags": ["controller_update"]}
+        response = client.post("/api/settings_update", json=body)
+
+        assert response.get_json()["result"] == "success"
+        stored = client.get("/api/settings").get_json()["settings"]["controller"]
+        assert stored["selected"] == "adaptive_hybrid"
+        assert stored["config"]["adaptive_hybrid"]["plateau_trim"] is trim
+        assert stored["config"]["pid"] == before["config"]["pid"]
+
+
+@pytest.mark.parametrize("invalid", [{"plateau_trim": "false"}, {"plateau_trim": 1}, {"other": True}])
+def test_invalid_adaptive_hybrid_config_is_rejected_before_switching(client, invalid):
+    before = read_settings()["controller"]
+    controller = {"selected": "adaptive_hybrid", "config": {"adaptive_hybrid": invalid}}
+    body = {"settings": {"controller": controller}, "flags": ["controller_update"]}
+
+    response = client.post("/api/settings_update", json=body)
+
+    assert response.get_json()["result"] == "error"
+    assert read_settings()["controller"] == before
+
+
+def test_adaptive_hybrid_requires_numpy_before_switching(client, monkeypatch):
+    before = read_settings()["controller"]
+    monkeypatch.setattr(cd, "missing_modules", lambda modules: tuple(modules))
+    body = {"settings": {"controller": {"selected": "adaptive_hybrid"}}, "flags": ["controller_update"]}
+
+    response = client.post("/api/settings_update", json=body)
+
+    assert response.get_json()["result"] == "error"
+    assert "numpy" in response.get_json()["message"]
+    assert read_settings()["controller"] == before
 
 
 def test_selecting_mpc_without_a_native_publication_is_rejected_with_rebuild_guidance(client, monkeypatch):
