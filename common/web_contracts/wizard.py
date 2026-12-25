@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from typing import Generic, Literal, TypeVar
+from typing import Generic, Literal, Self, TypeVar
 
-from pydantic import Field, RootModel
+from pydantic import Field, RootModel, model_validator
 
 from common.settings_schema import I2CBusConfig
 
@@ -90,6 +90,15 @@ class ProbeDevice(WireModel):
     module_filename: str
     ports: list[str]
     config: dict[str, WireValue]
+
+    @model_validator(mode="after")
+    def _drop_legacy_thermoworks_login(self) -> Self:
+        # Drafts and live settings both round-trip whole maps, even for devices
+        # the operator did not open in the editor.
+        if self.module == "thermoworks_cloud":
+            self.config.pop("email", None)
+            self.config.pop("password", None)
+        return self
 
 
 class Probe(WireModel):
@@ -233,6 +242,7 @@ class ThermoworksRow(WireModel):
     type: str
     serial: str
     num_channels: int = Field(ge=0)
+    channel_labels: dict[str, str]
 
 
 _RowT = TypeVar("_RowT")
@@ -270,8 +280,7 @@ class EmptyWizardRequest(WireModel):
 
 
 class ThermoworksRequest(WireModel):
-    email: str = ""
-    password: str = ""
+    api_key: str = Field(default="", repr=False)
 
 
 class ProbeMapRequest(WireModel):

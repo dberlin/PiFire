@@ -34,11 +34,30 @@ export function availableProbes(pm: ProbeMap): string[] {
   return pm.probe_info.map((p) => p.label);
 }
 
-export function devicePortOptions(pm: ProbeMap): { value: string; label: string }[] {
-  const opts: { value: string; label: string }[] = [];
+interface PortOption {
+  value: string;
+  label: string;
+  cloudName?: string;
+}
+
+export function devicePortOptions(pm: ProbeMap): PortOption[] {
+  const opts: PortOption[] = [];
   for (const d of pm.probe_devices) {
+    const labels = d.config.channel_labels;
     for (const port of d.ports) {
-      opts.push({ value: `${d.device}:${port}`, label: `${d.device} -> ${port}` });
+      const value = `${d.device}:${port}`;
+      if (d.module === "thermoworks_cloud") {
+        const number = Number(port.slice(3)) + 1;
+        if (labels && typeof labels === "object" && !Array.isArray(labels)) {
+          const name = (labels as Config)[port];
+          if (typeof name !== "string") continue;
+          opts.push({ value, label: `${d.device} -> ${name}`, cloudName: name });
+        } else if (number <= Number(d.config.num_probes)) {
+          opts.push({ value, label: `${d.device} -> Channel ${number}` });
+        }
+      } else {
+        opts.push({ value, label: `${d.device} -> ${port}` });
+      }
     }
   }
   return opts;
@@ -55,7 +74,10 @@ export function addDevice(
 ): ReducerResult {
   const deviceName = alnum(input.name);
   if (input.name === "")
-    return { ok: false, error: "Device name is blank. Please enter a device name." };
+    return {
+      ok: false,
+      error: "Device name is blank. Please enter a device name.",
+    };
   // FIX 3: an all-punctuation name sanitizes to "" -- reject (legacy checked
   // only the raw name and let an empty sanitized key through).
   if (deviceName === "")
@@ -64,7 +86,10 @@ export function addDevice(
       error: "Device name has no letters or numbers. Please enter a valid name.",
     };
   if (pm.probe_devices.some((d) => d.device === deviceName)) {
-    return { ok: false, error: "Device name already exists. Please choose a unique name." };
+    return {
+      ok: false,
+      error: "Device name already exists. Please choose a unique name.",
+    };
   }
   const device: ProbeDevice = {
     device: deviceName,
@@ -82,7 +107,10 @@ export function editDevice(
 ): ReducerResult {
   const newName = alnum(input.newName);
   if (input.newName === "")
-    return { ok: false, error: "Device name is blank. Please enter a device name." };
+    return {
+      ok: false,
+      error: "Device name is blank. Please enter a device name.",
+    };
   if (newName === "")
     return {
       ok: false,
@@ -91,7 +119,10 @@ export function editDevice(
   const idx = pm.probe_devices.findIndex((d) => d.device === input.originalName);
   if (idx === -1) return { ok: false, error: "Device not found." };
   if (newName !== input.originalName && pm.probe_devices.some((d) => d.device === newName)) {
-    return { ok: false, error: "Device name already exists. Please choose a unique name." };
+    return {
+      ok: false,
+      error: "Device name already exists. Please choose a unique name.",
+    };
   }
   const original = pm.probe_devices[idx];
   // module/module_filename/ports are immutable on edit.
@@ -177,9 +208,15 @@ function breaksPrimaryInvariant(before: Probe[], after: Probe[]): boolean {
 
 export function addProbe(pm: ProbeMap, profiles: ProbeProfile[], input: ProbeInput): ReducerResult {
   if (input.name === "")
-    return { ok: false, error: "Probe name is empty. Please enter a probe name." };
+    return {
+      ok: false,
+      error: "Probe name is empty. Please enter a probe name.",
+    };
   if (!input.devicePort?.includes(":")) {
-    return { ok: false, error: "Please select a device and port for this probe." };
+    return {
+      ok: false,
+      error: "Please select a device and port for this probe.",
+    };
   }
   const probe = buildProbe(profiles, input);
   // exactly-one-Primary: a NEW Primary conflicts with any existing Primary.
@@ -196,7 +233,10 @@ export function addProbe(pm: ProbeMap, profiles: ProbeProfile[], input: ProbeInp
     };
   }
   // New adds append at the end (legacy branch, routes.py:360-363).
-  return { ok: true, probeMap: { ...pm, probe_info: [...pm.probe_info, probe] } };
+  return {
+    ok: true,
+    probeMap: { ...pm, probe_info: [...pm.probe_info, probe] },
+  };
 }
 
 export function editProbe(
@@ -206,9 +246,15 @@ export function editProbe(
   input: ProbeInput,
 ): ReducerResult {
   if (input.name === "")
-    return { ok: false, error: "Probe name is empty. Please enter a probe name." };
+    return {
+      ok: false,
+      error: "Probe name is empty. Please enter a probe name.",
+    };
   if (!input.devicePort?.includes(":")) {
-    return { ok: false, error: "Please select a device and port for this probe." };
+    return {
+      ok: false,
+      error: "Please select a device and port for this probe.",
+    };
   }
   const found = pm.probe_info.findIndex((p) => p.label === originalLabel);
   if (found === -1) return { ok: false, error: "Error editing probe. Please try again." };
@@ -305,7 +351,10 @@ export function editProbe(
   // alone -- the guard exists to stop actions from causing the violation,
   // not to retroactively re-block every other field on an already-broken map.
   if (breaksPrimaryInvariant(pm.probe_info, probe_info)) {
-    return { ok: false, error: "At least one probe must be Primary while probes are configured." };
+    return {
+      ok: false,
+      error: "At least one probe must be Primary while probes are configured.",
+    };
   }
   return { ok: true, probeMap: { probe_devices, probe_info } };
 }
@@ -325,7 +374,10 @@ export function deleteProbe(pm: ProbeMap, label: string): ReducerResult {
     if (!isVirtualDevice(d)) return d;
     const list = stringList(d.config.probes_list);
     if (!list.includes(label)) return d;
-    return { ...d, config: { ...d.config, probes_list: list.filter((l) => l !== label) } };
+    return {
+      ...d,
+      config: { ...d.config, probes_list: list.filter((l) => l !== label) },
+    };
   });
   return { ok: true, probeMap: { probe_devices, probe_info } };
 }

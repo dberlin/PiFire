@@ -44,6 +44,15 @@ export function PortsCard({ probeMap, profiles, onChange }: PortsCardProps) {
   const [pendingDelete, setPendingDelete] = useState<string | null>(null);
   const options = devicePortOptions(probeMap);
 
+  function cloudName(value: string) {
+    return options.find((option) => option.value === value)?.cloudName;
+  }
+
+  function openAdd(port = "", name = "") {
+    setError(null);
+    setForm({ mode: "add", originalLabel: "", values: { ...EMPTY, device_port: port, name } });
+  }
+
   function openEdit(p: ProbeMap["probe_info"][number]) {
     setError(null);
     setForm({
@@ -105,7 +114,10 @@ export function PortsCard({ probeMap, profiles, onChange }: PortsCardProps) {
               <td>{p.enabled ? "✓" : "✗"}</td>
               <td>{p.type}</td>
               <td>{p.device}</td>
-              <td>{p.port}</td>
+              <td>
+                {cloudName(`${p.device}:${p.port}`) ??
+                  (p.port.startsWith("TWC") ? `Channel ${Number(p.port.slice(3)) + 1}` : p.port)}
+              </td>
               <td>
                 {p.port.includes("ADC") ? ((p.profile as { name?: string }).name ?? "") : "NA"}
               </td>
@@ -123,16 +135,26 @@ export function PortsCard({ probeMap, profiles, onChange }: PortsCardProps) {
       </table>
 
       {!form && (
-        <button
-          type="button"
-          className="pf-btn"
-          onClick={() => {
-            setError(null);
-            setForm({ mode: "add", originalLabel: "", values: { ...EMPTY } });
-          }}
-        >
-          Add Probe
-        </button>
+        <div className="flex flex-wrap gap-[10px]">
+          <button type="button" className="pf-btn" onClick={() => openAdd()}>
+            Add Probe
+          </button>
+          {options.map(({ value, label, cloudName }) => {
+            if (!cloudName || probeMap.probe_info.some((p) => `${p.device}:${p.port}` === value))
+              return null;
+            return (
+              <button
+                key={value}
+                type="button"
+                className="pf-btn"
+                title={label}
+                onClick={() => openAdd(value, cloudName)}
+              >
+                Add {cloudName}
+              </button>
+            );
+          })}
+        </div>
       )}
       {form && (
         <PortForm
@@ -141,9 +163,15 @@ export function PortsCard({ probeMap, profiles, onChange }: PortsCardProps) {
           profiles={profiles}
           values={form.values}
           error={error}
-          onFieldChange={(field, value) =>
-            setForm({ ...form, values: { ...form.values, [field]: value } })
-          }
+          onFieldChange={(field, value) => {
+            const values = { ...form.values, [field]: value };
+            if (field === "device_port") {
+              const selected = cloudName(value);
+              if (selected) values.name = selected;
+              else if (values.name === cloudName(form.values.device_port)) values.name = "";
+            }
+            setForm({ ...form, values });
+          }}
           onSubmit={submit}
           onCancel={() => {
             setForm(null);

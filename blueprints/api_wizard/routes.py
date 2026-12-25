@@ -2,9 +2,10 @@ import asyncio
 import hashlib
 import os
 
+from aiohttp import ClientError
 from flask import jsonify, request
 from pydantic import ValidationError
-from thermoworks_cloud import AuthenticationError
+from thermoworks_cloud import ApiAuthenticationError, RateLimitError
 
 from blueprints.wizard.wizard import (
     get_settings_dependencies_values,
@@ -98,12 +99,6 @@ def _request_contract(model, *, allow_absent=False):
     except ValidationError:
         return None, _invalid_request()
     return validated, None
-
-
-def _thermoworks_discover(email, password):
-    """Synchronous wrapper over the async ThermoWorks discovery, matching legacy
-    _wizard_thermoworks_discover (blueprints/wizard/routes.py:162)."""
-    return asyncio.run(_thermoworks_discover_impl(email, password))
 
 
 def _manifest_fingerprint(wizard_data):
@@ -711,23 +706,29 @@ def wizard_probes_validate_bus_kinds():
 
 @api_wizard_bp.route("/scan/thermoworks", methods=["POST"])
 def wizard_scan_thermoworks():
-    """ThermoWorks Cloud account discovery for the thermoworks_cloud device.
-    Blocking network auth; distinguishes bad-creds from generic failure.
-    Mirrors blueprints/wizard/routes.py::_wizard_thermoworks_discover."""
+    """Discover devices without exposing API keys or upstream error bodies."""
     request_payload, error_response = _request_contract(ThermoworksRequest)
     if error_response is not None:
         return error_response
     assert request_payload is not None
+    api_key = request_payload.api_key.strip()
+    if not api_key:
+        return _contract_response(
+            ThermoworksRowsResult,
+            {"rows": [], "error": "Enter a ThermoWorks Cloud API key, not an email or password."},
+        )
+
     rows = []
     error = None
     try:
-        rows = _thermoworks_discover(request_payload.email, request_payload.password)
-        if rows == []:
-            error = "No ThermoWorks Cloud devices found for this account."
-    except AuthenticationError as e:
-        error = f"Could not log in to ThermoWorks Cloud: {e}"
-        rows = []
-    except Exception as e:
-        error = f"Something bad happened: {e}"
-        rows = []
+        rows = asyncio.run(_thermoworks_discover_impl(api_key))
+        if not rows:
+            error = "No ThermoWorks Cloud devices found for this API key."
+    except ApiAuthenticationError:
+        error = "ThermoWorks Cloud rejected this API key. Check the key or create a new one."
+    except RateLimitError as exc:
+        wait = f"in {exc.retry_after} seconds" if exc.retry_after is not None else "later"
+        error = f"ThermoWorks Cloud rate limit reached. Try again {wait}."
+    except ClientError, OSError, RuntimeError, ValueError, KeyError:
+        error = "Could not connect to ThermoWorks Cloud. Check the network and try again."
     return _contract_response(ThermoworksRowsResult, {"rows": rows, "error": error})

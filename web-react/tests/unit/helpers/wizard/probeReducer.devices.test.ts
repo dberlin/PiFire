@@ -59,6 +59,26 @@ it("addDevice copies ports from the manifest and stores sanitized name", () => {
   }
 });
 
+it("discovering a device offers its named probes without adding any", () => {
+  const config = { channel_labels: { TWC0: "Pink", TWC2: "Purple" } };
+  const result = addDevice(empty(), {
+    name: "Signals",
+    module: "thermoworks_cloud",
+    moduleData: {
+      friendly_name: "ThermoWorks",
+      filename: "thermoworks_cloud",
+      device_specific: { ports: ["TWC0", "TWC1", "TWC2", "TWC3"], type: "network", config: [] },
+    },
+    config,
+  });
+  if (!result.ok) throw new Error(result.error);
+  expect(result.probeMap.probe_info).toEqual([]);
+  expect(devicePortOptions(result.probeMap).map((o) => o.label)).toEqual([
+    "Signals -> Pink",
+    "Signals -> Purple",
+  ]);
+});
+
 it("addDevice rejects a duplicate sanitized name", () => {
   const pm = (
     addDevice(empty(), {

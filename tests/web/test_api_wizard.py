@@ -1,7 +1,9 @@
 import copy
 import json
+from unittest.mock import AsyncMock
 
 import pytest
+from thermoworks_cloud import ApiAuthenticationError, RateLimitError
 
 from common.persistence.runtime import read_settings, write_settings_store
 from common.web_contracts.wizard import (
@@ -153,6 +155,34 @@ def test_draft_persists_and_resumes_probe_map_and_units(ds, client):
     assert body["has_draft"] is True
     assert body["probe_map"]["probe_devices"][0]["device"] == "D1"
     assert body["probes_units"] == "C"
+
+
+def test_draft_removes_only_thermoworks_login_credentials(ds, client):
+    from common.persistence.install_state import load_wizard_install_info
+
+    legacy = {"email": "old@example.com", "password": "not-a-key"}
+    current = {"api_key": "replacement", "device_serial": "S1", "channel_labels": {"TWC2": "Purple"}}
+    devices = [
+        {
+            "device": "Signals",
+            "module": "thermoworks_cloud",
+            "module_filename": "thermoworks_cloud",
+            "ports": ["TWC2"],
+            "config": {**legacy, **current},
+        },
+        {
+            "device": "Other",
+            "module": "other",
+            "module_filename": "other",
+            "ports": [],
+            "config": legacy,
+        },
+    ]
+    draft = {"probe_map": {"probe_devices": devices, "probe_info": []}}
+    assert client.post("/api/wizard/draft", json=draft).status_code == 200
+    saved = load_wizard_install_info()["probe_map"]["probe_devices"]
+    assert saved[0]["config"] == current
+    assert saved[1] == devices[1]
 
 
 def test_draft_clear_drops_probe_map_and_units(ds, client):
@@ -700,45 +730,53 @@ def test_scan_bluetooth_unsupported_is_friendly_error(ds, client, monkeypatch):
     assert body["error"] == "No support for bluetooth scan command."
 
 
-def test_scan_thermoworks_auth_error(ds, client, monkeypatch):
-    from thermoworks_cloud import AuthenticationError
-    from thermoworks_cloud.auth import AuthenticationErrorReason
-
+@pytest.mark.parametrize("payload", [{}, {"api_key": "  "}])
+def test_scan_thermoworks_needs_key_before_discovery(ds, client, monkeypatch, payload):
     import blueprints.api_wizard.routes as wr
 
-    def _boom(*a, **k):
-        # Real signature is (message, reason, details). A single-arg
-        # construction does not match the installed thermoworks-cloud package
-        # and raises TypeError instead.
-        raise AuthenticationError("bad creds", AuthenticationErrorReason.INVALID_PASSWORD, [])
-
-    monkeypatch.setattr(wr, "_thermoworks_discover", _boom)
-    resp = client.post(
-        "/api/wizard/scan/thermoworks",
-        data=json.dumps({"email": "x@y.z", "password": "nope"}),
-        content_type="application/json",
-    )
-    body = resp.get_json()
+    discover = AsyncMock()
+    monkeypatch.setattr(wr, "_thermoworks_discover_impl", discover)
+    body = client.post("/api/wizard/scan/thermoworks", json=payload).get_json()
     assert body["rows"] == []
-    assert "Could not log in" in body["error"]
+    assert "API key" in body["error"]
+    discover.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        (ApiAuthenticationError("secret-key"), "rejected"),
+        (RateLimitError("secret-key", retry_after=42), "42 seconds"),
+        (RateLimitError("secret-key"), "rate limit"),
+        (TimeoutError("secret-key"), "connect"),
+        (RuntimeError("secret-key"), "connect"),
+    ],
+)
+def test_scan_thermoworks_safe_errors(ds, client, monkeypatch, failure, expected):
+    import blueprints.api_wizard.routes as wr
+
+    monkeypatch.setattr(wr, "_thermoworks_discover_impl", AsyncMock(side_effect=failure))
+    body = client.post("/api/wizard/scan/thermoworks", json={"api_key": "secret-key"}).get_json()
+    assert body["rows"] == []
+    assert expected in body["error"]
+    assert "secret-key" not in body["error"]
 
 
 def test_scan_thermoworks_returns_rows(ds, client, monkeypatch):
     import blueprints.api_wizard.routes as wr
 
-    monkeypatch.setattr(
-        wr,
-        "_thermoworks_discover",
-        lambda email, password: [{"label": "Signals", "type": "signals", "serial": "S1", "num_channels": 4}],
-    )
-    resp = client.post(
-        "/api/wizard/scan/thermoworks",
-        data=json.dumps({"email": "x@y.z", "password": "ok"}),
-        content_type="application/json",
-    )
-    body = resp.get_json()
-    assert body["error"] is None
-    assert body["rows"][0]["serial"] == "S1"
+    row = {
+        "label": "Signals",
+        "type": "signals",
+        "serial": "S1",
+        "num_channels": 3,
+        "channel_labels": {"TWC0": "Pink", "TWC2": "Purple"},
+    }
+    discover = AsyncMock(return_value=[row])
+    monkeypatch.setattr(wr, "_thermoworks_discover_impl", discover)
+    body = client.post("/api/wizard/scan/thermoworks", json={"api_key": " new-key "}).get_json()
+    discover.assert_awaited_once_with("new-key")
+    assert body == {"rows": [row], "error": None}
 
 
 def test_validate_bus_kinds_clean(ds, client):
@@ -1178,7 +1216,8 @@ def test_draft_contract_distinguishes_absent_empty_and_null_members(ds, client):
         ("finish", {"selections": []}),
         ("scan/bluetooth", {"unexpected": True}),
         ("probes/validate-bus-kinds", {"probe_devices": {}}),
-        ("scan/thermoworks", {"email": [], "password": "secret"}),
+        ("scan/thermoworks", {"api_key": []}),
+        ("scan/thermoworks", {"email": "old@example.com", "password": "secret"}),
     ],
 )
 def test_wizard_post_routes_reject_invalid_json_contracts(ds, client, path, payload):

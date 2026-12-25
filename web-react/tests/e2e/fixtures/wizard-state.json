@@ -4894,23 +4894,15 @@
         "apt_dependencies": [],
         "command_list": [],
         "default": false,
-        "description": "This device module reads temperatures from a ThermoWorks Cloud-connected wireless thermometer (Signals, Smoke, Smoke X4, Node, RFX, BlueDOT, etc.) using your ThermoWorks account. Click Test Connection after entering your email/password to discover your devices.",
+        "description": "Read temperatures from ThermoWorks Cloud. Enter an API key and click Test Connection to find your devices and named probes.",
         "device_specific": {
           "config": [
             {
               "default": "",
-              "description": "The email address for your ThermoWorks Cloud account.",
-              "friendly_name": "Email",
+              "description": "Create a key in ThermoWorks Cloud → Settings → Account Settings → Integrations. Then click Test Connection and select your device.",
+              "friendly_name": "API Key",
               "hidden": false,
-              "label": "email",
-              "type": "string"
-            },
-            {
-              "default": "",
-              "description": "The password for your ThermoWorks Cloud account.",
-              "friendly_name": "Password",
-              "hidden": false,
-              "label": "password",
+              "label": "api_key",
               "type": "string"
             },
             {
@@ -4936,7 +4928,7 @@
               "hidden": false,
               "label": "poll_interval",
               "max": 300,
-              "min": 10,
+              "min": 15,
               "step": 1,
               "type": "int"
             }
@@ -4947,7 +4939,7 @@
         "filename": "thermoworks_cloud",
         "friendly_name": "ThermoWorks Cloud",
         "image": "default.png",
-        "py_dependencies": ["thermoworks-cloud>=0.1.13"],
+        "py_dependencies": ["thermoworks-cloud>=2.0.1"],
         "settings_dependencies": {
           "units": {
             "description": "Select the temperature units to use for PiFire globally.  (This can be modified in settings later)",

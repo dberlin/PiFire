@@ -1,15 +1,15 @@
 import json
-import types
 
 import pytest
-from thermoworks_cloud.models.device_channel import _document_to_device_channel
+from thermoworks_cloud import ApiAuthenticationError, RateLimitError
+from thermoworks_cloud.models import DeviceChannel
 
 from tools import thermoworks_list
-from tools.thermoworks_list import channel_label, format_temp, resolve_credentials
+from tools.thermoworks_list import channel_label, format_temp, resolve_api_key
 
 
 def _channel(value, units, label=None, type=None):
-    return types.SimpleNamespace(value=value, units=units, label=label, type=type)
+    return DeviceChannel(value=value, units=units, label=label, type=type)
 
 
 def test_format_temp_as_reported_uses_cloud_units():
@@ -29,16 +29,16 @@ def test_format_temp_normalizes_units():
 
 
 @pytest.mark.parametrize(
-    ("field", "units", "reported", "celsius", "fahrenheit"),
+    ("value", "units", "reported", "celsius", "fahrenheit"),
     [
-        ({"integerValue": "212"}, "F", "212 °F", "100.0 °C", "212.0 °F"),
-        ({"integerValue": "100"}, "C", "100 °C", "100.0 °C", "212.0 °F"),
-        ({"doubleValue": 212.5}, "F", "212.5 °F", "100.3 °C", "212.5 °F"),
-        ({"nullValue": None}, "F", "(no reading)", "(no reading)", "(no reading)"),
+        ("212", "F", "212 °F", "100.0 °C", "212.0 °F"),
+        ("100", "C", "100 °C", "100.0 °C", "212.0 °F"),
+        (212.5, "F", "212.5 °F", "100.3 °C", "212.5 °F"),
+        (None, "F", "(no reading)", "(no reading)", "(no reading)"),
     ],
 )
-def test_format_temp_accepts_firestore_channel_values(field, units, reported, celsius, fahrenheit):
-    channel = _document_to_device_channel({"fields": {"value": field, "units": {"stringValue": units}}})
+def test_format_temp_accepts_cloud_values(value, units, reported, celsius, fahrenheit):
+    channel = _channel(value, units)
 
     assert format_temp(channel, None) == reported
     assert format_temp(channel, "C") == celsius
@@ -46,26 +46,29 @@ def test_format_temp_accepts_firestore_channel_values(field, units, reported, ce
 
 
 @pytest.mark.parametrize("json_output", [False, True])
-def test_cli_displays_firestore_integer_reading(monkeypatch, capsys, json_output):
-    channel = _document_to_device_channel({"fields": {"value": {"integerValue": "212"}, "units": {"stringValue": "F"}}})
+def test_cli_displays_numeric_string_and_missing_channel(monkeypatch, capsys, json_output):
+    async def gather_readings(api_key):
+        assert api_key == "env-key"
+        device = {"serial": "SN1", "label": "Signals", "type": "signals"}
+        return [(device, {2: None, 1: _channel("212", "F")})]
 
-    async def gather_readings(email, password):
-        return [({"serial": "SN1", "label": "Signals", "type": "signals"}, {1: channel})]
-
+    monkeypatch.setenv("THERMOWORKS_API_KEY", " env-key ")
     monkeypatch.setattr(thermoworks_list, "gather_readings", gather_readings)
-    argv = ["--email", "test@example.com", "--password", "test-password"]
-    if json_output:
-        argv.append("--json")
 
-    assert thermoworks_list.main(argv) == 0
+    assert thermoworks_list.main(["--json"] if json_output else []) == 0
     output = capsys.readouterr()
     assert output.err == ""
     if json_output:
-        reading = json.loads(output.out)[0]["channels"][0]
+        reading, missing = json.loads(output.out)[0]["channels"]
         assert reading["value"] == "212"  # Retain the value as reported by the cloud.
         assert reading["celsius"] == pytest.approx(100.0)
+        assert missing["number"] == 2
+        assert missing["value"] is None
+        assert missing["celsius"] is None
     else:
         assert "212 °F" in output.out
+        assert "Channel 2" in output.out
+        assert "(not found)" in output.out
 
 
 def test_channel_label_prefers_label_then_type_then_number():
@@ -77,11 +80,71 @@ def test_channel_label_prefers_label_then_type_then_number():
     assert channel_label(None, 5) == "Channel 5"
 
 
-def test_resolve_credentials_prefers_cli_then_env(monkeypatch):
-    monkeypatch.delenv("THERMOWORKS_EMAIL", raising=False)
-    monkeypatch.delenv("THERMOWORKS_PASSWORD", raising=False)
-    assert resolve_credentials("a@b.com", "pw") == ("a@b.com", "pw")
+def _set_devices(monkeypatch, devices):
+    settings = {"probe_settings": {"probe_map": {"probe_devices": devices}}}
+    monkeypatch.setattr("common.persistence.runtime.read_settings", lambda: settings)
 
-    monkeypatch.setenv("THERMOWORKS_EMAIL", "env@b.com")
-    monkeypatch.setenv("THERMOWORKS_PASSWORD", "envpw")
-    assert resolve_credentials(None, None) == ("env@b.com", "envpw")
+
+def test_resolve_api_key_prefers_environment_then_configured_cloud_device(monkeypatch):
+    _set_devices(
+        monkeypatch,
+        [
+            {"module": "other", "config": {"api_key": "unrelated"}},
+            {"module": "thermoworks_cloud", "config": {"api_key": " "}},
+            {"module": "thermoworks_cloud", "config": {"api_key": " saved-key "}},
+        ],
+    )
+    monkeypatch.setenv("THERMOWORKS_API_KEY", "env-key")
+    assert resolve_api_key() == "env-key"
+    monkeypatch.setenv("THERMOWORKS_API_KEY", " ")
+    assert resolve_api_key() == "saved-key"
+
+
+def test_cli_does_not_treat_old_credentials_as_an_api_key(monkeypatch, capsys):
+    monkeypatch.delenv("THERMOWORKS_API_KEY", raising=False)
+    monkeypatch.setenv("THERMOWORKS_EMAIL", "user@example.com")
+    monkeypatch.setenv("THERMOWORKS_PASSWORD", "secret")
+    _set_devices(
+        monkeypatch,
+        [{"module": "thermoworks_cloud", "config": {"email": "user@example.com", "password": "secret"}}],
+    )
+    monkeypatch.setattr(thermoworks_list, "gather_readings", lambda *_: pytest.fail("unexpected cloud request"))
+
+    with pytest.raises(SystemExit) as exc:
+        thermoworks_list.main([])
+    assert exc.value.code == 2
+    output = capsys.readouterr()
+    assert "THERMOWORKS_API_KEY" in output.err
+    assert "secret" not in output.err
+
+
+@pytest.mark.parametrize("flag", ["--api-key", "--password"])
+def test_cli_rejects_command_line_secrets_without_echoing_them(capsys, flag):
+    with pytest.raises(SystemExit) as exc:
+        thermoworks_list.main([flag, "secret"])
+    assert exc.value.code == 2
+    output = capsys.readouterr()
+    assert "THERMOWORKS_API_KEY" in output.err
+    assert "secret" not in output.err
+
+
+@pytest.mark.parametrize(
+    ("error", "exit_code", "hint"),
+    [
+        (ApiAuthenticationError("secret"), 2, "rejected"),
+        (RateLimitError("secret", retry_after=42), 1, "42 seconds"),
+        (RateLimitError("secret"), 1, "later"),
+        (RuntimeError("secret"), 1, "ThermoWorks Cloud"),
+    ],
+)
+def test_cli_cloud_errors_do_not_expose_api_key(monkeypatch, capsys, error, exit_code, hint):
+    async def gather_readings(api_key):
+        raise error
+
+    monkeypatch.setenv("THERMOWORKS_API_KEY", "secret")
+    monkeypatch.setattr(thermoworks_list, "gather_readings", gather_readings)
+    assert thermoworks_list.main(["--json"]) == exit_code
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert hint in output.err
+    assert "secret" not in output.err

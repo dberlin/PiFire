@@ -409,7 +409,8 @@ def _get_probe_data(probe_type, settings, current, probe_device_info, notify_dat
             probe_data = _get_probe_structure(probe_type, settings)
             probe_data["title"] = probe["name"]
             probe_data["label"] = probe["label"]
-            probe_data["temp"] = current[section][probe["label"]]
+            # A Stop-mode map edit can add probes before control publishes its next snapshot.
+            probe_data["temp"] = current[section].get(probe["label"])
             probe_data["device"] = probe["device"]
             # Both are published whether or not `temp` is None, so a client
             # never has to remember a previous frame to know how old a reading

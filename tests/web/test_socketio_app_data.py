@@ -355,6 +355,21 @@ def test_get_dash_data_and_probe_data_full_structure(sio):
     assert food["Probe1"]["temp"] == 150
 
 
+def test_new_food_probe_appears_before_first_controller_reading(sio):
+    settings = read_settings()
+    current = flush_current()
+    current["F"]["Probe1"] = 150
+    datastore.set_blob("control:current", json.dumps(current))
+    settings["probe_settings"]["probe_map"]["probe_info"].append(
+        {"type": "Food", "label": "Purple", "name": "Purple", "device": "Cloud", "enabled": True}
+    )
+
+    dash = sio.mod._get_dash_data(settings, read_pellets_store())
+    food = {probe["title"]: probe["temp"] for probe in dash["foodProbes"]}
+    assert food["Purple"] is None
+    assert food["Probe-1"] == 150
+
+
 def test_get_probe_data_aux_section_direct_call(sio):
     # `_get_probe_data`'s "AUX" `section` branch (the final `else` at
     # blueprints/mobile/socket_io.py:740) is only reachable when called with

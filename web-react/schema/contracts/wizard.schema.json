@@ -952,14 +952,9 @@
     "ThermoworksRequest": {
       "additionalProperties": false,
       "properties": {
-        "email": {
+        "api_key": {
           "default": "",
-          "title": "Email",
-          "type": "string"
-        },
-        "password": {
-          "default": "",
-          "title": "Password",
+          "title": "Api Key",
           "type": "string"
         }
       },
@@ -969,6 +964,13 @@
     "ThermoworksRow": {
       "additionalProperties": false,
       "properties": {
+        "channel_labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Channel Labels",
+          "type": "object"
+        },
         "label": {
           "title": "Label",
           "type": "string"
@@ -991,7 +993,8 @@
         "label",
         "type",
         "serial",
-        "num_channels"
+        "num_channels",
+        "channel_labels"
       ],
       "title": "ThermoworksRow",
       "type": "object"

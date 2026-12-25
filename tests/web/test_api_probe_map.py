@@ -282,6 +282,32 @@ def test_apply_rejects_invalid_nested_probe_contracts(ds, client):
         assert response.get_json()["message"] == "bad_probe_map"
 
 
+def test_cloud_probe_names_survive_save_and_reach_history_and_recipes(ds, client):
+    _stop_mode()
+    settings = read_settings()
+    cloud = {
+        "device": "Signals",
+        "module": "thermoworks_cloud",
+        "module_filename": "thermoworks_cloud",
+        "ports": ["TWC0", "TWC1", "TWC2"],
+        "config": {"device_serial": "SN1", "num_probes": 3},
+    }
+    probe_map = settings["probe_settings"]["probe_map"]
+    probe_map["probe_devices"].append(cloud)
+    write_settings_store(settings)
+    cloud["config"].update(api_key="test-key", channel_labels={"TWC0": "Pink", "TWC2": "Purple"})
+    probe_map["probe_info"].extend(
+        [_probe("Pink", "Signals", "TWC0", "Food"), _probe("Purple", "Signals", "TWC2", "Food")]
+    )
+
+    response = client.post("/api/probe_map", json={"probe_map": probe_map})
+    assert response.status_code == 200
+    saved = read_settings()
+    assert saved["probe_settings"]["probe_map"]["probe_devices"][-1]["config"] == cloud["config"]
+    assert saved["recipe"]["probe_map"]["food"][-2:] == ["Pink", "Purple"]
+    assert saved["history_page"]["probe_config"]["Purple"]["name"] == "Purple"
+
+
 def test_live_probe_map_round_trips_through_the_pydantic_contract(ds):
     probe_map = ProbeMap.model_validate(
         _map([_virtual_device()], [_probe("Grill", "VirtDev", "VIRT0")]),

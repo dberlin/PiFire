@@ -157,8 +157,7 @@ type Value = string;
 type Items = _ScanItem[];
 type Title = string;
 type Groups = _ScanGroup[];
-type Email = string;
-type Password = string;
+type ApiKey = string;
 type Label3 = string;
 type NumChannels = number;
 type Serial2 = string;
@@ -566,18 +565,21 @@ export interface _ScanItem {
  * via the `definition` "ThermoworksRequest".
  */
 export interface ThermoworksRequest {
-  email?: Email;
-  password?: Password;
+  api_key?: ApiKey;
 }
 /**
  * This interface was referenced by `PiFireWizardWebContracts`'s JSON-Schema
  * via the `definition` "ThermoworksRow".
  */
 export interface ThermoworksRow {
+  channel_labels: ChannelLabels;
   label: Label3;
   num_channels: NumChannels;
   serial: Serial2;
   type: Type2;
+}
+interface ChannelLabels {
+  [k: string]: string;
 }
 /**
  * This interface was referenced by `PiFireWizardWebContracts`'s JSON-Schema

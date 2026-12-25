@@ -1,59 +1,52 @@
 #!/usr/bin/env python3
 """List ThermoWorks Cloud devices and their current probe temperatures.
 
-Reuses PiFire's `probes.thermoworks_cloud` module (its cloud client, device
-discovery, and channel polling), so it needs no extra setup beyond the project
-venv, which already ships the `thermoworks-cloud` + `aiohttp` dependencies.
+Create an API key in the ThermoWorks Cloud web app. Set THERMOWORKS_API_KEY
+in the environment or configure the key on a ThermoWorks Cloud probe device
+in PiFire. The environment takes precedence. Do not pass the key on the command
+line.
 
 Run from the repo root with the project venv:
 
     .venv/bin/python tools/thermoworks_list.py
     .venv/bin/python tools/thermoworks_list.py --units F
-    .venv/bin/python tools/thermoworks_list.py --email you@example.com --password 'pw'
     .venv/bin/python tools/thermoworks_list.py --json
-
-Credentials are resolved in order: --email/--password, then the
-THERMOWORKS_EMAIL / THERMOWORKS_PASSWORD environment variables, then the
-`email`/`password` of the configured thermoworks_cloud probe device in PiFire's
-settings.
 """
 
 import argparse
 import asyncio
 import json
 import os
+import sqlite3
 import sys
 
 # Allow running as `tools/thermoworks_list.py` from anywhere.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from aiohttp import ClientSession  # noqa: E402
-from thermoworks_cloud import AuthenticationError, AuthFactory, ThermoworksCloud  # noqa: E402
+from aiohttp import ClientError  # noqa: E402
+from thermoworks_cloud import ApiAuthenticationError, RateLimitError  # noqa: E402
 
-from probes.thermoworks_cloud import _channel_to_celsius, discover_devices, poll_once  # noqa: E402
+from probes.thermoworks_cloud import _channel_to_celsius, gather_readings  # noqa: E402
+
+_KEY_HELP = (
+    "Set THERMOWORKS_API_KEY in the environment or configure an API key on a ThermoWorks Cloud probe device in PiFire."
+)
 
 
-def resolve_credentials(email, password):
-    """Return (email, password) from CLI args, then env vars, then the
-    configured thermoworks_cloud probe device in PiFire's settings."""
-    email = email or os.environ.get("THERMOWORKS_EMAIL")
-    password = password or os.environ.get("THERMOWORKS_PASSWORD")
-    if email and password:
-        return email, password
-    try:
-        from common.persistence.runtime import read_settings
+def resolve_api_key() -> str | None:
+    """Prefer the environment over the first configured ThermoWorks Cloud API key."""
+    api_key = os.environ.get("THERMOWORKS_API_KEY", "").strip()
+    if api_key:
+        return api_key
 
-        devices = read_settings()["probe_settings"]["probe_map"]["probe_devices"]
-    except Exception:
-        devices = []
-    for device in devices:
+    from common.persistence.runtime import read_settings
+
+    for device in read_settings()["probe_settings"]["probe_map"]["probe_devices"]:
         if device.get("module") == "thermoworks_cloud":
-            config = device.get("config", {}) or {}
-            email = email or config.get("email")
-            password = password or config.get("password")
-            if email and password:
-                break
-    return email, password
+            configured = (device.get("config") or {}).get("api_key")
+            if isinstance(configured, str) and (api_key := configured.strip()):
+                return api_key
+    return None
 
 
 def channel_label(channel, number):
@@ -85,19 +78,6 @@ def format_temp(channel, units):
     if units == "C":
         return f"{celsius:.1f} \N{DEGREE SIGN}C"
     return f"{celsius * 9 / 5 + 32:.1f} \N{DEGREE SIGN}F"
-
-
-async def gather_readings(email, password):
-    """Return [(device_dict, {channel_number: DeviceChannel|None}), ...] for
-    every device on the account."""
-    async with ClientSession() as session:
-        auth = await AuthFactory(session).build_auth(email, password)
-        client = ThermoworksCloud(auth)
-        readings = []
-        for device in await discover_devices(client):
-            channels = await poll_once(client, device["serial"], device["num_channels"])
-            readings.append((device, channels))
-        return readings
 
 
 def print_text(readings, units):
@@ -137,9 +117,12 @@ def build_json(readings):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="List ThermoWorks Cloud devices and current probe temperatures.")
-    parser.add_argument("--email", help="ThermoWorks account email.")
-    parser.add_argument("--password", help="ThermoWorks account password.")
+    parser = argparse.ArgumentParser(
+        description="List ThermoWorks Cloud devices and current probe temperatures.",
+        epilog=_KEY_HELP,
+        exit_on_error=False,
+        allow_abbrev=False,
+    )
     parser.add_argument(
         "--units",
         choices=["C", "F"],
@@ -147,22 +130,32 @@ def main(argv=None):
         help="Normalize all temps to C or F (default: as reported by the cloud).",
     )
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
-    args = parser.parse_args(argv)
-
-    email, password = resolve_credentials(args.email, args.password)
-    if not (email and password):
-        parser.error(
-            "No ThermoWorks credentials found. Pass --email/--password, set "
-            "THERMOWORKS_EMAIL/THERMOWORKS_PASSWORD, or configure a thermoworks_cloud device in PiFire."
-        )
+    # argparse normally echoes unknown arguments, including any credentials supplied by mistake.
+    try:
+        args, unknown = parser.parse_known_args(argv)
+    except argparse.ArgumentError:
+        parser.error(f"Invalid arguments. Use --units C or F and/or --json. {_KEY_HELP}")
+    if unknown:
+        parser.error(f"Unsupported arguments. Do not pass credentials on the command line. {_KEY_HELP}")
 
     try:
-        readings = asyncio.run(gather_readings(email, password))
-    except AuthenticationError as exc:
-        print(f"Authentication failed: {exc}", file=sys.stderr)
+        api_key = resolve_api_key()
+    except OSError, sqlite3.Error, ValueError, KeyError, RuntimeError:
+        parser.error(f"Could not read PiFire settings. {_KEY_HELP}")
+    if not api_key:
+        parser.error(f"No ThermoWorks Cloud API key found. {_KEY_HELP}")
+
+    try:
+        readings = asyncio.run(gather_readings(api_key))
+    except ApiAuthenticationError:
+        print(f"ThermoWorks Cloud rejected the API key. {_KEY_HELP}", file=sys.stderr)
         return 2
-    except Exception as exc:
-        print(f"Error contacting ThermoWorks Cloud: {exc}", file=sys.stderr)
+    except RateLimitError as exc:
+        retry = f"in {exc.retry_after} seconds" if exc.retry_after is not None else "later"
+        print(f"ThermoWorks Cloud rate limit reached. Try again {retry}.", file=sys.stderr)
+        return 1
+    except ClientError, OSError, RuntimeError, ValueError, KeyError:
+        print("Could not read ThermoWorks Cloud devices. Check your connection and try again.", file=sys.stderr)
         return 1
 
     if args.json:

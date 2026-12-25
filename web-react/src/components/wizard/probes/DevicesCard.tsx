@@ -62,6 +62,10 @@ export function DevicesCard({ probeMap, modules, baseUrl, onChange }: DevicesCar
     if (!mod) return;
     // §2 backfill: manifest fields absent from saved config get their default.
     const values = { ...defaultsFor(mod), ...device.config };
+    if (device.module === "thermoworks_cloud") {
+      delete values.email;
+      delete values.password;
+    }
     setError(null);
     setForm({
       mode: "edit",
@@ -75,6 +79,16 @@ export function DevicesCard({ probeMap, modules, baseUrl, onChange }: DevicesCar
   async function submit() {
     if (!form) return;
     const mod = modules[form.module];
+    if (form.module === "thermoworks_cloud") {
+      if (typeof form.values.api_key !== "string" || !form.values.api_key.trim()) {
+        setError("Enter a ThermoWorks Cloud API key before saving.");
+        return;
+      }
+      if (!form.values.device_serial || !form.values.channel_labels) {
+        setError("Click Test Connection and select a ThermoWorks device before saving.");
+        return;
+      }
+    }
     const result =
       form.mode === "add"
         ? addDevice(probeMap, {
@@ -174,7 +188,16 @@ export function DevicesCard({ probeMap, modules, baseUrl, onChange }: DevicesCar
           error={error}
           onNameChange={(name) => setForm({ ...form, name })}
           onFieldChange={(label, value) =>
-            setForm({ ...form, values: { ...form.values, [label]: value } })
+            setForm((current) => {
+              if (!current) return current;
+              const values = { ...current.values, [label]: value };
+              if (current.module === "thermoworks_cloud" && label === "api_key") {
+                values.device_serial = "";
+                values.num_probes = 0;
+                delete values.channel_labels;
+              }
+              return { ...current, values };
+            })
           }
           onSubmit={() => void submit()}
           onCancel={() => {

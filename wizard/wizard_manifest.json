@@ -2966,7 +2966,7 @@
       "thermoworks_cloud": {
         "friendly_name": "ThermoWorks Cloud",
         "filename": "thermoworks_cloud",
-        "description": "This device module reads temperatures from a ThermoWorks Cloud-connected wireless thermometer (Signals, Smoke, Smoke X4, Node, RFX, BlueDOT, etc.) using your ThermoWorks account. Click Test Connection after entering your email/password to discover your devices.",
+        "description": "Read temperatures from ThermoWorks Cloud. Enter an API key and click Test Connection to find your devices and named probes.",
         "default": false,
         "image": "default.png",
         "py_dependencies": ["thermoworks-cloud>=2.0.1"],
@@ -2985,17 +2985,9 @@
           "type": "network",
           "config": [
             {
-              "label": "email",
-              "friendly_name": "Email",
-              "description": "The email address for your ThermoWorks Cloud account.",
-              "type": "string",
-              "default": "",
-              "hidden": false
-            },
-            {
-              "label": "password",
-              "friendly_name": "Password",
-              "description": "The password for your ThermoWorks Cloud account.",
+              "label": "api_key",
+              "friendly_name": "API Key",
+              "description": "Create a key in ThermoWorks Cloud → Settings → Account Settings → Integrations. Then click Test Connection and select your device.",
               "type": "string",
               "default": "",
               "hidden": false
@@ -3022,7 +3014,7 @@
               "description": "How often to check ThermoWorks Cloud for updated temperatures.",
               "type": "int",
               "default": 30,
-              "min": 10,
+              "min": 15,
               "max": 300,
               "step": 1,
               "hidden": false

@@ -38,17 +38,34 @@ export function DeviceConfigField({
     return (
       <ThermoworksPicker
         value={String(value ?? "")}
-        email={String(allValues.email ?? "")}
-        password={String(allValues.password ?? "")}
+        apiKey={typeof allValues.api_key === "string" ? allValues.api_key : ""}
         baseUrl={baseUrl}
         onPick={(row) => {
           onChange("device_serial", row.serial);
           onChange("num_probes", row.num_channels);
+          onChange("channel_labels", row.channel_labels);
         }}
       />
     );
   }
   if (field.hidden) return null;
+  if (field.label === "api_key") {
+    return (
+      <div className="pf-field pf-field-column">
+        <label>
+          <span className="pf-field-label">{field.friendly_name}</span>
+          <input
+            className="pf-input"
+            type="password"
+            autoComplete="off"
+            value={typeof value === "string" ? value : ""}
+            onChange={(e) => set(e.target.value.trim())}
+          />
+        </label>
+        <small>{field.description}</small>
+      </div>
+    );
+  }
 
   // The pickers take a SettingsDependency; a probe device's ProbeConfigField is
   // the same information under different key names. `default` must be carried

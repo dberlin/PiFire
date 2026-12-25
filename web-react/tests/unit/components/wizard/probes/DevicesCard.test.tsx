@@ -7,9 +7,10 @@ import { expectConsole } from "../../../../consoleGuard";
 
 rs.mock("../../../../../src/helpers/wizard/wizardApi", () => ({
   validateBusKinds: rs.fn(async () => ({ ok: true })),
+  scanThermoworks: rs.fn(),
 }));
 
-import { validateBusKinds } from "../../../../../src/helpers/wizard/wizardApi";
+import { scanThermoworks, validateBusKinds } from "../../../../../src/helpers/wizard/wizardApi";
 
 beforeEach(() => {
   (validateBusKinds as ReturnType<typeof rs.fn>).mockClear();
@@ -75,6 +76,86 @@ it("adding a device runs the reducer and emits the new probe_map", async () => {
       }),
     ),
   );
+});
+
+it("replaces a legacy login and saves the ThermoWorks selection together", async () => {
+  const tw: ProbeModuleData = {
+    friendly_name: "ThermoWorks Cloud",
+    filename: "thermoworks_cloud",
+    device_specific: {
+      type: "network",
+      ports: ["TWC0", "TWC1", "TWC2"],
+      config: [
+        {
+          label: "api_key",
+          friendly_name: "API Key",
+          type: "string",
+          description: "ThermoWorks Cloud → Settings → Account Settings → Integrations",
+        },
+        { label: "device_serial", friendly_name: "Device Serial", type: "string", hidden: true },
+        { label: "num_probes", friendly_name: "Number of Probes", type: "int", hidden: true },
+      ],
+    },
+  };
+  const pm: ProbeMap = {
+    probe_devices: [
+      {
+        device: "Wireless",
+        module: tw.filename,
+        module_filename: tw.filename,
+        ports: tw.device_specific.ports,
+        config: {
+          email: "old@example.com",
+          password: "old-password",
+          device_serial: "OLD",
+          num_probes: 1,
+          poll_interval: 60,
+        },
+      },
+    ],
+    probe_info: [
+      {
+        device: "Wireless",
+        port: "TWC0",
+        name: "Old name",
+        label: "Oldname",
+        enabled: true,
+        type: "Food",
+        profile: {},
+      },
+    ],
+  };
+  const onChange = rs.fn();
+  const channel_labels = { TWC0: "Pink", TWC2: "Purple" };
+  rs.mocked(scanThermoworks).mockResolvedValueOnce({
+    rows: [{ label: "Signals", type: "signals", serial: "S1", num_channels: 3, channel_labels }],
+    error: null,
+  });
+  render(
+    <DevicesCard probeMap={pm} modules={{ [tw.filename]: tw }} baseUrl="" onChange={onChange} />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+  const key = screen.getByLabelText("API Key");
+  expect(key).toHaveAttribute("type", "password");
+  expect(key).toHaveValue("");
+  expect(screen.getByText(/Account Settings → Integrations/)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Test Connection" }));
+  expect(screen.getByRole("alert")).toHaveTextContent(/API key/i);
+  expect(scanThermoworks).not.toHaveBeenCalled();
+  fireEvent.change(key, { target: { value: "new-key" } });
+  fireEvent.click(screen.getByRole("button", { name: "Test Connection" }));
+  fireEvent.click(await screen.findByRole("button", { name: /Signals/ }));
+  expect(screen.getByLabelText("Device Serial")).toHaveValue("S1");
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(onChange).toHaveBeenCalled());
+  expect(onChange.mock.calls[0][0].probe_devices[0].config).toEqual({
+    api_key: "new-key",
+    device_serial: "S1",
+    num_probes: 3,
+    channel_labels,
+    poll_interval: 60,
+  });
+  expect(onChange.mock.calls[0][0].probe_info).toEqual(pm.probe_info);
 });
 
 it("surfaces a duplicate-name error without emitting", async () => {

@@ -58,6 +58,52 @@ const onePrimary = (): ProbeMap["probe_info"] => [
   },
 ];
 
+it("shows discovered probe names and saves stable ports without renaming custom probes", () => {
+  const pm = pmWith(onePrimary());
+  pm.probe_devices.push({
+    device: "Signals",
+    module: "thermoworks_cloud",
+    module_filename: "thermoworks_cloud",
+    ports: ["TWC0", "TWC1", "TWC2", "TWC3"],
+    config: { num_probes: 3, channel_labels: { TWC0: "Pink", TWC2: "Purple" } },
+  });
+  pm.probe_info.push({
+    name: "Brisket",
+    label: "Brisket",
+    enabled: true,
+    type: "Food",
+    device: "Signals",
+    port: "TWC0",
+    profile: {},
+  });
+  const onChange = rs.fn();
+  render(<PortsCard probeMap={pm} profiles={profiles} onChange={onChange} />);
+  expect(screen.getByText("Brisket")).toBeInTheDocument();
+  expect(screen.getByText("Pink")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Add Pink" })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Add Purple" }));
+  expect(screen.getByDisplayValue("Purple")).toBeInTheDocument();
+  expect(screen.getByLabelText(/Device & Port/)).toHaveValue("Signals:TWC2");
+  expect(onChange).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  fireEvent.click(screen.getByRole("button", { name: "Add Probe" }));
+  expect(screen.getByRole("option", { name: "Signals -> Pink" })).toHaveValue("Signals:TWC0");
+  expect(screen.getByRole("option", { name: "Signals -> Purple" })).toHaveValue("Signals:TWC2");
+  expect(screen.queryByText(/TWC/)).not.toBeInTheDocument();
+  fireEvent.change(screen.getByLabelText(/Device & Port/), {
+    target: { value: "Signals:TWC2" },
+  });
+  expect(screen.getByDisplayValue("Purple")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Add" }));
+  expect(onChange).toHaveBeenCalledWith(
+    expect.objectContaining({
+      probe_info: expect.arrayContaining([
+        expect.objectContaining({ name: "Purple", port: "TWC2" }),
+      ]),
+    }),
+  );
+});
+
 it("deleting a probe asks first instead of deleting on the click", () => {
   const onChange = rs.fn();
   render(<PortsCard probeMap={pmWith(onePrimary())} profiles={profiles} onChange={onChange} />);
@@ -124,7 +170,9 @@ it("editing a probe emits the updated map", () => {
   const onChange = rs.fn();
   render(<PortsCard probeMap={pm} profiles={profiles} onChange={onChange} />);
   fireEvent.click(screen.getByRole("button", { name: /edit/i }));
-  fireEvent.change(screen.getByLabelText(/probe name/i), { target: { value: "GrillTop" } });
+  fireEvent.change(screen.getByLabelText(/probe name/i), {
+    target: { value: "GrillTop" },
+  });
   fireEvent.click(screen.getByRole("button", { name: /^add$|save/i }));
   expect(onChange).toHaveBeenCalledWith(
     expect.objectContaining({
@@ -214,14 +262,24 @@ it("adding a probe emits the new map", () => {
   const onChange = rs.fn();
   render(<PortsCard probeMap={pmWith([])} profiles={profiles} onChange={onChange} />);
   fireEvent.click(screen.getByRole("button", { name: /add probe/i }));
-  fireEvent.change(screen.getByLabelText(/probe name/i), { target: { value: "Grill" } });
-  fireEvent.change(screen.getByLabelText(/device & port/i), { target: { value: "ADS1115:ADC0" } });
-  fireEvent.change(screen.getByLabelText(/probe type/i), { target: { value: "Primary" } });
+  fireEvent.change(screen.getByLabelText(/probe name/i), {
+    target: { value: "Grill" },
+  });
+  fireEvent.change(screen.getByLabelText(/device & port/i), {
+    target: { value: "ADS1115:ADC0" },
+  });
+  fireEvent.change(screen.getByLabelText(/probe type/i), {
+    target: { value: "Primary" },
+  });
   fireEvent.click(screen.getByRole("button", { name: /^add$|save/i }));
   expect(onChange).toHaveBeenCalledWith(
     expect.objectContaining({
       probe_info: expect.arrayContaining([
-        expect.objectContaining({ label: "Grill", device: "ADS1115", port: "ADC0" }),
+        expect.objectContaining({
+          label: "Grill",
+          device: "ADS1115",
+          port: "ADC0",
+        }),
       ]),
     }),
   );

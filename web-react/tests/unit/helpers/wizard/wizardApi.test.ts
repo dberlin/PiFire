@@ -167,21 +167,28 @@ describe("wizardApi", () => {
     expect(r.rows[0].hw_id).toBe("AA");
   });
 
-  test("scanThermoworks posts email/password to /scan/thermoworks and returns rows", async () => {
+  test("scanThermoworks posts only the API key and returns channel labels", async () => {
     const fake = {
-      rows: [{ label: "TW", type: "smoke", serial: "SN1", num_channels: 4 }],
+      rows: [
+        {
+          label: "TW",
+          type: "smoke",
+          serial: "SN1",
+          num_channels: 3,
+          channel_labels: { TWC0: "Pink", TWC2: "Purple" },
+        },
+      ],
       error: null,
     };
     globalThis.fetch = rs.fn().mockResolvedValue({ ok: true, json: async () => fake }) as never;
     const { scanThermoworks } = await import("../../../../src/helpers/wizard/wizardApi");
-    const r = await scanThermoworks("", "a@b.com", "pw");
+    const r = await scanThermoworks("", "secret");
     const call = (globalThis.fetch as ReturnType<typeof rs.fn>).mock.calls[0];
     expect(call[0]).toContain("/api/wizard/scan/thermoworks");
     expect(JSON.parse((call[1] as RequestInit).body as string)).toEqual({
-      email: "a@b.com",
-      password: "pw",
+      api_key: "secret",
     });
-    expect(r.rows[0].serial).toBe("SN1");
+    expect(r.rows).toEqual(fake.rows);
   });
 
   test("validateBusKinds posts probe_devices and returns ok", async () => {

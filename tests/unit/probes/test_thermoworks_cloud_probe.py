@@ -1,73 +1,21 @@
 import asyncio
-import importlib
 import json
 import logging
-import sys
 import time
 import types
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from thermoworks_cloud import ApiAuthenticationError, RateLimitError
+from thermoworks_cloud.models import Device, DeviceChannel
 
 from common.clock_domain import RuntimeClockDomain
+from probes import thermoworks_cloud as probe
 from probes.main import ProbesMain
 
 
-def _install_fake_thermoworks_cloud(monkeypatch):
-    """Install fake thermoworks_cloud/aiohttp modules so the probe imports
-    without the real network libraries. Individual tests can further
-    monkeypatch attributes on the reloaded `probe` module (e.g.
-    `probe.AuthFactory`) to control behavior for a specific test."""
-    fake_tc = types.ModuleType("thermoworks_cloud")
-
-    class ResourceNotFoundError(Exception):
-        pass
-
-    class AuthenticationError(Exception):
-        def __init__(self, message, reason=None):
-            super().__init__(message)
-            self.reason = reason
-
-    class AuthFactory:
-        def __init__(self, session, api_key=None, app_id=None, referer=None):
-            pass
-
-        async def build_auth(self, email, password):
-            raise NotImplementedError
-
-    class ThermoworksCloud:
-        def __init__(self, auth):
-            pass
-
-    fake_tc.AuthFactory = AuthFactory
-    fake_tc.ThermoworksCloud = ThermoworksCloud
-    fake_tc.ResourceNotFoundError = ResourceNotFoundError
-    fake_tc.AuthenticationError = AuthenticationError
-    monkeypatch.setitem(sys.modules, "thermoworks_cloud", fake_tc)
-
-    fake_aiohttp = types.ModuleType("aiohttp")
-
-    class ClientSession:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *exc):
-            return False
-
-    class ClientError(Exception):
-        pass
-
-    fake_aiohttp.ClientSession = ClientSession
-    fake_aiohttp.ClientError = ClientError
-    monkeypatch.setitem(sys.modules, "aiohttp", fake_aiohttp)
-
-
-def _load_probe(monkeypatch):
-    _install_fake_thermoworks_cloud(monkeypatch)
-    import probes.thermoworks_cloud as probe
-
-    importlib.reload(probe)
-    return probe
+def _channel(number, value=100.0, units="C", **kwargs):
+    return DeviceChannel(number=str(number), value=value, units=units, **kwargs)
 
 
 def _wait_for(predicate, timeout=2.0, interval=0.005):
@@ -85,30 +33,69 @@ def _wait_for(predicate, timeout=2.0, interval=0.005):
         time.sleep(interval)
 
 
-def test_poll_once_maps_channels_and_handles_missing(monkeypatch):
-    probe = _load_probe(monkeypatch)
+def test_named_discovery_and_readings_share_one_api_request(monkeypatch):
+    requests = []
 
-    class FakeReading:
-        def __init__(self, value, units):
-            self.value = value
-            self.units = units
+    class Response:
+        ok = True
+        status = 200
 
+        def __init__(self):
+            self.headers = {}
+
+        async def json(self):
+            return {
+                "devices": [
+                    {
+                        "id": "SN1",
+                        "label": "Signals",
+                        "type": "signals",
+                        "channels": [
+                            {"number": 3, "label": "Purple", "units": "F", "value": 212},
+                            {"number": 1, "label": "Pink", "units": "C", "value": 75},
+                        ],
+                    },
+                    {"id": "SN2", "serial": None, "channels": [{"id": "1", "number": None, "label": None}]},
+                ]
+            }
+
+    async def request(self, method, url, *, headers):
+        requests.append((method, url, headers["authorization"]))
+        return Response()
+
+    monkeypatch.setattr(probe.ClientSession, "request", request)
+    readings = asyncio.run(probe.gather_readings(" test-key "))
+    assert requests == [("get", "https://cloud.thermoworks.com/api/v1/devices", "Bearer test-key")]
+    row, channels = readings[0]
+    assert row == {
+        "serial": "SN1",
+        "label": "Signals",
+        "type": "signals",
+        "num_channels": 3,
+        "channel_labels": {"TWC0": "Pink", "TWC2": "Purple"},
+    }
+    assert channels[1].value == 75
+    assert channels[2] is None
+    assert channels[3].value == 212
+    assert readings[1][0]["serial"] == "SN2"
+    assert readings[1][0]["channel_labels"] == {"TWC0": "Channel 1"}
+
+
+def test_poll_once_matches_device_and_channel_not_response_order():
     class FakeClient:
-        async def get_device_channel(self, serial, channel):
-            assert serial == "SN1"
-            if channel == "2":
-                raise probe.ResourceNotFoundError("missing")
-            return FakeReading(value=100.0, units="F")
+        async def get_devices(self):
+            return [
+                Device(device_id="other", channels=[_channel(1, 999)]),
+                Device(device_id="SN1", channels=[_channel(3, 55), _channel(1, 90)]),
+            ]
 
     result = asyncio.run(probe.poll_once(FakeClient(), "SN1", 3))
-
-    assert result[1].value == 100.0
+    assert result[1].value == 90
     assert result[2] is None
-    assert result[3].value == 100.0
+    assert result[3].value == 55
 
 
-def test_channel_to_celsius_converts_fahrenheit(monkeypatch):
-    probe = _load_probe(monkeypatch)
+def test_channel_to_celsius_converts_fahrenheit():
 
     class FakeReading:
         def __init__(self, value, units):
@@ -122,7 +109,6 @@ def test_channel_to_celsius_converts_fahrenheit(monkeypatch):
 
 @pytest.fixture
 def cloud_poll(monkeypatch):
-    probe = _load_probe(monkeypatch)
 
     class Clock:
         monotonic_s = 100.0
@@ -143,32 +129,24 @@ def cloud_poll(monkeypatch):
         response = types.SimpleNamespace(value=100.0, units="C")
         before_response = None
 
-        async def get_device_channel(self, serial, channel):
+        async def get_devices(self):
             if self.before_response is not None:
                 self.before_response()
             if isinstance(self.response, Exception):
                 raise self.response
-            return self.response
+            channels = [] if self.response is None else [_channel(1, **vars(self.response))]
+            return [Device(device_id="SN1", channels=channels)]
 
     client = FakeClient()
-
-    class FakeAuthFactory:
-        def __init__(self, session):
-            pass
-
-        async def build_auth(self, email, password):
-            return object()
 
     async def finish_poll(delay):
         raise asyncio.CancelledError
 
     monkeypatch.setattr(probe, "datetime", WallClock)
-    monkeypatch.setattr(probe, "AuthFactory", FakeAuthFactory)
-    monkeypatch.setattr(probe, "ThermoworksCloud", lambda auth: client)
+    monkeypatch.setattr(probe, "ThermoworksClient", lambda session, key, url: client)
     monkeypatch.setattr(probe.asyncio, "sleep", finish_poll)
     device = probe.ThermoworksCloudDevice(
-        email="a@b.com",
-        password="pw",
+        api_key="test-key",
         device_serial="SN1",
         num_probes=1,
         poll_interval=10,
@@ -222,7 +200,6 @@ def cloud_poll(monkeypatch):
     [("212", "F", 100.0), ("32", "F", 0.0), ("100", "C", 100.0), ("0", "C", 0.0)],
 )
 def test_cloud_numeric_strings_reach_probe_reader(cloud_poll, value, units, expected):
-    # Firestore integerValue is JSON text, retained by the cloud library.
     cloud_poll.client.response = types.SimpleNamespace(value=value, units=units)
     cloud_poll.poll()
 
@@ -231,42 +208,29 @@ def test_cloud_numeric_strings_reach_probe_reader(cloud_poll, value, units, expe
     assert cloud_poll.reader.read_all_ports({})["primary"]["Grill"] == pytest.approx(expected)
 
 
-def test_cloud_rejected_session_reauthenticates_and_resumes_readings(cloud_poll, monkeypatch):
-    probe = cloud_poll.probe
-    attempts = []
+@pytest.mark.parametrize(
+    ("error", "backoff", "message"),
+    [(ApiAuthenticationError("secret"), 60, "API key"), (RateLimitError("secret", 120), 120, "rate limit")],
+)
+def test_cloud_retries_and_resumes_readings(cloud_poll, monkeypatch, error, backoff, message):
     delays = []
-    responses = iter(
-        [
-            RuntimeError("Failed to get device channel: 401 Unauthorized"),
-            types.SimpleNamespace(value="212", units="F"),
-        ]
-    )
-
-    class AuthFactory:
-        def __init__(self, session):
-            self.session = session
-
-        async def build_auth(self, email, password):
-            attempts.append(self.session)
-            cloud_poll.client.response = next(responses)
-            return object()
+    cloud_poll.client.response = error
 
     async def advance_retry(delay):
         delays.append(delay)
         if len(delays) == 1:
             assert cloud_poll.device.status["connected"] is False
-            assert "401" in cloud_poll.device.status["last_error"]
+            assert message in cloud_poll.device.status["last_error"]
+            assert "secret" not in cloud_poll.device.status["last_error"]
             assert cloud_poll.reader.read_all_ports({})["primary"]["Grill"] is None
+            cloud_poll.client.response = types.SimpleNamespace(value="212", units="F")
         else:
             raise asyncio.CancelledError
 
-    monkeypatch.setattr(probe, "AuthFactory", AuthFactory)
     monkeypatch.setattr(probe.asyncio, "sleep", advance_retry)
     cloud_poll.poll()
 
-    assert len(attempts) == 2
-    assert attempts[0] is not attempts[1]
-    assert delays == [60, 10]
+    assert delays == [backoff, 10]
     assert cloud_poll.device.status["connected"] is True
     assert cloud_poll.device.status["last_error"] is None
     assert cloud_poll.reader.read_all_ports({})["primary"]["Grill"] == pytest.approx(100.0)
@@ -311,7 +275,7 @@ def test_cloud_wall_forward_step_does_not_expire_fresh_receipt(cloud_poll):
 def test_missing_channel_does_not_renew_receipt(cloud_poll):
     cloud_poll.poll()
     cloud_poll.clock.monotonic_s = 120.0
-    cloud_poll.client.response = cloud_poll.probe.ResourceNotFoundError("missing")
+    cloud_poll.client.response = None
     cloud_poll.poll()
     assert cloud_poll.device.get_channel_celsius(1) == 100.0
     cloud_poll.clock.monotonic_s = 130.001
@@ -421,206 +385,53 @@ def test_receipt_age_starts_when_response_arrives(cloud_poll):
     assert cloud_poll.device.get_channel_celsius(1) is None
 
 
-def test_initial_status_is_disconnected(monkeypatch):
-    probe = _load_probe(monkeypatch)
-
-    device = probe.ThermoworksCloudDevice(
-        email="a@b.com", password="pw", device_serial="SN1", num_probes=1, poll_interval=10
-    )
-
-    status = device.get_status()
-    assert status["connected"] is False
-    assert status["last_error"] is None
-    assert status["last_poll_time"] is None
+def test_initial_status_is_disconnected(cloud_poll):
+    assert cloud_poll.device.get_status() == {"connected": False, "last_error": None, "last_poll_time": None}
 
 
-def test_main_populates_cache_on_success(monkeypatch):
-    probe = _load_probe(monkeypatch)
-
-    class FakeReading:
-        def __init__(self, value, units):
-            self.value = value
-            self.units = units
-
-    class FakeThermoworksCloud:
-        def __init__(self, auth):
-            pass
-
-        async def get_device_channel(self, serial, channel):
-            return FakeReading(value=165.0, units="F")
-
-    class FakeAuth:
-        pass
-
-    class FakeAuthFactory:
-        def __init__(self, session):
-            pass
-
-        async def build_auth(self, email, password):
-            return FakeAuth()
-
-    class FakeClientSession:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *exc):
-            return False
-
-    monkeypatch.setattr(probe, "ClientSession", FakeClientSession)
-    monkeypatch.setattr(probe, "AuthFactory", FakeAuthFactory)
-    monkeypatch.setattr(probe, "ThermoworksCloud", FakeThermoworksCloud)
-
-    device = probe.ThermoworksCloudDevice(
-        email="a@b.com", password="pw", device_serial="SN1", num_probes=2, poll_interval=0.01
-    )
-
-    async def run_briefly():
-        try:
-            await asyncio.wait_for(device._main(), timeout=0.2)
-        except TimeoutError:
-            pass
-
-    asyncio.run(run_briefly())
-
-    assert device.status["connected"] is True
-    assert device.status["last_error"] is None
-    assert device.get_channel_celsius(1) == pytest.approx((165.0 - 32) * 5 / 9)
-
-    # Regression: status must survive the write_generic_key() -> json.dumps()
-    # round trip (last_poll_time used to be a raw datetime, which json.dumps
-    # rejects).
-    assert isinstance(device.status["last_poll_time"], str)
-    json.dumps(device.status)
+def test_main_populates_serializable_status_on_success(cloud_poll):
+    cloud_poll.poll()
+    assert isinstance(cloud_poll.device.status["last_poll_time"], str)
+    json.dumps(cloud_poll.device.status)
 
 
-def test_main_sets_disconnected_status_on_auth_failure(monkeypatch):
-    probe = _load_probe(monkeypatch)
-
-    class FakeAuthFactory:
-        def __init__(self, session):
-            pass
-
-        async def build_auth(self, email, password):
-            raise probe.AuthenticationError("bad credentials")
-
-    class FakeClientSession:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *exc):
-            return False
-
-    monkeypatch.setattr(probe, "ClientSession", FakeClientSession)
-    monkeypatch.setattr(probe, "AuthFactory", FakeAuthFactory)
-
-    device = probe.ThermoworksCloudDevice(
-        email="a@b.com", password="wrong", device_serial="SN1", num_probes=1, poll_interval=0.01
-    )
-
-    async def run_briefly():
-        try:
-            await asyncio.wait_for(device._main(), timeout=0.05)
-        except TimeoutError:
-            pass
-
-    asyncio.run(run_briefly())
-
-    assert device.status["connected"] is False
-    assert "bad credentials" in device.status["last_error"]
+@pytest.mark.parametrize("flags", [{"probe_failed": True}, {"enabled": False}, {"status": "NO PROBE"}])
+def test_disconnected_channel_replaces_prior_value(cloud_poll, flags):
+    cloud_poll.poll()
+    cloud_poll.client.response = types.SimpleNamespace(value=100, units="C", **flags)
+    cloud_poll.poll()
+    assert cloud_poll.device.get_channel_celsius(1) is None
 
 
-def test_start_spawns_thread_and_populates_cache(monkeypatch):
-    probe = _load_probe(monkeypatch)
+def test_missing_api_key_does_not_attempt_password_login():
+    device = probe.ThermoworksCloudDevice("", "SN1", 1, 30)
+    device.start()
+    assert not device.status["connected"]
+    assert "API key" in device.status["last_error"]
+    assert device.get_channel_celsius(1) is None
 
-    class FakeReading:
-        def __init__(self, value, units):
-            self.value = value
-            self.units = units
 
-    class FakeThermoworksCloud:
-        def __init__(self, auth):
-            pass
+def test_start_spawns_thread_and_populates_cache(cloud_poll, monkeypatch):
+    device = cloud_poll.device
 
-        async def get_device_channel(self, serial, channel):
-            return FakeReading(value=100.0, units="C")
+    async def wait_until_stopped(delay):
+        device._stop_event.wait(timeout=2)
 
-    class FakeAuth:
-        pass
-
-    class FakeAuthFactory:
-        def __init__(self, session):
-            pass
-
-        async def build_auth(self, email, password):
-            return FakeAuth()
-
-    class FakeClientSession:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *exc):
-            return False
-
-    monkeypatch.setattr(probe, "ClientSession", FakeClientSession)
-    monkeypatch.setattr(probe, "AuthFactory", FakeAuthFactory)
-    monkeypatch.setattr(probe, "ThermoworksCloud", FakeThermoworksCloud)
-
-    device = probe.ThermoworksCloudDevice(
-        email="a@b.com", password="pw", device_serial="SN1", num_probes=1, poll_interval=0.01
-    )
+    monkeypatch.setattr(probe.asyncio, "sleep", wait_until_stopped)
     device.start()
     try:
-        # The background thread populates the cache asynchronously; poll for it
-        # instead of blindly sleeping a fixed duration.
-        reading = _wait_for(lambda: device.get_channel_celsius(1))
-        assert reading == pytest.approx(100.0)
+        assert _wait_for(lambda: device.get_channel_celsius(1)) == pytest.approx(100.0)
     finally:
-        device.stop()  # stop the background loop so it doesn't linger past the test
-
-
-def test_discover_devices_counts_channels_per_device(monkeypatch):
-    probe = _load_probe(monkeypatch)
-
-    class FakeDevice:
-        def __init__(self, serial, label, dtype):
-            self.serial = serial
-            self.label = label
-            self.type = dtype
-
-    class FakeUser:
-        account_id = "ACC1"
-
-    class FakeClient:
-        async def get_user(self):
-            return FakeUser()
-
-        async def get_devices(self, account_id):
-            assert account_id == "ACC1"
-            return [FakeDevice("SN1", "Grill Signals", "signals"), FakeDevice("SN2", "Smoke", "smoke")]
-
-        async def get_device_channel(self, serial, channel):
-            channel_num = int(channel)
-            limits = {"SN1": 4, "SN2": 2}
-            if channel_num > limits[serial]:
-                raise probe.ResourceNotFoundError("not found")
-            return object()
-
-    result = asyncio.run(probe.discover_devices(FakeClient()))
-
-    assert result == [
-        {"serial": "SN1", "label": "Grill Signals", "type": "signals", "num_channels": 4},
-        {"serial": "SN2", "label": "Smoke", "type": "smoke", "num_channels": 2},
-    ]
+        device.stop()
 
 
 def test_init_device_wires_config_into_thermoworks_cloud_device(monkeypatch):
-    probe = _load_probe(monkeypatch)
 
     captured = {}
 
     class FakeDevice:
-        def __init__(self, email, password, device_serial, num_probes, poll_interval):
-            captured["args"] = (email, password, device_serial, num_probes, poll_interval)
+        def __init__(self, api_key, device_serial, num_probes, poll_interval):
+            captured["args"] = (api_key, device_serial, num_probes, poll_interval)
 
         def start(self):
             captured["started"] = True
@@ -630,27 +441,24 @@ def test_init_device_wires_config_into_thermoworks_cloud_device(monkeypatch):
     read_probes = probe.ReadProbes.__new__(probe.ReadProbes)
     device_info = {
         "config": {
-            "email": "user@example.com",
-            "password": "hunter2",
+            "api_key": "example-key",
             "device_serial": "SN1",
             "num_probes": "4",
             "poll_interval": "45",
         }
     }
-    read_probes.email = device_info["config"]["email"]
-    read_probes.password = device_info["config"]["password"]
+    read_probes.api_key = device_info["config"]["api_key"]
     read_probes.device_serial = device_info["config"]["device_serial"]
     read_probes.num_probes = int(device_info["config"]["num_probes"])
     read_probes.poll_interval = int(device_info["config"]["poll_interval"])
 
     read_probes._init_device()
 
-    assert captured["args"] == ("user@example.com", "hunter2", "SN1", 4, 45)
+    assert captured["args"] == ("example-key", "SN1", 4, 45)
     assert captured["started"] is True
 
 
 def test_read_all_ports_maps_port_name_to_channel_and_respects_num_probes(monkeypatch):
-    probe = _load_probe(monkeypatch)
 
     class FakeDevice:
         def __init__(self):
@@ -692,7 +500,6 @@ def test_close_stops_the_background_poll_thread(monkeypatch):
     """The poll thread outlives the ReadProbes instance that started it (it
     holds a reference back to the device), so a rebuild that only dropped the
     reference would leave it polling forever."""
-    probe = _load_probe(monkeypatch)
     calls = []
 
     class FakeDevice:
@@ -708,8 +515,7 @@ def test_close_stops_the_background_poll_thread(monkeypatch):
     monkeypatch.setattr(probe, "ThermoworksCloudDevice", FakeDevice)
 
     read_probes = probe.ReadProbes.__new__(probe.ReadProbes)
-    read_probes.email = "user@example.com"
-    read_probes.password = "hunter2"
+    read_probes.api_key = "example-key"
     read_probes.device_serial = "SN1"
     read_probes.num_probes = 1
     read_probes.poll_interval = 30

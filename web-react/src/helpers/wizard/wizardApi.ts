@@ -138,14 +138,14 @@ export async function scanBluetooth(baseUrl: string): Promise<BtRowsResult> {
 
 export async function scanThermoworks(
   baseUrl: string,
-  email: string,
-  password: string,
+  apiKey: string,
 ): Promise<ThermoworksRowsResult> {
   const r = await fetch(url(baseUrl, "scan/thermoworks"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ email, password } satisfies ThermoworksRequest),
+    body: JSON.stringify({ api_key: apiKey } satisfies ThermoworksRequest),
   });
+  if (!r.ok) throw new Error("ThermoWorks discovery request failed.");
   return r.json();
 }
 
