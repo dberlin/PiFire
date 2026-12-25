@@ -12,7 +12,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Literal, Protocol
 
 import numpy as np
@@ -56,6 +56,7 @@ from common.persistence.model_challenger import (
     ModelChallengerConflictError,
     ModelChallengerState,
     abort_model_challenger_activation,
+    compare_and_swap_model_challenger,
     complete_model_challenger_round,
     create_model_challenger,
     prepare_model_challenger_activation,
@@ -92,14 +93,14 @@ from controller.model_learning.installation_identity import (
     installation_identity_digest,
     os_installation_identity,
 )
-from controller.model_learning.migration import commit_restore_revalidation_authority
+from controller.model_learning.migration import commit_restore_revalidation_authority, is_unlearned_mpc_incumbent
 from controller.mpc_config import (
     DEFAULT_MPC_CONFIG,
     JsonValue,
     MpcConfig,
     warn_about_model,
 )
-from controller.mpc_core import MpcEstimator
+from controller.mpc_core import MpcCore, MpcEstimator
 from controller.mpc_factory import MpcPairFactory, OwnedMpcPair
 from controller.mpc_model import MODEL_SCHEMA
 from controller.runtime.context import EVENT_LOG_NAME
@@ -120,7 +121,7 @@ from controller.runtime.model_fitting import (
     persistent_corpus_trigger,
     segmented_corpus_fit_job,
 )
-from controller.runtime.model_persistence import DurableActivationReceipt
+from controller.runtime.model_persistence import DurableActivationReceipt, ModelPersistenceWorker
 
 
 class _FitCorpusRepository(Protocol):
@@ -148,6 +149,15 @@ class _FitCorpusRepository(Protocol):
     ) -> object: ...
 
     def mark_fit_stale(self, request_id: str) -> object: ...
+
+
+@dataclass(frozen=True, slots=True)
+class PassiveFitAuthority:
+    """A fit-only owner has no active estimator, activation API or output gate."""
+
+    configured: MpcConfig
+    submit_evidence: Callable[[ModelEvidenceRecord], bool]
+    incumbent_current: Callable[[], bool]
 
 
 @dataclass(frozen=True, slots=True)
@@ -293,14 +303,14 @@ class GreyLearningProcessOwner:
                 self._transitioning = False
                 self._condition.notify_all()
 
-    def run(
+    def run[T](
         self,
         lease: int,
         operation: Callable[
             [GreyLearningOrchestrator, LiveLearningIdentity],
-            object,
+            T,
         ],
-    ):
+    ) -> T | None:
         with self._condition:
             if (
                 self._closed
@@ -377,8 +387,9 @@ class GreyLearningRuntime:
         self,
         *,
         pair_factory: MpcPairFactory,
-        activation_runtime: ActivationRuntime,
+        activation_runtime: ActivationRuntime | PassiveFitAuthority,
         learning_enabled: bool,
+        identification_enabled: bool = False,
         units: str,
         cycle_data: dict[str, JsonValue],
         active_pair: Callable[[], OwnedMpcPair],
@@ -389,7 +400,7 @@ class GreyLearningRuntime:
         fit_partition_digest: Callable[[], str | None] | None = None,
         process_owner: GreyLearningProcessOwner | None = None,
         sync_configuration: Callable[[], None],
-        append_trace: Callable[[Sequence[ControlTraceRecord]], None],
+        append_trace: Callable[[Sequence[ControlTraceRecord]], None] | None,
         checkpoint_store: ControllerModelStore | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         clock_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000,
@@ -402,8 +413,9 @@ class GreyLearningRuntime:
         #: defaults to, which keeps an un-injected runtime out of stdout.
         self._logger = logging.getLogger(EVENT_LOG_NAME) if logger is None else logger
         self._pair_factory = pair_factory
-        self._activation_runtime = activation_runtime
+        self._lifecycle = activation_runtime
         self._learning_enabled = learning_enabled
+        self._identification_enabled = identification_enabled
         self._units = units
         self._cycle_data = copy.deepcopy(cycle_data)
         self._active_pair = active_pair
@@ -415,6 +427,9 @@ class GreyLearningRuntime:
         self._process_owner = process_owner
         self._process_lease: int | None = None
         self._sync_configuration = sync_configuration
+        # A passive fit has durable model evidence, but no MPC control session.
+        if (append_trace is None) != isinstance(activation_runtime, PassiveFitAuthority):
+            raise ValueError("only a selected MPC can own the grey control trace")
         self._append_trace = append_trace
         self._checkpoint_store = ControllerModelStore() if checkpoint_store is None else checkpoint_store
         self._monotonic = monotonic
@@ -488,6 +503,21 @@ class GreyLearningRuntime:
             self._learning = None
 
     @property
+    def _activation_runtime(self) -> ActivationRuntime:
+        if isinstance(self._lifecycle, PassiveFitAuthority):
+            raise TypeError("passive MPC fitting has no activation authority")
+        return self._lifecycle
+
+    @property
+    def corpus_fit_pending(self) -> bool:
+        with self._learning_lock:
+            return self._learning_pending_origin is not None
+
+    @property
+    def corpus_fit_failure(self) -> tuple[str, str] | None:
+        return self._corpus_fit_failure
+
+    @property
     def model_metadata(self) -> dict[str, JsonValue] | None:
         return None if self._model_meta is None else copy.deepcopy(self._model_meta)
 
@@ -527,8 +557,14 @@ class GreyLearningRuntime:
         *,
         configuration: Mapping[str, JsonValue] | None = None,
     ) -> LiveLearningIdentity:
-        config = copy.deepcopy(self._configuration() if configuration is None else configuration)
-        config.update(asdict(components.controller.config))
+        if isinstance(self._lifecycle, PassiveFitAuthority):
+            # restore_model checks the *configured* identity before restoring the
+            # incumbent. The incumbent itself is independently digest/generation bound.
+            config = dict(self._lifecycle.configured)
+            config.update(asdict(MpcCore.native_configuration(config)))
+        else:
+            config = dict(self._configuration() if configuration is None else configuration)
+            config.update(asdict(components.controller.config))
         document = {
             "config": config,
             "cycle_data": self._cycle_data,
@@ -787,6 +823,12 @@ class GreyLearningRuntime:
                 observation,
                 identifiability=0.0 if preparing else 1.0,
             )
+            if isinstance(self._lifecycle, PassiveFitAuthority):
+                # Only a selected MPC has the causally seeded incumbent needed
+                # to compare forecasts. Passive observations trigger fits only.
+                if result.history.accepted and not operator_frame:
+                    self.request_corpus_fit(CandidateOrigin.PASSIVE_ONLINE)
+                return None
             if result.history.accepted and not operator_frame:
                 self._register_learning_forecasts(observation)
             else:
@@ -924,7 +966,13 @@ class GreyLearningRuntime:
             or self._corpus_fit_failure is not None
             or self._trajectory_repository is None
             or self._fit_partition_digest is None
-            or (origin is CandidateOrigin.PASSIVE_ONLINE and not replace_owned_prepared and not self._learning_enabled)
+            or (
+                origin is CandidateOrigin.PASSIVE_ONLINE
+                and not replace_owned_prepared
+                and not self._learning_enabled
+                # Only the runner's Stop ticket may use identification authority.
+                and not (join_pending and self._identification_enabled)
+            )
         ):
             return None
         process_fit_pending = (
@@ -1153,6 +1201,21 @@ class GreyLearningRuntime:
             return None
 
         identity = self.learning_identity() if identity is None else identity
+        if (
+            isinstance(self._lifecycle, PassiveFitAuthority)
+            or (
+                origin is CandidateOrigin.PASSIVE_ONLINE and self._identification_enabled and not self._learning_enabled
+            )
+        ) and not any(
+            segment.cook_id == identity.cook_id
+            and identity.session_id in segment.trace_session_ids
+            and segment.scored_hold_frames
+            for segment in snapshot.segments
+        ):
+            self._terminalize_not_ready_corpus_fit(
+                intent, origin, "no scored evidence for the current cook and session"
+            )
+            return None
         observed_duration_s = _corpus_observed_duration_s(snapshot.identity)
         with self._learning_lock:
             retry_watermark = self._fit_retry_watermark
@@ -1210,6 +1273,9 @@ class GreyLearningRuntime:
                     ", ".join(trigger.blockers),
                 )
                 return None
+        if isinstance(self._lifecycle, PassiveFitAuthority) and not self._lifecycle.incumbent_current():
+            self._fail_corpus_learning("passive-incumbent-changed", "MPC identification authority changed")
+            return None
         request = FitRequest(
             request_id=intent.ticket,
             origin=origin,
@@ -1475,6 +1541,10 @@ class GreyLearningRuntime:
             candidate_digest=candidate.model_digest,
         )
         current = read_model_challenger()
+        if isinstance(self._lifecycle, PassiveFitAuthority) and (
+            (current is not None and current.phase != "retired") or not self._lifecycle.incumbent_current()
+        ):
+            raise ModelChallengerConflictError("passive MPC fit lost its incumbent or challenger slot")
         if (
             current is not None
             and current.phase != "retired"
@@ -1612,8 +1682,9 @@ class GreyLearningRuntime:
             retired_ms=None,
         )
 
-    def _retire_durable_challenger(self, reason: str) -> None:
-        state = self._challenger_state
+    def _retire_durable_challenger(self, reason: str, *, state: ModelChallengerState | None = None) -> None:
+        if state is None:
+            state = self._challenger_state
         if state is None:
             try:
                 state = read_model_challenger()
@@ -1622,10 +1693,19 @@ class GreyLearningRuntime:
         if state is None or state.phase == "retired":
             return
         try:
-            retired = retire_model_challenger(
+            # A new singleton can reuse the revision of the old one. Compare
+            # immutable lineage as well, so a stale owner cannot retire it.
+            now_ms = self._clock_ms()
+            retired = compare_and_swap_model_challenger(
                 expected_revision=state.revision,
-                reason=reason,
-                retired_ms=self._clock_ms(),
+                replacement=replace(
+                    state,
+                    revision=state.revision + 1,
+                    phase="retired",
+                    retirement_reason=reason,
+                    updated_ms=now_ms,
+                    retired_ms=now_ms,
+                ),
             )
         except ModelChallengerConflictError:
             return
@@ -1667,6 +1747,9 @@ class GreyLearningRuntime:
         ticket: str,
         origin: CandidateOrigin,
     ) -> None:
+        if isinstance(self._lifecycle, PassiveFitAuthority):
+            # The passive owner drains its sole request directly, without runner tickets.
+            return
         owner = self._process_owner
         lease = self._process_lease
         if owner is not None and lease is not None:
@@ -1688,6 +1771,43 @@ class GreyLearningRuntime:
                 return False
             del self._terminal_fit_tickets[ticket]
             return True
+
+    def _checkpoint_stop_challenger(self, ticket: str, persistence: ModelPersistenceWorker) -> None:
+        """The last Hold checkpoint predates the Stop fit; publish its exact successor before teardown."""
+        state = self._challenger_state
+        if state is None or state.phase != "evaluating" or state.fit_lineage.request_id != ticket:
+            return
+        try:
+            snapshot = self.get_model_snapshot()
+            if (
+                snapshot is None
+                or snapshot["active_pair"] != state.incumbent.to_dict()
+                or snapshot["challenger_authority"]
+                != {"challenger_id": state.challenger_id, "revision": state.revision}
+            ):
+                raise RuntimeError("Stop checkpoint authority changed")
+            deadline = self._monotonic() + 2.0
+            receipt = persistence.submit_durable_checkpoint(
+                "mpc",
+                snapshot,
+                before_save=lambda: self._monotonic() < deadline and read_model_challenger() == state,
+            )
+            if (
+                not receipt.wait(max(0.0, deadline - self._monotonic()))
+                or self._checkpoint_store.load_strict("mpc") != snapshot
+            ):
+                raise RuntimeError(receipt.error or "Stop checkpoint not durable")
+        except Exception as error:
+            self._fail_corpus_learning("stop-checkpoint-failed", error)
+            preparation = self._checkpoint_preparation
+            if (
+                preparation is not None
+                and preparation.candidate.request.request_id == ticket
+                and self._learning is not None
+                and self._learning.abandon_restored_challenger(preparation)
+            ):
+                self._clear_superseded_prepared_candidate(preparation)
+            self._retire_durable_challenger("stop-checkpoint-failed", state=state)
 
     def poll_learning_off_path(self, *, live_origin=None):
         """Drain and prepare fits only from the runner's lifecycle dispatcher."""
@@ -1764,6 +1884,8 @@ class GreyLearningRuntime:
         return payload.completed_horizon_seconds, payload.required_horizon_seconds
 
     def _trace_durable_challenger(self, state: ModelChallengerState) -> None:
+        if self._append_trace is None:
+            return
         try:
             completed_horizons, required_horizons = self._durable_challenger_horizons(state)
             fit_preparation = trajectory_json_value(state.fit_preparation)
@@ -1844,6 +1966,8 @@ class GreyLearningRuntime:
         )
 
     def _trace_grey_lifecycle(self, evidence, trace_payload):
+        if self._append_trace is None:
+            return
         try:
             event_kind = {
                 "fit_lifecycle": TraceEventKind.FIT_LIFECYCLE,
@@ -1883,7 +2007,7 @@ class GreyLearningRuntime:
             model_digest=model_digest,
             provenance_digest=provenance_digest,
         )
-        if not self._activation_runtime.submit_evidence(evidence):
+        if not self._lifecycle.submit_evidence(evidence):
             raise RuntimeError("learning-lifecycle-evidence-not-accepted")
         self._trace_grey_lifecycle(evidence, trace_payload)
         return evidence
@@ -2620,6 +2744,8 @@ class GreyLearningRuntime:
                         identifiability_accepted="identifiability" not in reasons,
                         preparation=preparation,
                     )
+        if isinstance(self._lifecycle, PassiveFitAuthority):
+            return delivery, None
         evaluation_started = self._monotonic()
         with self._learning_evaluation_lock:
             evaluation = learning.evaluate_ready_off_path()
@@ -3525,6 +3651,18 @@ class GreyLearningRuntime:
                 or active_identity["active_generation"] != restored_descriptor.role_generation
             ):
                 raise ValueError("restored active identity does not match its pair descriptor")
+            if is_unlearned_mpc_incumbent(owned) and restored_descriptor != self._active_pair().descriptor:
+                authority = owned["challenger_authority"]
+                if authority is not None:
+                    durable = read_model_challenger()
+                    if (
+                        durable is not None
+                        and authority["challenger_id"] == durable.challenger_id
+                        and authority["revision"] == durable.revision
+                        and durable.incumbent == restored_descriptor
+                    ):
+                        self._retire_durable_challenger("configured-incumbent-changed", state=durable)
+                return False
             activation_value = owned["activation"]
             raw_activation_phase = activation_value["phase"]
             if raw_activation_phase == "prepared":
@@ -3748,4 +3886,13 @@ class GreyLearningRuntime:
         learning = self._learning
         self._learning = None
         if learning is not None and self._process_owner is None:
-            learning.close()
+            try:
+                if isinstance(self._lifecycle, PassiveFitAuthority):
+                    request = learning.pending_request
+                    if request is not None and self._trajectory_repository is not None:
+                        self._trajectory_repository.mark_fit_stale(request.request_id)
+                        self._persist_fit_transition(
+                            request, status="stale", model_digest=request.parent_incumbent_digest
+                        )
+            finally:
+                learning.close()

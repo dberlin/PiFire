@@ -1444,12 +1444,18 @@ class GreyFitWorker:
         self._closed = True
         process = self._process
         if process is not None:
-            if process.is_alive():
-                self._requests.put(None)
-                process.join(timeout=5.0)
+            # A cancelled request can still occupy the sole queue slot, or
+            # the child can be flushing an unread result. Neither may block
+            # teardown. Only idle workers can gracefully consume a sentinel.
+            if process.is_alive() and self._pending is None:
+                self._requests.put_nowait(None)
+                process.join(timeout=0.75)
             if process.is_alive():
                 process.terminate()
-                process.join(timeout=5.0)
+                process.join(timeout=0.5)
+            if process.is_alive():
+                process.kill()
+                process.join(timeout=0.5)
             process.close()
         for channel in (self._requests, self._results):
             if channel is not None:

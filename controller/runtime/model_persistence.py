@@ -368,6 +368,19 @@ class _CheckpointWork:
     name: str
     snapshot: dict[str, object]
     receipt: DurableCheckpointReceipt
+    before_save: Callable[[], bool] | None
+
+    def admitted(self) -> bool:
+        if self.before_save is None:
+            return True
+        try:
+            if self.before_save() is True:
+                return True
+        except Exception as error:
+            self.receipt._complete(durable=False, error=error)
+            return False
+        self.receipt._complete(durable=False, error=RuntimeError("checkpoint superseded before save"))
+        return False
 
 
 @dataclass(slots=True)
@@ -618,8 +631,14 @@ class ModelPersistenceWorker:
         self,
         name: str,
         snapshot: dict[str, object],
+        *,
+        before_save: Callable[[], bool] | None = None,
     ) -> DurableCheckpointReceipt:
-        """Queue one uncoalesced checkpoint and expose its actual save outcome."""
+        """Queue an uncoalesced save; guarded work stays unpublished until durable.
+
+        The worker evaluates the guard outside the queue lock at the write boundary.
+        A stale or unavailable authority declines only that receipt, not the queue.
+        """
         if not isinstance(name, str) or not name.strip():
             raise ValueError("checkpoint name must be non-blank")
         owned_snapshot = copy_valid_snapshot(snapshot)
@@ -645,7 +664,7 @@ class ModelPersistenceWorker:
                     accepted=False,
                     error="persistence-queue-overflow",
                 )
-            if not self._stage_checkpoint_owned(name, owned_snapshot):
+            if before_save is None and not self._stage_checkpoint_owned(name, owned_snapshot):
                 return DurableCheckpointReceipt(
                     accepted=False,
                     error="checkpoint-staging-failed",
@@ -653,7 +672,7 @@ class ModelPersistenceWorker:
             receipt = DurableCheckpointReceipt(accepted=True)
             self._enqueue_locked(
                 "checkpoint-durable",
-                _CheckpointWork(name, owned_snapshot, receipt),
+                _CheckpointWork(name, owned_snapshot, receipt, before_save),
                 self._ORDINARY_PRIORITY,
             )
             self._start_locked()
@@ -1479,6 +1498,8 @@ class ModelPersistenceWorker:
                 if kind in {"checkpoint", "checkpoint-durable"}:
                     name, snapshot = self._checkpoint_payload(payload)
                     checkpoint_revision = self._revision(snapshot)
+                    if checkpoint_work is not None and not checkpoint_work.admitted():
+                        continue
                     outcome = self._save_checkpoint(name, snapshot)
                     if outcome is CheckpointSaveOutcome.FAILED:
                         raise RuntimeError("checkpoint store failed")

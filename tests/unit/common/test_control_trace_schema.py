@@ -49,7 +49,7 @@ from common.control_trace import (
     TraceSetting,
     TrajectorySegmentTracePayload,
 )
-from common.learning_trajectory import TRAJECTORY_OBSERVATION_SCHEMA_VERSION
+from common.learning_trajectory import TRAJECTORY_OBSERVATION_SCHEMA_VERSION, TRAJECTORY_SEGMENT_SCHEMA_VERSION
 from controller.applied_output import OutputSource
 
 
@@ -127,7 +127,7 @@ def _trajectory_segment_trace_payload() -> TrajectorySegmentTracePayload:
         trajectory_session_id="trajectory-session-1",
         trace_session_ids=("trace-session-1", "trace-session-2"),
         cook_id="cook-1",
-        segment_schema_version=1,
+        segment_schema_version=TRAJECTORY_SEGMENT_SCHEMA_VERSION,
         observation_schema_version=TRAJECTORY_OBSERVATION_SCHEMA_VERSION,
         state="finalized",
         source_trace_digest="b" * 64,
@@ -1093,17 +1093,28 @@ def test_pid_sp_trajectory_segment_round_trips_through_db() -> None:
     assert restored.payload == payload
 
 
-@pytest.mark.parametrize("controller", (ControllerType.PID, ControllerType.ADAPTIVE_HYBRID))
-def test_non_corpus_trajectory_segment_is_rejected(controller) -> None:
-    with pytest.raises(ValidationError, match="MPC or PID-SP"):
-        ControlTraceRecord(
-            ts_ms=25_000,
-            session_id="trace-session-2",
-            cook_id="cook-1",
-            controller=controller,
-            event_kind=TraceEventKind.TRAJECTORY_SEGMENT,
-            payload=_trajectory_segment_trace_payload(),
-        )
+@pytest.mark.parametrize("controller", [ControllerType.ADAPTIVE_HYBRID, ControllerType.PID])
+def test_physical_trajectory_requires_the_owning_cook_and_trace_session(controller: ControllerType) -> None:
+    segment = replace(_trajectory_segment_trace_payload(), trace_session_ids=("trace-session-2",))
+    record = ControlTraceRecord(
+        ts_ms=25_000,
+        session_id="trace-session-2",
+        cook_id="cook-1",
+        controller=controller,
+        event_kind=TraceEventKind.TRAJECTORY_SEGMENT,
+        payload=segment,
+    )
+    assert ControlTraceRecord.from_db_row(record.to_db_row()) == record
+    for change in (
+        {"cook_id": "other"},
+        {"session_id": "other"},
+        {"payload": _trajectory_segment_trace_payload()},
+        {"payload": replace(segment, observation_schema_version=TRAJECTORY_OBSERVATION_SCHEMA_VERSION + 1)},
+    ):
+        with pytest.raises(ValueError, match="trajectory"):
+            record.model_copy(update=change).to_db_row()
+    with pytest.raises(ValueError, match="trajectory|Adaptive Hybrid"):
+        record.model_copy(update={"schema_version": 9}).to_db_row()
 
 
 def test_pid_sp_model_observation_round_trips_through_db() -> None:
@@ -1124,17 +1135,88 @@ def test_pid_sp_model_observation_round_trips_through_db() -> None:
     assert restored.payload == payload
 
 
-@pytest.mark.parametrize("controller", (ControllerType.PID, ControllerType.ADAPTIVE_HYBRID))
-def test_non_corpus_model_observation_is_rejected(controller) -> None:
-    with pytest.raises(ValidationError, match="MPC or PID-SP"):
-        ControlTraceRecord(
-            ts_ms=25_000,
-            session_id="trace-session-2",
-            cook_id="cook-1",
-            controller=controller,
-            event_kind=TraceEventKind.MODEL_OBSERVATION,
-            payload=_canonical_observation_payload(calibration=False),
-        )
+def test_hybrid_observation_requires_passive_uninterrupted_delivery_to_be_eligible() -> None:
+    observation = replace(
+        _canonical_observation_payload(calibration=False),
+        delivered_on_seconds=4.0,
+        actual_fan_duty=1.0,
+    )
+    record = ControlTraceRecord(
+        ts_ms=25_000,
+        session_id="trace-session-2",
+        cook_id="cook-1",
+        controller=ControllerType.ADAPTIVE_HYBRID,
+        event_kind=TraceEventKind.MODEL_OBSERVATION,
+        payload=observation,
+    )
+    assert ControlTraceRecord.from_db_row(record.to_db_row()) == record
+    for invalid in (
+        _canonical_observation_payload(calibration=True),
+        replace(observation, reset=True),
+        replace(observation, manual_override=True),
+        replace(observation, continuous=None),
+        replace(observation, output_source=None),
+        replace(observation, safety_inhibited=True),
+        replace(observation, realized_auger_duty=0.4),
+        replace(observation, probe_source=None),
+        replace(observation, actual_fan_duty=None),
+        replace(observation, actual_fan_duty=0.8),
+        replace(observation, requested_fan_duty=1.0),
+    ):
+        with pytest.raises(ValueError, match="Adaptive Hybrid"):
+            record.model_copy(update={"payload": invalid}).to_db_row()
+    with pytest.raises(ValueError, match="MPC or PID-SP"):
+        record.model_copy(update={"controller": ControllerType.PID}).to_db_row()
+    rejected = replace(observation, eligible=False, rejection_reasons=("reset",), reset=True, model_digest=None)
+    audit = record.model_copy(update={"payload": rejected})
+    assert ControlTraceRecord.from_db_row(audit.to_db_row()) == audit
+
+
+def test_hybrid_session_authority_requires_a_complete_restored_checkpoint() -> None:
+    restored = replace(
+        _mpc_session_payload(),
+        controller=ControllerType.ADAPTIVE_HYBRID,
+        role_generation=3,
+        model_digest="b" * 64,
+    )
+    for invalid in (
+        {"model_revision": 0},
+        {"model_revision": 2},
+        {"model_provenance": "restore_submitted"},
+        {"model_digest": None},
+        {"model_digest": "not-a-digest"},
+        {"role_generation": None},
+        {"role_generation": True},
+        {"controller": ControllerType.MPC},
+    ):
+        with pytest.raises(ValidationError):
+            replace(restored, **invalid)
+
+
+def test_historical_v10_hybrid_session_round_trips_without_authority_fields() -> None:
+    payload = {
+        "payload_type": "session",
+        "controller": "adaptive_hybrid",
+        "controller_config": [{"key": "plateau_trim", "value": False}],
+        "temperature_unit": "C",
+        "control_period_seconds": 1.0,
+        "model_revision": None,
+        "model_provenance": None,
+        "pulse_slot_seconds": 2.0,
+        "pulse_frame_seconds": 20.0,
+        "fan_authority": False,
+        "fan_pwm_capable": False,
+        "fan_min_duty": 0.0,
+        "fan_max_duty": 100.0,
+        "setpoint": 110.0,
+        "ambient_temperature": 20.0,
+        "software_version": "1.35.0",
+        "build_version": "1",
+    }
+    row = ControlTraceDbRow(1, "old", "cook", "adaptive_hybrid", "session", 10, json.dumps(payload))
+    record = ControlTraceRecord.from_db_row(row)
+    assert json.loads(record.to_db_row().payload) == payload
+    assert record.model_dump(mode="json")["payload"] == payload
 
 
 @pytest.mark.parametrize(("event_kind", "payload"), _segmented_learning_trace_payload_cases())

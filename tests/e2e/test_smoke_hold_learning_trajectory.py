@@ -179,10 +179,12 @@ class _TransitioningProbes:
                 ),
                 origin="e2e-mode-boundary",
             )
+        # The simulated sensor acquires the value after advancing one frame.
+        # The caller's pre-read coordinates describe the previous frame.
         return self._probes.read_probes(
             excitation=excitation,
-            monotonic_s=monotonic_s,
-            wall_s=wall_s,
+            monotonic_s=self._timeline.monotonic(),
+            wall_s=self._timeline.wall_time(),
             clock_domain=clock_domain,
         )
 

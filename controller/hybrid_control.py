@@ -10,7 +10,8 @@ from __future__ import annotations
 import math
 from collections import deque
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+from typing import Self
 
 import numpy as np
 
@@ -18,8 +19,8 @@ from common.mpc_learning import MPC_OBSERVATION_FRAME_S
 
 # Model assumptions, not safety bounds.
 _FRAME = MPC_OBSERVATION_FRAME_S
-_MAX_LAG_S = 300
-_COAST_S = 600
+MAX_TRANSPORT_LAG_S = 300
+COAST_HORIZON_S = 600
 _NOISE_C = 0.5
 _CORRECTION = 0.25
 _BAND_C = 5 / 1.8
@@ -73,13 +74,33 @@ def default_profiles() -> tuple[CookProfile, ...]:
 class CoastController:
     """One observer bank, one fixed full fan, one delivered-duty sample per frame."""
 
-    def __init__(self, profiles: Sequence[CookProfile], *, ambient_c: float, maximum: float):
+    @classmethod
+    def from_profile(cls, profile: CookProfile, *, maximum: float) -> Self:
+        """Use the identified delay, but infer the new Hold's initial fire from scratch."""
+        if not 0 <= profile.dead_s <= MAX_TRANSPORT_LAG_S or profile.dead_s % _FRAME:
+            raise ValueError("transport delay must be on the observer's physical frame grid")
+        return cls(
+            tuple(replace(profile, initial_load=load) for load in (0.0, 0.25, 0.5)),
+            ambient_c=profile.ambient_c,
+            maximum=maximum,
+            fixed_lag=int(profile.dead_s // _FRAME),
+        )
+
+    def __init__(
+        self,
+        profiles: Sequence[CookProfile],
+        *,
+        ambient_c: float,
+        maximum: float,
+        fixed_lag: int | None = None,
+    ):
         if not profiles or not 0 < maximum <= 1:
             raise ValueError("provide at least one prior and a physical duty limit")
         self.maximum = maximum
         self.ambient_c = ambient_c
-        lag_frames = _MAX_LAG_S // _FRAME
-        bank = [(p, lag) for p in profiles for lag in range(lag_frames + 1)]
+        lag_frames = MAX_TRANSPORT_LAG_S // _FRAME
+        lags = range(lag_frames + 1) if fixed_lag is None else (fixed_lag,)
+        bank = [(p, lag) for p in profiles for lag in lags]
         self.lag = np.array([lag for _, lag in bank])
         rate = np.array([1 / p.burn_s for p, _ in bank])
         loss = np.array([(1 + 0.35 * p.fan_loss) / p.cool_s for p, _ in bank])
@@ -101,7 +122,7 @@ class CoastController:
 
         # Each future endpoint is affine in (chamber above ambient, fire,
         # next duty), with no further delivery. Precompute these coefficients.
-        shape = (_COAST_S // _FRAME, len(bank))
+        shape = (COAST_HORIZON_S // _FRAME, len(bank))
         self.chamber = np.empty(shape)
         self.reserve = np.empty(shape)
         self.new_fuel = np.empty(shape)
@@ -117,15 +138,44 @@ class CoastController:
         # A revised probe reading decays through transit and the coast horizon.
         self._probe_gain = self.chamber * self.cool**self.lag
 
-    def request(self, measured_c: float, target_c: float) -> float:
+    def _open_frame(self, measured_c: float) -> None:
         if self.temperature is not None:
             raise RuntimeError("report the preceding frame delivery first")
         self.temperature = measured_c - self.ambient_c
         if self.expected is not None:
             residual = self.temperature - self.expected
-            self.score *= math.exp(-_FRAME / _COAST_S)
+            self.score *= math.exp(-_FRAME / COAST_HORIZON_S)
             self.score += residual**2
             self.burning = np.clip(self.burning + _CORRECTION * residual / self.fire_gain, 0, 1)
+        best = self.score.min()
+        weights = np.exp(-0.5 * (self.score - best) / (_NOISE_C**2 + best / 10))
+        self._weights = weights / weights.sum()
+
+    def predict_delivery(self, measured_c: float, duty: float) -> float:
+        """Advance a replay by one measured input without seeing its endpoint."""
+        self._open_frame(measured_c)
+        self.observe_delivery(duty)
+        return self.ambient_c + float(self.expected @ self._weights)
+
+    def coast_forecast(self, frames: int) -> tuple[float, ...]:
+        """Open-loop endpoints from the last delivery, assuming no further fuel."""
+        if self.expected is None or self.temperature is not None:
+            raise RuntimeError("complete a delivery before forecasting a coast")
+        if not 1 <= frames <= COAST_HORIZON_S // _FRAME:
+            raise ValueError("coast length outside the predictive horizon")
+        chamber = self.expected
+        fire = self.burning
+        forecast = [self.ambient_c + float(chamber @ self._weights)]
+        for step in range(1, frames):
+            age = self.lag - step
+            arriving = np.where(age >= 0, self.history[np.arange(len(age)), np.maximum(age, 0)], 0.0)
+            chamber = self.cool * chamber + self.fire_gain * fire + self.feed_gain * arriving
+            fire = self.decay * fire + (1 - self.decay) * arriving
+            forecast.append(self.ambient_c + float(chamber @ self._weights))
+        return tuple(forecast)
+
+    def request(self, measured_c: float, target_c: float) -> float:
+        self._open_frame(measured_c)
         # Predict up to the point where a new command can first have any effect.
         chamber = np.full_like(self.burning, self.temperature)
         fire = self.burning
@@ -136,9 +186,6 @@ class CoastController:
             fire = np.where(waiting, self.decay * fire + (1 - self.decay) * past, fire)
         self._frame_target_c = target_c
         self._headroom = target_c - self.ambient_c - self.chamber * chamber - self.reserve * fire
-        best = self.score.min()
-        weights = np.exp(-0.5 * (self.score - best) / (_NOISE_C**2 + best / 10))
-        self._weights = weights / weights.sum()
         return self._choose(self._headroom, self._weights)
 
     def refresh(self, measured_c: float, target_c: float) -> float:
@@ -159,22 +206,35 @@ class CoastController:
         limits = np.min(headroom / self.new_fuel, axis=0)
         return float(np.clip(np.average(np.clip(limits, 0.0, self.maximum), weights=weights), 0, self.maximum))
 
-    def observe_delivery(self, duty: float) -> None:
-        if self.temperature is None or not 0 <= duty <= 1:
+    def _advance_fuel(self, duty: float) -> np.ndarray:
+        if not 0 <= duty <= 1:
             raise ValueError("expected a measured duty for the current frame")
         arriving = np.where(self.lag == 0, duty, self.history[np.arange(len(self.lag)), self.lag - 1])
-        self.expected = self.cool * self.temperature + self.fire_gain * self.burning + self.feed_gain * arriving
         self.burning = self.decay * self.burning + (1 - self.decay) * arriving
         self.history[:, 1:] = self.history[:, :-1]
         self.history[:, 0] = duty
+        return arriving
+
+    def prime_delivery(self, duty: float) -> None:
+        """Replay known fuel before the first reliable temperature, without scoring it."""
+        if self.temperature is not None or self.expected is not None:
+            raise RuntimeError("cannot prime fuel after starting the observer")
+        self._advance_fuel(duty)
+
+    def observe_delivery(self, duty: float) -> None:
+        if self.temperature is None:
+            raise ValueError("expected a measured duty for the current frame")
+        fire = self.burning
+        arriving = self._advance_fuel(duty)
+        self.expected = self.cool * self.temperature + self.fire_gain * fire + self.feed_gain * arriving
         self.temperature = None
 
 
 class AdaptiveMPC(CoastController):
     """Same observer; optimize a 100 s move plus a maintenance block instead of a single pulse."""
 
-    def __init__(self, profiles, *, ambient_c, maximum):
-        super().__init__(profiles, ambient_c=ambient_c, maximum=maximum)
+    def __init__(self, profiles, *, ambient_c, maximum, fixed_lag=None):
+        super().__init__(profiles, ambient_c=ambient_c, maximum=maximum, fixed_lag=fixed_lag)
         duties = np.linspace(0, maximum, 10)
         first, tail = np.meshgrid(duties, duties, indexing="ij")
         self.first = first.ravel()
@@ -225,8 +285,8 @@ class HybridMPC(AdaptiveMPC):
 class TrimmedHybridMPC(HybridMPC):
     """Slowly correct a persistent plateau bias without altering the observer."""
 
-    def __init__(self, profiles, *, ambient_c, maximum):
-        super().__init__(profiles, ambient_c=ambient_c, maximum=maximum)
+    def __init__(self, profiles, *, ambient_c, maximum, fixed_lag=None):
+        super().__init__(profiles, ambient_c=ambient_c, maximum=maximum, fixed_lag=fixed_lag)
         self._past: deque[float] = deque(maxlen=6)
         self._target_c = None
         self.trim_c = 0.0

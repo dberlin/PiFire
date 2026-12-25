@@ -355,6 +355,42 @@ def test_durable_checkpoint_receipt_reports_actual_store_save() -> None:
         worker.close(timeout=1.0)
 
 
+def test_superseded_durable_checkpoint_is_not_staged_or_saved_and_worker_recovers() -> None:
+    class GuardedStore(_Store):
+        def __init__(self):
+            super().__init__()
+            self.staged = []
+
+        def stage_owned(self, name, snapshot):
+            self.staged.append(snapshot)
+            return True
+
+    store = GuardedStore()
+    worker = ModelPersistenceWorker(store, _Logger())
+
+    def unavailable() -> bool:
+        raise OSError("identity unavailable")
+
+    try:
+        assert worker.submit_checkpoint("other", {"revision": 1})
+        assert store.first_save_started.wait(timeout=1.0)
+        valid = threading.Event()
+        valid.set()
+        stale = worker.submit_durable_checkpoint("hybrid", {"revision": 2}, before_save=valid.is_set)
+        failed = worker.submit_durable_checkpoint("hybrid", {"revision": 3}, before_save=unavailable)
+        valid.clear()
+        store.release_first_save.set()
+        for receipt in (stale, failed):
+            assert receipt.accepted and not receipt.wait(timeout=1.0)
+            assert receipt.completed and not receipt.durable and receipt.error is not None
+        assert store.staged == [{"revision": 1}]
+        assert worker.submit_durable_checkpoint("hybrid", {"revision": 2}).wait(timeout=1.0)
+        assert store.saved == [("other", {"revision": 1}), ("hybrid", {"revision": 2})]
+    finally:
+        store.release_first_save.set()
+        worker.close(timeout=1.0)
+
+
 def test_durable_checkpoint_receipt_reports_store_failure() -> None:
     class _FailingStore:
         def save_outcome(self, name, snapshot):

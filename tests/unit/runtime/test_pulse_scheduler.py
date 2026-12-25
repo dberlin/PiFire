@@ -39,6 +39,32 @@ def test_auger_timing_rejects_nonpositive_or_indivisible_values(pulse_s, frame_s
         AugerTiming(pulse_s=pulse_s, frame_s=frame_s)
 
 
+def test_confirmed_edges_measure_delivery_between_irregular_polls_without_changing_pulse_credit():
+    scheduler = PulseScheduler()
+    first = _advance(scheduler, 0.25, 100)
+    scheduler.observe_delivery_edge(100_003, True)
+    _advance(scheduler, 0.25, 100.071, True)
+    off = _advance(scheduler, 0.25, 104.001, True)
+    scheduler.observe_delivery_edge(104_002, False)
+    _advance(scheduler, 0.25, 104.093, False)
+    next_frame = _advance(scheduler, 0.25, 120.01)
+    assert first.command_on and not off.command_on
+    assert next_frame.scheduled_on_s == 6
+    (frame,) = next_frame.completed_frames
+    assert frame.observed_transition_count == 2
+    assert frame.delivered_on_s == 3.999
+
+
+@pytest.mark.parametrize("instant", [99_999, 120_000])
+def test_out_of_frame_readback_cannot_change_delivery(instant):
+    scheduler = PulseScheduler()
+    _advance(scheduler, 0.25, 100)
+    scheduler.observe_delivery_edge(instant, True)
+    (frame,) = _advance(scheduler, 0.25, 120).completed_frames
+    assert frame.delivered_on_s == 0
+    assert frame.observed_transition_count == 0
+
+
 def test_zero_duty_never_commands_auger_on():
     decisions = _frames(PulseScheduler(), 0.0, 4)
     assert [decision.scheduled_on_s for decision in decisions] == [0, 0, 0, 0]

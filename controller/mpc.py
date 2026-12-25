@@ -143,6 +143,7 @@ class Controller(ControllerBase):
                 owns_persistence=owns_persistence,
             )
             self._activation_runtime = activation_runtime
+            self._model_persistence = persistence
             self._sync_learning_configuration()
             self.u_max = self.active_control_pair.core.u_max
             warn_about_model(self.cfg, logger=self._logger)
@@ -153,6 +154,7 @@ class Controller(ControllerBase):
                 pair_factory=self._pair_factory,
                 activation_runtime=activation_runtime,
                 learning_enabled=cfg.get("enable_online_adaptation") is True,
+                identification_enabled=cfg.get("enable_identification") is True,
                 units=units,
                 cycle_data=copy.deepcopy(cycle_data),
                 active_pair=self._active_pair_for_learning,
@@ -514,10 +516,12 @@ class Controller(ControllerBase):
         ticket: str,
         origin: CandidateOrigin,
     ) -> bool:
-        return self._grey_learning_runtime._consume_terminal_fit_ticket(
-            ticket,
-            origin,
-        )
+        runtime = self._grey_learning_runtime
+        if not runtime._consume_terminal_fit_ticket(ticket, origin):
+            return False
+        if origin is CandidateOrigin.PASSIVE_ONLINE:
+            runtime._checkpoint_stop_challenger(ticket, self._model_persistence)
+        return True
 
     def fail_corpus_fit(
         self,

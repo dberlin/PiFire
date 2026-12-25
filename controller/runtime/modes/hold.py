@@ -35,7 +35,9 @@ from controller.base import MpcTraceDiagnostics
 from controller.model_learning.grey_runtime import GreyLearningProcessOwner
 from controller.model_learning.migration import migrate_mpc_learning_authority
 from controller.model_promotion import ReachabilityState
+from controller.mpc_allocator import normalized_load_from_auger_duty
 from controller.mpc_calibration import CalibrationCommand
+from controller.runtime.actuation_delivery import ActuationDeliveryJournal, ActuatorChannel
 from controller.runtime.control_trace_recorder import ControlTraceRecorder
 from controller.runtime.control_trace_session import (
     ControlTraceSession,
@@ -56,6 +58,7 @@ from controller.runtime.framed_pulse import (
     FramedPulseSample,
     PulseControllerState,
 )
+from controller.runtime.learning_trajectory import LearningTrajectoryRuntime
 from controller.runtime.logic.fan import controller_fan_authority, start_fan
 from controller.runtime.logic.pulse import PulseResetReason
 from controller.runtime.logic.pwm import hold_duty_cycle
@@ -66,6 +69,7 @@ from controller.runtime.modes.hold_learning import (
     HoldLearningRuntime,
     parse_model_lifecycle_payload,
 )
+from controller.runtime.passive_learning import PassiveLearning
 
 if TYPE_CHECKING:
     from controller.mpc_model import EstimatorSeed
@@ -249,6 +253,7 @@ class HoldMode(ControlMode):
     _last_ptemp: float | None = None
     _last_ptemp_monotonic_s: float | None = None
     _hold_learning: HoldLearningRuntime | None = None
+    _passive_learning: PassiveLearning | None = None
     _teardown: _HoldTeardownState
     _last_solve_monotonic_s: float = 0.0
     _lid_open_end_wall_time: float = 0.0
@@ -360,6 +365,8 @@ class HoldMode(ControlMode):
         record_terminal_trace: bool,
     ) -> None:
         trace = self._control_trace
+        if trace is not None and trace.retired_command(completion.result_revision):
+            return
         runtime = self._framed_pulse
         scheduler = None if runtime is None else runtime.scheduler
         if trace is not None and scheduler is not None:
@@ -388,7 +395,10 @@ class HoldMode(ControlMode):
             self._trace_missing_frame_observation(completion)
 
     def _deliver_framed_completion(self, completion: FramedPulseCompletion) -> None:
-        if completion.observation is not None:
+        trace = self._control_trace
+        if completion.observation is not None and (
+            trace is None or not trace.retired_command(completion.result_revision)
+        ):
             assert completion.frame_key is not None
             learning = cast(HoldLearningRuntime, self._hold_learning)
             learning.submit_completed_observation(
@@ -410,11 +420,13 @@ class HoldMode(ControlMode):
             dispatch.delivered_recorded = True
         while dispatch.observation_delivery_index < len(result.observations):
             observation = result.observations[dispatch.observation_delivery_index]
-            learning = cast(HoldLearningRuntime, self._hold_learning)
-            learning.submit_completed_observation(
-                (round(observation.frame_start_s * 1_000), round(observation.frame_end_s * 1_000)),
-                observation,
-            )
+            trace = self._control_trace
+            if trace is None or not trace.retired_command(observation.result_revision):
+                learning = cast(HoldLearningRuntime, self._hold_learning)
+                learning.submit_completed_observation(
+                    (round(observation.frame_start_s * 1_000), round(observation.frame_end_s * 1_000)),
+                    observation,
+                )
             dispatch.observation_delivery_index += 1
         while dispatch.completion_delivery_index < len(result.completions):
             completion = result.completions[dispatch.completion_delivery_index]
@@ -569,26 +581,82 @@ class HoldMode(ControlMode):
     def _trace_warning(self, message: str) -> None:
         self.ctx.control_log.warning(message)
 
+    def _close_passive_learning(self, *, durable: bool) -> None:
+        passive = self._passive_learning
+        self._passive_learning = None
+        if passive is None:
+            return
+        trajectory = self.ctx.learning_trajectory
+        if isinstance(trajectory, LearningTrajectoryRuntime):
+            trajectory.passive = None
+        try:
+            passive.close(durable=durable)
+        except Exception as error:
+            self._trace_warning(f"Background learning shutdown failed: {error}")
+
+    def _bind_passive_learning(self, trajectory: LearningTrajectoryRuntime, identity: TraceSessionIdentity) -> None:
+        event = self._trajectory_active_event
+        if event is None or self._trajectory_repository is None or self._persistence_worker is None:
+            return
+        if (
+            event.configuration_provenance.get("physical_evidence_version") != 1
+            or event.configuration_provenance.get("controller") != identity.controller.value
+            or event.cook_id != identity.cook_id
+        ):
+            self._close_passive_learning(durable=False)
+            return
+        previous = self._passive_learning
+        if previous is not None and previous.session_id == identity.session_id and self._passive_event is event:
+            return
+        self._close_passive_learning(durable=False)
+        self._passive_event = event
+        try:
+            self._passive_learning = PassiveLearning(
+                controller=identity.controller.value,
+                settings=self.settings,
+                repository=self._trajectory_repository,
+                persistence=self._persistence_worker,
+                partition=event.fit_partition_digest,
+                session_id=identity.session_id,
+                cook_id=identity.cook_id,
+                logger=self.ctx.event_log,
+            )
+            trajectory.passive = self._passive_learning
+        except Exception as error:
+            self._trace_warning(f"Background learning unavailable: {error}")
+
     def _bind_trajectory_trace(
         self,
         identity: TraceSessionIdentity | None,
     ) -> bool:
         trajectory = self.ctx.learning_trajectory
         if trajectory is None or self._controller_name not in (
+            ControllerType.PID.value,
             ControllerType.MPC.value,
             ControllerType.PID_SP.value,
+            ControllerType.ADAPTIVE_HYBRID.value,
         ):
             return True
+        if (
+            self._controller_name == ControllerType.ADAPTIVE_HYBRID.value
+            and self._hold_learning is not None
+            and self._hold_learning.submitted_restore_authority is not None
+        ):
+            return False
         trace = self._control_trace
         if identity is None or trace is None:
+            self._close_passive_learning(durable=False)
             trajectory.mark_trace_unavailable("control-trace-session-unavailable")
             if self._hold_learning is not None:
                 self._hold_learning.mark_evidence_unavailable()
             return False
         try:
             publish_segment = trace.trajectory_segment_publisher(identity)
+            if isinstance(trajectory, LearningTrajectoryRuntime):
+                self._bind_passive_learning(trajectory, identity)
 
             def learning_failed(_reason: str) -> None:
+                self._close_passive_learning(durable=False)
                 if self._hold_learning is not None:
                     self._hold_learning.mark_evidence_unavailable()
 
@@ -604,6 +672,7 @@ class HoldMode(ControlMode):
             self._trace_warning(f"Learning trajectory trace binding failed: {error}")
             bound = False
         if not bound:
+            self._close_passive_learning(durable=False)
             trajectory.mark_trace_unavailable("control-trace-session-binding-failed")
             if self._hold_learning is not None:
                 self._hold_learning.mark_evidence_unavailable()
@@ -651,7 +720,11 @@ class HoldMode(ControlMode):
         for reserved_generation in remaining:
             if reserved_generation != generation:
                 learning.retire_generation(reserved_generation)
-        trace.rotate(runner_snapshot_fallback_safe=not runner.runs_async())
+        trace.rotate_cook(
+            controller=self._trace_type(),
+            runner_snapshot_fallback_safe=not runner.runs_async(),
+            latched_revision=self.state.controller.pulse_frame_result_revision,
+        )
         context = self._trace_session_context()
         identity = (
             None
@@ -693,7 +766,7 @@ class HoldMode(ControlMode):
         fallback_safe = not runner.runs_async()
         submitted_model = None if learning is None else learning.submitted_restore_authority
         fallback_model: TraceModelAuthority | None = None
-        if trace.model_authority is None and fallback_safe:
+        if trace.model_authority is None and fallback_safe and controller is not ControllerType.ADAPTIVE_HYBRID:
             snapshot = runner.get_model_snapshot()
             if isinstance(snapshot, Mapping):
                 fallback_model = TraceModelAuthority(
@@ -825,6 +898,17 @@ class HoldMode(ControlMode):
 
     def _resolve_fit_partition_digest(self) -> str | None:
         """Resolve and retain the current segment's compatible corpus partition."""
+        if self._controller_name == ControllerType.ADAPTIVE_HYBRID.value:
+            from common.probe_map import pit_inputs
+
+            # Restore happens before a new cook has produced a segment. Never
+            # infer the current hardware from an older segment in the same cook.
+            if (
+                self.settings["controller"]["selected"] != self._controller_name
+                or pit_inputs(self.settings["probe_settings"]["probe_map"]) is None
+            ):
+                return None
+            return self._trajectory_mode_event(*self._trajectory_clock_pair()).fit_partition_digest
         repository = getattr(self, "_trajectory_repository", None)
         trajectory = getattr(self.ctx, "learning_trajectory", None)
         if repository is None or trajectory is None:
@@ -860,6 +944,7 @@ class HoldMode(ControlMode):
         self._teardown = _HoldTeardownState()
         self._lid_open_end_wall_time = 0.0
         self._sear_duty: float | None = None
+        self._hybrid_inhibited_revision = 0
 
         self._control_trace = None
         self._hold_learning = None
@@ -989,7 +1074,6 @@ class HoldMode(ControlMode):
             self._framed_pulse.configure(
                 self._runner.actuation_mode(),
                 controller=cast(PulseControllerState, self.state.controller),
-                collect_observations=self._controller_name != ControllerType.ADAPTIVE_HYBRID.value,
                 timing=self.grill.auger_timing(),
                 now=self.ctx.clock.monotonic(),
                 calibration_command_revision=self._calibration_command_high_water,
@@ -1279,10 +1363,12 @@ class HoldMode(ControlMode):
         """Adopt one actually installed runner generation exactly once."""
         if self._admit_clock() is None:
             return
+        self._close_passive_learning(durable=False)
         self._emit_trajectory_boundary(
             TrajectoryBreakReason.RESET,
             self.ctx.clock.wall_time(),
             "controller-update-reset",
+            replacement=True,
         )
         runner = cast(_runner_mod.ControllerRunner, self._runner)
 
@@ -1346,7 +1432,6 @@ class HoldMode(ControlMode):
         runtime.configure(
             runner.actuation_mode(),
             controller=cast(PulseControllerState, self.state.controller),
-            collect_observations=self._controller_name != ControllerType.ADAPTIVE_HYBRID.value,
             timing=self.grill.auger_timing(),
             now=self.ctx.clock.monotonic(),
             calibration_command_revision=self._calibration_command_high_water,
@@ -1361,6 +1446,7 @@ class HoldMode(ControlMode):
         learning.reconcile_activation()
         self._configure_fan_authority()
         self._runner_configuration_revision = installed_generation
+        self._hybrid_inhibited_revision = 0
         context = self._trace_session_context()
         identity = (
             None
@@ -1791,6 +1877,15 @@ class HoldMode(ControlMode):
         )
         if self._admit_clock() is None:
             return
+        if (
+            self._controller_name == ControllerType.ADAPTIVE_HYBRID.value
+            and self._hold_learning is not None
+            and self._hold_learning.submitted_restore_authority is not None
+        ):
+            # A threaded handoff has already shut off the old controller's fuel.
+            # Do not latch its cached command while the new model is unverified.
+            self._release_expired_manual_auger(context)
+            return
         self._seed_runner_before_first_solve(context, seed_source)
         if self._controller_name == ControllerType.MPC.value and not self._estimator_seeded:
             return
@@ -1802,6 +1897,8 @@ class HoldMode(ControlMode):
         )
         runner_result = self._submit_obtain_and_handle_calibration_cancellation(context)
         if self._admit_clock() is None:
+            return
+        if self._controller_name == ControllerType.ADAPTIVE_HYBRID.value and self._first_solve_pending:
             return
         inhibition = self._decide_safety_manual_lid_inhibition(context, runner_result)
         context = self._update_sear(context, inhibition)
@@ -1871,6 +1968,12 @@ class HoldMode(ControlMode):
             runner_adopted = True
             current_output_status = self.grill.get_output_status()
         trace = self._control_trace
+        if (
+            self._controller_name == ControllerType.ADAPTIVE_HYBRID.value
+            and self._hold_learning is not None
+            and self._hold_learning.submitted_restore_authority is not None
+        ):
+            self._hold_learning.reconcile_outcomes(self.ctx.clock.wall_time())
         session_context = self._trace_session_context()
         previous_identity = None if trace is None else trace.identity
         identity = (
@@ -2141,9 +2244,17 @@ class HoldMode(ControlMode):
                 controller.output = result.cycle_ratio
                 controller.pulse_result_revision = result.revision
                 controller.pulse_requested_duty = max(0.0, min(1.0, result.cycle_ratio))
-                controller.pulse_combustion_load = (
-                    result.allocation.normalized_combustion_load if result.allocation is not None else None
-                )
+                direct_pid = self._controller_name == ControllerType.PID.value and result.allocation is None
+                if direct_pid:
+                    # PID commands duty directly. Normalize it for the physical
+                    # journal without inventing an allocator result or changing duty.
+                    controller.pulse_combustion_load = normalized_load_from_auger_duty(
+                        controller.pulse_requested_duty, u_max=settings["cycle_data"]["u_max"]
+                    )
+                else:
+                    controller.pulse_combustion_load = (
+                        result.allocation.normalized_combustion_load if result.allocation is not None else None
+                    )
                 controller.pulse_baseline_combustion_load = (
                     result.baseline_allocation.normalized_combustion_load
                     if result.baseline_allocation is not None
@@ -2155,6 +2266,8 @@ class HoldMode(ControlMode):
                     () if calibration is None else calibration.completed_stages
                 )
                 controller.pulse_maximum_duty = result.allocation.u_max if result.allocation is not None else 1.0
+                if direct_pid:
+                    controller.pulse_maximum_duty = settings["cycle_data"]["u_max"]
                 controller.pulse_allocator_revision = (
                     result.allocation.allocator_revision if result.allocation is not None else 0
                 )
@@ -2188,7 +2301,7 @@ class HoldMode(ControlMode):
                         None if calibration is None else calibration.reason
                     )
                 controller.pulse_calibration_status = "inactive" if calibration is None else calibration.status
-                controller.pulse_allocation_evidence_checked = True
+                controller.pulse_allocation_evidence_checked = not direct_pid
                 controller.pulse_allocation_result_revision = result.revision if result.allocation is not None else None
                 controller.pulse_requested_fan_duty = result.fan["duty"] if result.fan is not None else None
                 if result.fan is not None and controller_fan_authority(settings, control):
@@ -2264,6 +2377,9 @@ class HoldMode(ControlMode):
         if not controller.controls_fan:
             controller.fan_duty = self._actual_fan_duty(context.output_status)
         learning = self._hold_learning
+        hybrid = self._controller_name == ControllerType.ADAPTIVE_HYBRID.value
+        if hybrid and (not inhibition.permit_framed_pulse or self._sear_duty is not None):
+            self._hybrid_inhibited_revision = controller.pulse_result_revision
         if result is not None:
             control = self.control
             if (
@@ -2305,17 +2421,15 @@ class HoldMode(ControlMode):
                         lifecycle_event=lifecycle,
                     )
                 )
-            snapshot = self._runner.get_model_snapshot()
-            if isinstance(snapshot, dict) and learning is not None:
-                learning.submit_online_checkpoint(snapshot)
-        if runner_result.calibration_pending:
-            return _HoldFramedPulse(
-                result=None,
-                lid_will_open=inhibition.lid_will_open,
-                report_feedback=inhibition.framed_feedback_due,
-                observed_at_s=None,
-            )
-        if not inhibition.permit_framed_pulse:
+            # Hybrid checkpoints are published only by the qualified Stop fit.
+            if not hybrid:
+                snapshot = self._runner.get_model_snapshot()
+                if isinstance(snapshot, dict) and learning is not None:
+                    learning.submit_online_checkpoint(snapshot)
+        # After manual, Sear or lid control, wait for an uninhibited command.
+        if not inhibition.permit_framed_pulse or (
+            hybrid and self._sear_duty is None and controller.pulse_result_revision <= self._hybrid_inhibited_revision
+        ):
             return _HoldFramedPulse(
                 result=None,
                 lid_will_open=inhibition.lid_will_open,
@@ -2360,10 +2474,25 @@ class HoldMode(ControlMode):
             return
         transition = result.decision.transition
         if not framed_pulse.lid_will_open and transition is not None:
+            journal = getattr(self.grill, "journal", None)
+            previous = journal.latest_edge if isinstance(journal, ActuationDeliveryJournal) else None
             if transition.command_on:
                 self.grill.auger_on()
             else:
                 self.grill.auger_off()
+            # Only a freshly witnessed edge can advance delivery accounting.
+            # A request or an unchanged output is not proof of a transition.
+            if isinstance(journal, ActuationDeliveryJournal) and self._framed_pulse is not None:
+                edge = journal.latest_edge
+                scheduler = self._framed_pulse.scheduler
+                if (
+                    scheduler is not None
+                    and edge is not None
+                    and edge is not previous
+                    and edge.channel is ActuatorChannel.AUGER
+                    and edge.current_value is transition.command_on
+                ):
+                    scheduler.observe_delivery_edge(edge.monotonic_ms, transition.command_on)
         if framed_pulse.lid_will_open:
             self.grill.auger_off()
         if result.completions:
@@ -2952,7 +3081,10 @@ class HoldMode(ControlMode):
                     if stopped is False:
                         self._trace_warning("Controller worker did not stop; corpus fit was not scheduled")
                     self._rotate_evidence_sessions_for_reserved_runner_generations(self.ctx.clock.wall_time())
-            self._resolve_fit_partition_digest()
+            # Only segment-based learners need to retain the partition across Stop.
+            cache_partition = learning is not None and self._controller_name != ControllerType.ADAPTIVE_HYBRID.value
+            if cache_partition:
+                self._resolve_fit_partition_digest()
             self._emit_trajectory_boundary(
                 TrajectoryBreakReason.STOP,
                 now,
@@ -2964,9 +3096,12 @@ class HoldMode(ControlMode):
                 if learning is None
                 else learning.barrier_for_teardown(generation=self._runner_configuration_revision)
             )
-            if drained:
+            if drained and cache_partition:
                 self._resolve_fit_partition_digest()
             if stop_error is None and stopped is not False and drained and learning is not None:
+                self._close_passive_learning(
+                    durable=learning.evidence_available and teardown.discontinuity_reason is None
+                )
                 learning.schedule_stop_fit(cast(Mapping[str, JsonValue], self.settings))
             elif stop_error is None and stopped is not False and not drained and learning is not None:
                 learning.record_stop_fit_failure(
@@ -2974,6 +3109,7 @@ class HoldMode(ControlMode):
                     "corpus-barrier-failed: teardown persistence barrier did not become durable",
                 )
         finally:
+            self._close_passive_learning(durable=False)
             try:
                 if trace is not None and not trace.status.closed:
                     trace.record_applied_interval(

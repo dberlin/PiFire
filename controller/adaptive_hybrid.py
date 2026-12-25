@@ -1,18 +1,41 @@
 """Adaptive Hybrid for Hold: forecast often, advance the fire model once per delivered frame."""
 
+from __future__ import annotations
+
 import math
+from collections import deque
+from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 from controller.applied_output import AppliedOutput, FrameFeedbackDisposition, OutputSource
-from controller.base import ControllerBase
+from controller.base import ControllerBase, ControllerLearningDiagnostics
 from controller.hybrid_control import HybridMPC, TrimmedHybridMPC, default_profiles
+from controller.model_learning.contracts import FrameObservation
+from controller.model_learning.evaluation import frame_rejection
+from controller.model_learning.hybrid_runtime import HybridLearner
 from controller.mpc_allocator import AllocationResult, allocate
 from controller.runtime.clock import Clock
+
+if TYPE_CHECKING:
+    from common.persistence.learning_trajectory import LearningTrajectoryRepository
+    from controller.runtime.model_persistence import ModelPersistenceWorker
 
 AMBIENT_C = 20.0
 
 
 class Controller(ControllerBase):
-    def __init__(self, config, units, cycle_data, *, logger=None, clock: Clock | None = None) -> None:
+    def __init__(
+        self,
+        config,
+        units,
+        cycle_data,
+        *,
+        logger=None,
+        clock: Clock | None = None,
+        trajectory_repository: LearningTrajectoryRepository | None = None,
+        model_persistence: ModelPersistenceWorker | None = None,
+        fit_partition_digest: Callable[[], str | None] | None = None,
+    ) -> None:
         super().__init__(config, units, cycle_data, logger=logger, clock=clock)
         if units not in ("F", "C"):
             raise ValueError("Adaptive Hybrid requires Fahrenheit or Celsius")
@@ -20,7 +43,13 @@ class Controller(ControllerBase):
         if not 0 < self._maximum <= 1:
             raise ValueError("invalid maximum auger duty")
         self._policy = TrimmedHybridMPC if config.get("plateau_trim") is True else HybridMPC
-        self._profiles = default_profiles()
+        self.learner = HybridLearner(
+            trajectory_repository=trajectory_repository,
+            model_persistence=model_persistence,
+            fit_partition_digest=fit_partition_digest,
+            logger=self._logger,
+        )
+        self._duties: deque[float] = deque(maxlen=30)
         self._model: HybridMPC | None = None
         self._last_end = -math.inf
         self._delivered: float | None = None
@@ -46,7 +75,12 @@ class Controller(ControllerBase):
         if math.isfinite(measured) and math.isfinite(target) and measured < self._ceiling_c:
             target = min(target, self._ceiling_c)
             if self._model is None:
-                self._model = self._policy(self._profiles, ambient_c=AMBIENT_C, maximum=self._maximum)
+                profile = self.learner.profile
+                self._model = (
+                    self._policy(default_profiles(), ambient_c=AMBIENT_C, maximum=self._maximum)
+                    if profile is None
+                    else self._policy.from_profile(profile, maximum=self._maximum)
+                )
             model = self._model
             if model.temperature is None:
                 duty = model.request(measured, target)
@@ -84,15 +118,78 @@ class Controller(ControllerBase):
             # A takeover, lid pause or interrupted pulse is not a zero-duty frame.
             self._model = None
             self._delivered = None
+            self._duties.clear()
             return
         if self._model is not None and self._model.temperature is not None:
             self._model.observe_delivery(applied.ratio)
             self._delivered = applied.ratio
 
-    def _build_status(self, learning):
-        del learning
+    def observe_frame(self, observation: FrameObservation) -> dict[str, object]:
+        """Publish paired temperature/delivery evidence. Only set_output advances the fire."""
+        reason = frame_rejection(observation, self.learner.generation)
+        if reason is None and (observation.calibration_fit or observation.calibration_stage or observation.probe_q):
+            reason = "calibration"
+        if reason is None and observation.probe_source is None:
+            reason = "invalid-probe"
+        if reason is None and (observation.result_revision <= 0 or observation.requested_fan_duty is not None):
+            reason = "unknown-actuation"
+        if reason is None and observation.actual_fan_duty != 1.0:
+            reason = "full-fan-delivery-unconfirmed"
+        if reason is not None:
+            return self._rejected(observation, reason)
+        duty = observation.realized_auger_duty
+        assert duty is not None
+        self._duties.append(duty)
+        mean = sum(self._duties) / len(self._duties)
+        return {
+            "eligible": True,
+            "rejection_reasons": (),
+            "input_variance": sum((value - mean) ** 2 for value in self._duties) / len(self._duties),
+            "input_levels": len(set(self._duties)),
+            "effective_updates": 1,
+            "role_generation": self.learner.generation,
+            "model_digest": self.learner.model_digest,
+        }
+
+    def _rejected(self, observation: FrameObservation, reason: str) -> dict[str, object]:
+        self._duties.clear()
+        return {
+            "eligible": False,
+            "rejection_reasons": (reason,),
+            "input_variance": 0.0,
+            "input_levels": 0,
+            "effective_updates": 0,
+            "role_generation": observation.role_generation,
+            "model_digest": None,
+        }
+
+    def observation_failure(self, observation: FrameObservation, error: BaseException) -> dict[str, object]:
+        self._logger.warning(f"Adaptive Hybrid observation rejected: {error}")
+        return self._rejected(observation, "observation-failed")
+
+    def get_model_snapshot(self) -> dict[str, object] | None:
+        return self.learner.snapshot()
+
+    def restore_model(self, snapshot) -> bool:
+        if not self.learner.restore(snapshot):
+            return False
+        self._model = None
+        self._delivered = None
+        self._duties.clear()
+        return True
+
+    def get_learning_diagnostics(self) -> ControllerLearningDiagnostics:
+        return self.learner.get_learning_diagnostics()
+
+    def close(self) -> None:
+        self.learner.close()
+
+    def _build_status(self, learning: ControllerLearningDiagnostics | None):
+        assert learning is not None
         return {
             "set_point": self.set_point,
+            "role_generation": self.learner.generation,
+            "learning": learning.as_json(),
             "delivered_duty": self._delivered,
             "trim_c": float(self._model.trim_c) if isinstance(self._model, TrimmedHybridMPC) else 0.0,
         }

@@ -35,10 +35,11 @@ from common.control_trace import (
     SafetyEventType,
     SessionPayload,
     TraceEventKind,
+    TrajectorySegmentTracePayload,
 )
 from common.persistence.control_trace import read_control_trace_session
 from controller.applied_output import OutputSource
-from controller.mpc_allocator import ALLOCATOR_REVISION, allocate
+from controller.mpc_allocator import ALLOCATOR_REVISION, allocate, normalized_load_from_auger_duty
 
 
 class _TraceSessionReader(Protocol):
@@ -76,6 +77,8 @@ class ReplayIssueCode(StrEnum):
     FRAME_SCHEDULE_MISMATCH = "frame_schedule_mismatch"
     FRAME_DELIVERY_MISMATCH = "frame_delivery_mismatch"
     FRAME_TRANSITION_MISMATCH = "frame_transition_mismatch"
+    OBSERVATION_MISMATCH = "observation_mismatch"
+    TRAJECTORY_MISMATCH = "trajectory_mismatch"
     NON_POSITIVE_INTERVAL = "non_positive_interval"
     OVERLAPPING_INTERVAL = "overlapping_interval"
     APPLIED_OUTPUT_MISMATCH = "applied_output_mismatch"
@@ -177,6 +180,8 @@ def validate_records(records: Sequence[ControlTraceRecord]) -> ReplayReport:
     updates: dict[int, tuple[int, UpdatePayload]] = {}
     allocations: dict[int, tuple[int, AllocationPayload]] = {}
     framed_frames: list[tuple[int, FramedPulseFramePayload]] = []
+    hybrid_observations: list[tuple[int, ModelObservationPayload]] = []
+    physical_segments: dict[str, list[tuple[int, TrajectorySegmentTracePayload]]] = {}
     applied_outputs: list[tuple[int, AppliedOutputPayload]] = []
     safety_events: list[tuple[int, SafetyEventPayload]] = []
     scheduler_resets: dict[int, int] = {}
@@ -228,10 +233,14 @@ def validate_records(records: Sequence[ControlTraceRecord]) -> ReplayReport:
                 add,
                 index,
             )
-        elif isinstance(payload, (ModelObservationPayload, ModelEvaluationPayload)):
-            # Learning evidence is informational to plant-control replay. Its
-            # discriminated payload has already been validated at the envelope
-            # boundary and must not silently fall through this dispatcher.
+        elif isinstance(payload, ModelObservationPayload):
+            if session.controller is ControllerType.ADAPTIVE_HYBRID:
+                hybrid_observations.append((index, payload))
+        elif isinstance(payload, TrajectorySegmentTracePayload):
+            if session.controller in (ControllerType.ADAPTIVE_HYBRID, ControllerType.PID):
+                physical_segments.setdefault(payload.segment_id, []).append((index, payload))
+        elif isinstance(payload, ModelEvaluationPayload):
+            # MPC forecasts do not determine physical delivery.
             continue
         elif isinstance(payload, AppliedOutputPayload):
             applied_outputs.append((index, payload))
@@ -258,7 +267,17 @@ def validate_records(records: Sequence[ControlTraceRecord]) -> ReplayReport:
                 "accepted controller update has no joined allocation",
                 index,
             )
-    _validate_applied_outputs(applied_outputs, framed_frames, updates, ordered, safety_events, add)
+    eligible_frames = (
+        _validate_hybrid_observations(hybrid_observations, session, updates, allocations, framed_frames, add)
+        if hybrid_observations
+        else None
+    )
+    _validate_applied_outputs(applied_outputs, framed_frames, updates, ordered, safety_events, add, eligible_frames)
+    if physical_segments:
+        if session.controller is ControllerType.PID:
+            _validate_physical_segments(physical_segments, framed_frames, ordered, add)
+        else:
+            _validate_physical_segments(physical_segments, hybrid_observations, ordered, add)
     return ReplayReport(session_record.session_id, session.controller, tuple(issues))
 
 
@@ -491,6 +510,190 @@ def _validate_framed_timeline(framed_frames: list[tuple[int, FramedPulseFramePay
         latest_end_ms = frame.frame_end_ms if latest_end_ms is None else max(latest_end_ms, frame.frame_end_ms)
 
 
+def _validate_hybrid_observations(
+    observations: list[tuple[int, ModelObservationPayload]],
+    session: SessionPayload,
+    updates: dict[int, tuple[int, UpdatePayload]],
+    allocations: dict[int, tuple[int, AllocationPayload]],
+    frames: list[tuple[int, FramedPulseFramePayload]],
+    add: IssueAdder,
+) -> set[int]:
+    """Join physical intervals, not merely revisions: one command can span several frames."""
+    generation = session.role_generation or 0
+    digest = session.model_digest
+    if generation == 0:
+        from controller.model_learning.hybrid_fitting import hybrid_model_digest
+
+        digest = hybrid_model_digest(None)
+        if session.model_digest is not None and session.model_digest != digest:
+            add(ReplayIssueCode.OBSERVATION_MISMATCH, "generation zero requires the cold Hybrid policy", 0)
+    by_start = {frame.frame_start_ms: (index, frame) for index, frame in frames}
+    eligible_frames: set[int] = set()
+    last_sequence = last_end = -1
+    for index, observation in observations:
+        if observation.observation_sequence <= last_sequence or observation.frame_start_ms < last_end:
+            add(ReplayIssueCode.OBSERVATION_MISMATCH, "duplicate or out-of-order Hybrid observation", index)
+        last_sequence = observation.observation_sequence
+        last_end = observation.frame_end_ms
+        match = by_start.get(observation.frame_start_ms)
+        if match is None:
+            add(ReplayIssueCode.OBSERVATION_MISMATCH, "Hybrid observation lacks a physical frame", index)
+            continue
+        frame_index, frame = match
+        fan = frame.applied_fan_duty
+        requested_fan = frame.requested_fan_duty
+        if (
+            observation.result_revision != frame.result_revision
+            or observation.frame_end_ms != frame.frame_end_ms
+            or observation.wall_start_ms != frame.wall_start_ms
+            or observation.wall_end_ms != frame.wall_end_ms
+            or not _close(observation.scheduled_on_seconds, frame.scheduled_on_seconds)
+            or not _close(observation.delivered_on_seconds, frame.delivered_on_seconds)
+            or not _close(observation.requested_auger_duty, frame.requested_auger_duty)
+            or not _optional_close(observation.actual_fan_duty, None if fan is None else fan / 100)
+            or not _optional_close(
+                observation.requested_fan_duty, None if requested_fan is None else requested_fan / 100
+            )
+        ):
+            add(ReplayIssueCode.OBSERVATION_MISMATCH, "Hybrid observation differs from physical delivery", index)
+        # Rejected rows audit a missing allocation, role mismatch or interrupted
+        # frame; they cannot establish authority or count as training delivery.
+        if not observation.eligible:
+            continue
+        eligible_frames.add(frame_index)
+        update = updates.get(frame.result_revision)
+        allocation = allocations.get(frame.result_revision)
+        if (
+            update is None
+            or allocation is None
+            or not update[0] < allocation[0] < min(index, frame_index)
+            or update[1].output_source is not OutputSource.CONTROLLER
+            or update[1].inhibit_reason is not InhibitReason.NONE
+            or frame.inhibit_reason is not InhibitReason.NONE
+            or frame.stale_command
+            or frame.skipped
+            or frame.reset_reason is not None
+            or fan != 100.0
+            or requested_fan is not None
+        ):
+            add(ReplayIssueCode.OBSERVATION_MISMATCH, "Hybrid observation lacks an uninterrupted command", index)
+            continue
+        command = allocation[1]
+        actual_duty = round(frame.delivered_on_seconds * 1_000) / (frame.frame_end_ms - frame.frame_start_ms)
+        expected_load = normalized_load_from_auger_duty(actual_duty, u_max=command.u_max)
+        clamps = tuple(
+            reason
+            for reason in (command.auger_clamp_reason, command.fan_clamp_reason)
+            if reason is not AllocationClampReason.NONE
+        )
+        if (
+            observation.role_generation != generation
+            or observation.model_digest != digest
+            or observation.allocator_revision != command.allocator_revision
+            or observation.allocation_clamp_reasons != clamps
+            or not _close(observation.requested_combustion_load, command.normalized_combustion_load)
+            or not _close(observation.allocated_combustion_load, command.normalized_combustion_load)
+            or not _close(observation.realized_auger_duty, actual_duty)
+            or not _close(observation.realized_combustion_load, expected_load)
+            or observation.combined_allocation not in (None, command)
+            or observation.baseline_allocation not in (None, command)
+        ):
+            add(ReplayIssueCode.OBSERVATION_MISMATCH, "Hybrid observation differs from model or allocation", index)
+    return eligible_frames
+
+
+def _validate_physical_segments(
+    segments: dict[str, list[tuple[int, TrajectorySegmentTracePayload]]],
+    observations: list[tuple[int, ModelObservationPayload]] | list[tuple[int, FramedPulseFramePayload]],
+    records: tuple[ControlTraceRecord, ...],
+    add: IssueAdder,
+) -> None:
+    """Join asynchronous segment receipts by physical end, never publication order."""
+    # The publisher timestamps each receipt with segment.end_wall_ms. Wall time
+    # can jump, so use it only to locate a unique endpoint; measure the prefix
+    # on the monotonic timeline already joined to commands and deliveries.
+    endpoints: dict[int, tuple[int, int] | None] = {}
+    run_length = 0
+    previous_end = None
+    for end, (_, observation) in enumerate(observations, 1):
+        if observation.frame_start_ms != previous_end:
+            run_length = 0
+        previous_end = observation.frame_end_ms
+        if isinstance(observation, FramedPulseFramePayload):
+            # Direct PID produces physical frames but has no model or allocator.
+            eligible = (
+                observation.result_revision > 0
+                and not observation.skipped
+                and not observation.stale_command
+                and observation.inhibit_reason is InhibitReason.NONE
+                and observation.reset_reason is None
+                and observation.frame_end_ms - observation.frame_start_ms == 20_000
+            )
+        else:
+            eligible = observation.eligible
+        if not eligible:
+            run_length = 0
+            continue
+        run_length += 1
+        wall_end = observation.wall_end_ms
+        if wall_end is not None:
+            endpoints[wall_end] = None if wall_end in endpoints else (end, run_length)
+
+    claimed: set[int] = set()
+    for receipts in segments.values():
+        # Receipts materialize cumulative prefixes. Identical retries and a
+        # finalization at the same count do not consume another observation.
+        receipts.sort(
+            key=lambda row: (row[1].scored_hold_frame_count, row[1].pre_roll_frame_count, row[1].state != "open")
+        )
+        previous = None
+        start = None
+        covered = 0
+        for index, segment in receipts:
+            record = records[index]
+            count = segment.scored_hold_frame_count
+            if previous is not None:
+                prior_index, prior = previous
+                if segment == prior and record.ts_ms == records[prior_index].ts_ms:
+                    continue
+                if (
+                    prior.state != "open"
+                    or segment.trajectory_session_id != prior.trajectory_session_id
+                    or segment.fit_partition_digest != prior.fit_partition_digest
+                    or segment.source_trace_digest != prior.source_trace_digest
+                    or segment.source_row_digest != prior.source_row_digest
+                    or segment.content_digest == prior.content_digest
+                    or segment.pre_roll_frame_count < prior.pre_roll_frame_count
+                    or (
+                        prior.scored_hold_frame_count > 0 and segment.pre_roll_frame_count != prior.pre_roll_frame_count
+                    )
+                    or (
+                        count == prior.scored_hold_frame_count
+                        and segment.pre_roll_frame_count == prior.pre_roll_frame_count
+                        and (segment.state == "open" or record.ts_ms != records[prior_index].ts_ms)
+                    )
+                ):
+                    add(ReplayIssueCode.TRAJECTORY_MISMATCH, "conflicting Hybrid segment receipts", index)
+                    break
+            previous = (index, segment)
+            # Smoke and carried rollover frames are context, not scored Hold.
+            if count == 0:
+                continue
+            endpoint = endpoints.get(record.ts_ms)
+            if endpoint is None or count > endpoint[1]:
+                add(ReplayIssueCode.TRAJECTORY_MISMATCH, "Hybrid segment lacks eligible Hold coverage", index)
+                break
+            end = endpoint[0]
+            if start is None:
+                start = end - count
+            suffix = range(start + covered, end)
+            if start != end - count or not claimed.isdisjoint(suffix):
+                add(ReplayIssueCode.TRAJECTORY_MISMATCH, "Hybrid segment reuses or shifts scored frames", index)
+                break
+            claimed.update(suffix)
+            covered = count
+
+
 def _validate_applied_outputs(
     applied: list[tuple[int, AppliedOutputPayload]],
     framed_frames: list[tuple[int, FramedPulseFramePayload]],
@@ -498,6 +701,7 @@ def _validate_applied_outputs(
     ordered: tuple[ControlTraceRecord, ...],
     safety_events: list[tuple[int, SafetyEventPayload]],
     add: IssueAdder,
+    eligible_frames: set[int] | None,
 ) -> None:
     previous_end: int | None = None
     terminal_partials: list[int] = []
@@ -517,7 +721,7 @@ def _validate_applied_outputs(
                 add(ReplayIssueCode.INVALID_PARTIAL_OUTPUT, "partial output must omit realized combustion load", index)
             if not _replacement_partial(index, payload, ordered):
                 terminal_partials.append(index)
-    _reconcile_framed_applied_outputs(applied, framed_frames, add)
+    _reconcile_framed_applied_outputs(applied, framed_frames, add, eligible_frames)
     if len(terminal_partials) > 1:
         for index in terminal_partials[1:]:
             add(ReplayIssueCode.INVALID_PARTIAL_OUTPUT, "only one terminal remainder is allowed", index)
@@ -600,6 +804,7 @@ def _reconcile_framed_applied_outputs(
     applied: list[tuple[int, AppliedOutputPayload]],
     framed_frames: list[tuple[int, FramedPulseFramePayload]],
     add: IssueAdder,
+    eligible_frames: set[int] | None,
 ) -> None:
     for frame_index, frame in framed_frames:
         cursor_ms = frame.frame_start_ms
@@ -629,6 +834,8 @@ def _reconcile_framed_applied_outputs(
             if cursor_ms == frame.frame_end_ms:
                 break
         if incomplete:
+            if eligible_frames is not None and frame_index in eligible_frames:
+                add(ReplayIssueCode.OBSERVATION_MISMATCH, "eligible Hybrid frame has partial delivery", frame_index)
             continue
         if cursor_ms != frame.frame_end_ms:
             add(

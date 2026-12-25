@@ -161,6 +161,25 @@ def test_stop_corpus_fit_gate_follows_identification_not_online_adaptation(
     assert result is None
 
 
+@pytest.mark.parametrize("durable", [True, False])
+def test_hybrid_fits_automatically_only_after_durable_stop(hold_cycle, durable):
+    events = []
+    runner = _CorpusFitRunner(events)
+    hold = hold_cycle(runner, controller="adaptive_hybrid")
+    worker = _PersistenceBarrier(events, durable=durable)
+    hold.ctx.model_persistence = worker
+    hold.ctx.trajectory_repository = object()
+    hold.setup()
+    hold.teardown(225.0, acquired_at_s=None)
+
+    assert runner.fit_requests == ([CandidateOrigin.PASSIVE_ONLINE] if durable else [])
+    if durable:
+        assert events.index("barrier") < events.index("schedule")
+    else:
+        assert runner.fit_failures[0][0] is CandidateOrigin.PASSIVE_ONLINE
+    assert not worker.checkpoints
+
+
 def test_stop_finalizes_and_barriers_before_submit_then_closes_without_adoption(
     hold_cycle,
 ) -> None:

@@ -368,6 +368,30 @@ def test_reset_at_frame_boundary_keeps_prior_credit_with_prior_identity() -> Non
     assert boundary_reset.frame.delivered_on_s == 0.0
 
 
+@pytest.mark.parametrize("temperature", [float("nan"), float("inf"), -float("inf")])
+@pytest.mark.parametrize("reset", [False, True])
+def test_nonfinite_samples_preserve_feedback_but_never_train(temperature: float, reset: bool) -> None:
+    runtime, controller = _runtime()
+    _latch_controller_frame(runtime, controller)
+    runtime.advance(6.0, False, sample=_sample())
+    sample = _sample(temperature=temperature)
+    if reset:
+        result = runtime.reset(
+            PulseResetReason.SAFETY,
+            10.0,
+            InhibitReason.SAFETY,
+            actual_auger_on=False,
+            sample=sample,
+            terminal_feedback=True,
+        )
+    else:
+        result = runtime.advance(20.0, False, sample=sample)
+    (completion,) = result.completions
+    assert completion.observation is None and completion.missing_observation_reason == "missing-temperature"
+    assert completion.applied is not None and completion.frame.delivered_on_s == 6
+    assert completion.frame.complete is not reset
+
+
 @pytest.mark.parametrize("terminal_feedback", [False, True])
 def test_reset_returns_interrupted_observation_with_optional_terminal_feedback(terminal_feedback: bool) -> None:
     runtime, controller = _runtime()

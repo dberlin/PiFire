@@ -10,7 +10,10 @@ import pytest
 from common.control_trace import (
     TRACE_SCHEMA_VERSION,
     ActuationMode,
+    AdaptiveHybridUpdatePayload,
     AllocationPayload,
+    AmbientSource,
+    AmbientUncertainty,
     AppliedOutputPayload,
     ControllerType,
     ControlTraceRecord,
@@ -18,6 +21,7 @@ from common.control_trace import (
     InhibitReason,
     ModelEventPayload,
     ModelEventType,
+    ModelObservationPayload,
     MpcFailureState,
     MpcUpdatePayload,
     PidSpUpdatePayload,
@@ -29,6 +33,12 @@ from common.control_trace import (
     SessionPayload,
     TraceEventKind,
     TraceSetting,
+    TrajectorySegmentTracePayload,
+)
+from common.learning_trajectory import (
+    TRAJECTORY_OBSERVATION_SCHEMA_VERSION,
+    TRAJECTORY_SEGMENT_SCHEMA_VERSION,
+    canonical_trajectory_digest,
 )
 from controller.applied_output import OutputSource
 from controller.control_trace_replay import ReplayIssueCode, TraceSelectionError, replay_session, validate_records
@@ -278,6 +288,252 @@ def _mpc_framed_records():
             replace(_applied(), interval_end_ms=22_000),
         ),
     ]
+
+
+def _hybrid_records():
+    controller = ControllerType.ADAPTIVE_HYBRID
+    header = replace(
+        _mpc_session(),
+        controller=controller,
+        temperature_unit="C",
+        ambient_temperature=20.0,
+        model_revision=4,
+        model_provenance="restored",
+        model_digest="b" * 64,
+        role_generation=2,
+        fan_authority=False,
+    )
+    allocation = replace(
+        _allocation(),
+        requested_fan_duty=None,
+        fan_enabled=False,
+        mpc_has_fan_authority=False,
+        fan_min_pct=0.0,
+        fan_max_pct=0.0,
+    )
+    update = AdaptiveHybridUpdatePayload(
+        monotonic_ms=2_000,
+        wall_ms=2_000,
+        result_revision=1,
+        result_age_ms=0,
+        control_period_seconds=2.0,
+        setpoint=225.0,
+        measured_temperature=180.0,
+        requested_auger_duty=allocation.requested_auger_duty,
+        requested_fan_duty=None,
+        actuation_mode=ActuationMode.FRAMED_PULSE,
+        output_source=OutputSource.CONTROLLER,
+        inhibit_reason=InhibitReason.NONE,
+    )
+    frame = replace(_mpc_framed_records()[3].payload, requested_fan_duty=None, applied_fan_duty=100.0)
+    applied = replace(_applied(), interval_end_ms=22_000, actual_fan_duty=100.0, realized_combustion_load=0.5 / 0.9)
+    observation = ModelObservationPayload(
+        frame_start_ms=2_000,
+        frame_end_ms=22_000,
+        wall_start_ms=2_000,
+        wall_end_ms=22_000,
+        temp_c=185.0,
+        setpoint_c=225.0,
+        ambient_c=20.0,
+        observation_sequence=1,
+        probe_valid=True,
+        probe_source="chamber",
+        ambient_source=AmbientSource.CONFIGURED,
+        ambient_uncertainty=AmbientUncertainty.UNMEASURED,
+        baseline_combustion_load=0.5,
+        calibration_probe_load=0.0,
+        requested_combustion_load=0.5,
+        allocated_combustion_load=0.5,
+        realized_combustion_load=0.5 / 0.9,
+        requested_auger_duty=allocation.requested_auger_duty,
+        scheduled_on_seconds=10.0,
+        delivered_on_seconds=10.0,
+        realized_auger_duty=0.5,
+        allocator_revision=ALLOCATOR_REVISION,
+        allocation_clamp_reasons=(),
+        calibration_stage=None,
+        calibration_fit=False,
+        result_revision=1,
+        eligible=True,
+        rejection_reasons=(),
+        input_variance=0.0,
+        input_levels=0,
+        effective_updates=0,
+        role_generation=2,
+        model_digest="b" * 64,
+        combined_allocation=allocation,
+        actual_fan_duty=1.0,
+        output_source=OutputSource.CONTROLLER,
+        lid_open=False,
+        safety_inhibited=False,
+        manual_override=False,
+        stale=False,
+        skipped=False,
+        reset=False,
+        continuous=True,
+    )
+    return [
+        _record(0, controller, TraceEventKind.SESSION, header),
+        _record(2_000, controller, TraceEventKind.CONTROL_UPDATE, update),
+        _record(2_000, controller, TraceEventKind.ALLOCATION, allocation),
+        _record(22_000, controller, TraceEventKind.ACTUATION_FRAME, frame),
+        _record(22_000, controller, TraceEventKind.APPLIED_OUTPUT, applied),
+        _record(22_000, controller, TraceEventKind.MODEL_OBSERVATION, observation),
+    ]
+
+
+def test_hybrid_replay_joins_exact_delivery_and_restored_authority():
+    records = _hybrid_records()
+    assert validate_records(records).valid
+    observation = records[-1]
+    for change in (
+        {"role_generation": 3},
+        {"model_digest": "c" * 64},
+        {"frame_start_ms": 2_001, "frame_end_ms": 22_001},
+        {"wall_end_ms": 22_001},
+        {"scheduled_on_seconds": 11.0},
+        {"realized_combustion_load": 0.5},
+        {"actual_fan_duty": 0.7},
+        {"allocator_revision": ALLOCATOR_REVISION + 1},
+    ):
+        altered = observation.model_copy(update={"payload": replace(observation.payload, **change)})
+        assert not validate_records([*records[:-1], altered]).valid, change
+    assert not validate_records([*records, observation]).valid
+    assert not validate_records([*records[:3], *records[4:]]).valid
+    assert not validate_records([*records[:2], observation, *records[2:-1]]).valid
+    output = records[4]
+    partial = replace(output.payload, sample_complete=False, realized_combustion_load=None)
+    records[4] = output.model_copy(update={"payload": partial})
+    assert not validate_records(records).valid
+
+
+def test_hybrid_cold_replay_accepts_only_the_cold_profile_identity():
+    from controller.model_learning.hybrid_fitting import hybrid_model_digest
+
+    records = _hybrid_records()
+    header = replace(
+        records[0].payload, role_generation=None, model_digest=None, model_revision=None, model_provenance=None
+    )
+    records[0] = records[0].model_copy(update={"payload": header})
+    assert validate_records(records[:-1]).valid
+    assert not validate_records(records).valid
+    observation = replace(records[-1].payload, role_generation=0, model_digest=hybrid_model_digest(None))
+    records[-1] = records[-1].model_copy(update={"payload": observation})
+    assert validate_records(records).valid
+    wrong_digest = replace(observation, model_digest="a" * 64)
+    records[-1] = records[-1].model_copy(update={"payload": wrong_digest})
+    assert not validate_records(records).valid
+
+
+def _hybrid_segment(scored=1, *, pre_roll=0, segment_id="segment", end_ms=22_000, finalized=False):
+    payload = TrajectorySegmentTracePayload(
+        segment_id=segment_id,
+        trajectory_session_id="trajectory",
+        trace_session_ids=(_SESSION_ID,),
+        cook_id="cook-1",
+        segment_schema_version=TRAJECTORY_SEGMENT_SCHEMA_VERSION,
+        observation_schema_version=TRAJECTORY_OBSERVATION_SCHEMA_VERSION,
+        state="finalized" if finalized else "open",
+        source_trace_digest="a" * 64,
+        content_digest=canonical_trajectory_digest(
+            {"id": segment_id, "pre_roll": pre_roll, "scored": scored, "finalized": finalized}
+        ),
+        fit_partition_digest="b" * 64,
+        source_row_digest="c" * 64,
+        pre_roll_frame_count=pre_roll,
+        scored_hold_frame_count=scored,
+        terminal_break_reason="stop" if finalized else None,
+    )
+    return _record(end_ms, ControllerType.ADAPTIVE_HYBRID, TraceEventKind.TRAJECTORY_SEGMENT, payload)
+
+
+def _hybrid_two_frames(*, gap_ms=0):
+    records = _hybrid_records()
+    frame, applied, observation = records[-3:]
+    bounds = {
+        "frame_start_ms": 22_000 + gap_ms,
+        "frame_end_ms": 42_000 + gap_ms,
+        "wall_start_ms": 22_000,
+        "wall_end_ms": 42_000,
+    }
+    return [
+        *records,
+        _record(42_000, frame.controller, frame.event_kind, replace(frame.payload, **bounds)),
+        _record(
+            42_000,
+            applied.controller,
+            applied.event_kind,
+            replace(applied.payload, interval_start_ms=22_000 + gap_ms, interval_end_ms=42_000 + gap_ms),
+        ),
+        _record(
+            42_000,
+            observation.controller,
+            observation.event_kind,
+            replace(observation.payload, **bounds, observation_sequence=2),
+        ),
+    ]
+
+
+def test_hybrid_replay_counts_only_distinct_scored_prefixes_independent_of_receipt_order():
+    records = _hybrid_two_frames()
+    pre_roll = _hybrid_segment(0, pre_roll=6, end_ms=2_000)
+    first = _hybrid_segment(1, pre_roll=6)
+    second = _hybrid_segment(2, pre_roll=6, end_ms=42_000)
+    closed = _hybrid_segment(2, pre_roll=6, end_ms=42_000, finalized=True)
+    report = validate_records([records[0], closed, pre_roll, *records[1:], second, first, first, closed])
+    assert report.valid, report.issues
+    assert validate_records([records[0], pre_roll]).valid
+    rollover = _hybrid_segment(1, pre_roll=7, segment_id="next", end_ms=42_000)
+    assert validate_records([*records, first, rollover]).valid
+
+
+def test_hybrid_replay_requires_unambiguous_contiguous_eligible_segment_coverage():
+    records = _hybrid_records()
+    claim = _hybrid_segment()
+    rejected = replace(records[-1].payload, eligible=False, model_digest=None, rejection_reasons=("role-mismatch",))
+    for invalid in (
+        [records[0], claim],
+        [*records[:-1], claim],
+        [*records[:-1], records[-1].model_copy(update={"payload": rejected}), claim],
+        [*records, _hybrid_segment(2)],
+        [*records, _hybrid_segment(end_ms=22_001)],
+        [*records, claim, _hybrid_segment(segment_id="other")],
+        [*_hybrid_two_frames(gap_ms=1), _hybrid_segment(2, end_ms=42_000)],
+        [*_hybrid_two_frames(), claim, _hybrid_segment(1, segment_id="other")],
+    ):
+        assert not validate_records(invalid).valid
+
+
+def test_hybrid_segment_joins_by_unique_wall_endpoint_but_counts_monotonic_frames():
+    records = _hybrid_two_frames()
+    for wall_end in (21_000, 22_000):
+        for index in (-3, -1):
+            payload = replace(records[index].payload, wall_start_ms=1_000, wall_end_ms=wall_end)
+            records[index] = records[index].model_copy(update={"payload": payload})
+        claim = _hybrid_segment(2, end_ms=wall_end)
+        report = validate_records([*records, claim])
+        if wall_end == 21_000:
+            assert report.valid, report.issues
+        else:
+            assert [issue.code for issue in report.issues] == [ReplayIssueCode.TRAJECTORY_MISMATCH]
+
+
+def test_hybrid_replay_rejects_conflicting_receipts_for_the_same_segment():
+    records = _hybrid_two_frames()
+    claim = _hybrid_segment()
+    for change in (
+        {"trajectory_session_id": "other"},
+        {"fit_partition_digest": "d" * 64},
+        {"source_row_digest": "d" * 64},
+        {"source_trace_digest": "d" * 64},
+        {"content_digest": "d" * 64},
+    ):
+        altered = claim.model_copy(update={"payload": replace(claim.payload, **change)})
+        assert not validate_records([*records, claim, altered]).valid, change
+    assert not validate_records([*records, claim, _hybrid_segment(1, end_ms=42_000)]).valid
+    assert not validate_records([*records, claim, _hybrid_segment(2, pre_roll=1, end_ms=42_000)]).valid
+    closed = _hybrid_segment(finalized=True)
+    assert not validate_records([*records, closed, _hybrid_segment(2, end_ms=42_000)]).valid
 
 
 def _pid_framed_records(controller=ControllerType.PID):

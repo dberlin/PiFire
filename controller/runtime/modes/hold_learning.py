@@ -44,6 +44,7 @@ from controller.applied_output import (
 )
 from controller.model_learning.calibration import CalibrationDecision
 from controller.model_learning.contracts import CandidateOrigin, FrameObservation
+from controller.model_learning.evaluation import causal_frame_eligible
 from controller.mpc_allocator import AllocationResult
 from controller.runtime.clock import Clock, RealClock
 from controller.runtime.control_trace_session import (
@@ -240,6 +241,8 @@ class _EvidencePersistence(Protocol):
 
 class _ModelStore(Protocol):
     def load(self, name: str) -> dict[str, object] | None: ...
+
+    def load_strict(self, name: str) -> dict[str, object] | None: ...
 
 
 class _LifecycleLogger(Protocol):
@@ -524,6 +527,7 @@ class HoldLearningRuntime:
     ) -> None:
         if controller_name is not None and controller_name != self._controller_name:
             self._controller_name = controller_name
+            self.set_seed_warmup_remaining(0)
             self._activation_state_identity = None
             self._activation_lifecycle_evidence_id = None
             self._last_checkpoint_snapshot = None
@@ -537,7 +541,16 @@ class HoldLearningRuntime:
         runner = self._runner
         if store is None or runner is None:
             return
-        snapshot = store.load(self._controller_name)
+        if self._controller_name == "adaptive_hybrid":
+            # A failed write may still be ahead of the durable incumbent in the staging cache.
+            try:
+                snapshot = store.load_strict(self._controller_name)
+            except ValueError:
+                self._restored_authority_blocked = True
+                self._logger.warning("Stored Adaptive Hybrid model is unreadable; starting fresh")
+                return
+        else:
+            snapshot = store.load(self._controller_name)
         if snapshot is None:
             return
         restore_token = secrets.token_hex(16)
@@ -554,7 +567,7 @@ class HoldLearningRuntime:
         else:
             self._restored_authority_blocked = True
             self._logger.warning(f"Stored {self._controller_name} model was rejected; starting fresh")
-            if trace is not None:
+            if trace is not None and self._controller_name != "adaptive_hybrid":
                 trace.record_model(
                     TraceModelContext(
                         event=ModelEventType.REJECT,
@@ -566,7 +579,8 @@ class HoldLearningRuntime:
                 )
             return
         self._logger.info(f"Submitted the stored {self._controller_name} model for restore")
-        if trace is not None:
+        # Hybrid records the verified outcome in its session, never a provisional model event.
+        if trace is not None and self._controller_name != "adaptive_hybrid":
             trace.record_model(
                 TraceModelContext(
                     event=ModelEventType.RESTORE,
@@ -718,6 +732,9 @@ class HoldLearningRuntime:
         settings: Mapping[str, JsonValue],
         controller_name: str,
     ) -> bool:
+        if controller_name == "adaptive_hybrid":
+            # Passive learning is intrinsic to this controller, not a tuning switch.
+            return True
         controller = settings["controller"]
         if not isinstance(controller, Mapping):
             raise TypeError("controller settings are not a mapping")
@@ -788,7 +805,7 @@ class HoldLearningRuntime:
             self._logger.error(f"Model fit failure recording failed at cook end: {error}")
             return False
         runner = self._runner
-        if self._controller_name != "pid_sp" or not enabled or runner is None:
+        if self._controller_name not in {"pid_sp", "adaptive_hybrid"} or not enabled or runner is None:
             return False
         try:
             recorded = bool(
@@ -801,7 +818,7 @@ class HoldLearningRuntime:
                 self._stop_fit_submitted = True
             return recorded
         except Exception as error:
-            self._logger.error(f"PID-SP fit failure recording failed at cook end: {error}")
+            self._logger.error(f"{self._controller_name} fit failure recording failed at cook end: {error}")
             return False
 
     def barrier_for_teardown(self, *, generation: int) -> bool:
@@ -951,6 +968,22 @@ class HoldLearningRuntime:
 
         if runner is None:
             return
+        if self._controller_name == "pid":
+            # Direct PID has no allocator or model outcome to reconcile. Its
+            # completed, trace-bound physical frames still inform both models.
+            self._deliver_feedback_without_observation(feedback)
+            trajectory = self._learning_trajectory
+            if (
+                trajectory is not None
+                and self._trace_identity is not None
+                and observation.result_revision > 0
+                and causal_frame_eligible(observation, 0)
+            ):
+                try:
+                    trajectory.observe_hold_frame(observation)
+                except Exception as error:
+                    self._logger.warning(f"PID trajectory observation failed: {error}")
+            return
         submission = (
             runner.complete_frame(feedback, observation) if feedback is not None else runner.observe_frame(observation)
         )
@@ -998,7 +1031,7 @@ class HoldLearningRuntime:
         if trace is not None:
             trace.clear_model_authority()
         self._logger.warning(f"Stored {self._controller_name} model was rejected; starting fresh")
-        if trace is not None:
+        if trace is not None and self._controller_name != "adaptive_hybrid":
             trace.record_model(
                 TraceModelContext(
                     event=ModelEventType.REJECT,
@@ -1062,7 +1095,7 @@ class HoldLearningRuntime:
                 continue
 
             trajectory = self._learning_trajectory
-            if trajectory is not None:
+            if trajectory is not None and (parsed.eligible or self._controller_name != "adaptive_hybrid"):
                 try:
                     trajectory.observe_hold_frame(delivered)
                 except Exception as error:

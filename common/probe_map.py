@@ -1,7 +1,7 @@
 """In-cook probe edits must preserve the complete source of the pit temperature."""
 
 
-def _pit_inputs(probe_map):
+def pit_inputs(probe_map):
     probes = probe_map["probe_info"]
     devices = probe_map["probe_devices"]
     by_label = {p["label"]: p for p in probes}
@@ -42,12 +42,12 @@ def _pit_inputs(probe_map):
 
 def protected_device_names(probe_map):
     """Only isolate a failed reader when it is known not to supply the pit."""
-    inputs = _pit_inputs(probe_map)
+    inputs = pit_inputs(probe_map)
     devices = inputs[1] if inputs is not None else probe_map["probe_devices"]
     return {device["device"] for device in devices}
 
 
 def active_map_compatible(live_map, new_map):
     """Allow food edits, including on shared hardware, without changing the pit input."""
-    current = _pit_inputs(live_map)
-    return current is not None and current == _pit_inputs(new_map)
+    current = pit_inputs(live_map)
+    return current is not None and current == pit_inputs(new_map)

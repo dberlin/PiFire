@@ -17,6 +17,7 @@ from pydantic import ConfigDict, Field, StringConstraints, field_validator, mode
 from pydantic.dataclasses import dataclass
 
 _FRAME_MILLISECONDS = 20_000
+TRAJECTORY_SEGMENT_SCHEMA_VERSION = 1
 TRAJECTORY_OBSERVATION_SCHEMA_VERSION = 4
 _MAX_METADATA_BYTES = 65_536
 _MAX_CORPUS_SLICES = 256
@@ -310,6 +311,7 @@ class LearningTrajectoryFrame:
     boundary_reason: TrajectoryBreakReason | None
     calibration_origin: bool = False
     role_generation: NonNegativeInt | None = None
+    independent_readback: bool = False
 
     @model_validator(mode="after")
     def validate_frame(self) -> LearningTrajectoryFrame:
@@ -444,6 +446,8 @@ def _frame_json(frame: LearningTrajectoryFrame) -> dict[str, JsonValue]:
         payload["calibration_origin"] = True
     if frame.role_generation is not None:
         payload["role_generation"] = frame.role_generation
+    if frame.independent_readback:
+        payload["independent_readback"] = True
     return payload
 
 
@@ -478,6 +482,35 @@ def _validate_frame_tuple_chronology(
         represented_boundary = previous.partial and previous.boundary_reason is not None
         if (monotonic_gap or wall_gap) and not (allow_boundary_gap and represented_boundary):
             raise ValueError(f"{label} frames must be contiguous")
+
+
+def trajectory_fit_partition_digest(
+    *,
+    cadence_digest: str,
+    model_structure_digest: str,
+    held_physics_digest: str,
+    delay_input_mapping_digest: str,
+    actuation_mapping_digest: str,
+    scored_fan_regime_digest: str,
+    ambient_semantics_digest: str,
+    segment_schema_version: int,
+    observation_schema_version: int,
+) -> str:
+    """Bind restore to the very same physics as a finalized corpus, before its first frame."""
+    return canonical_trajectory_digest(
+        {
+            "segment_schema_version": segment_schema_version,
+            "observation_schema_version": observation_schema_version,
+            "temperature_unit": "celsius",
+            "cadence_digest": cadence_digest,
+            "model_structure_digest": model_structure_digest,
+            "held_physics_digest": held_physics_digest,
+            "delay_input_mapping_digest": delay_input_mapping_digest,
+            "actuation_mapping_digest": actuation_mapping_digest,
+            "scored_fan_regime_digest": scored_fan_regime_digest,
+            "ambient_semantics_digest": ambient_semantics_digest,
+        }
+    )
 
 
 @dataclass(frozen=True, slots=True, config=_DATACLASS_CONFIG)
@@ -545,6 +578,8 @@ class LearningTrajectorySegment:
         if historical_wall_mapping:
             for frame in (*self.pre_roll_frames, *self.scored_hold_frames):
                 validate_historical_frame_wall_mapping(frame)
+                if frame.independent_readback:
+                    raise ValueError("historical observations cannot attest independent readback")
         _validate_frame_tuple_chronology(
             self.pre_roll_frames,
             label="pre-roll",
@@ -642,19 +677,18 @@ class LearningTrajectorySegment:
         if self.state != "open" and self.terminal_break_reason is None:
             raise ValueError("closed trajectory segment requires a terminal break reason")
 
-        partition_payload: dict[str, JsonValue] = {
-            "segment_schema_version": self.schema_version,
-            "observation_schema_version": self.observation_schema_version,
-            "temperature_unit": "celsius",
-            "cadence_digest": self.cadence_digest,
-            "model_structure_digest": self.model_structure_digest,
-            "held_physics_digest": self.held_physics_digest,
-            "delay_input_mapping_digest": self.delay_input_mapping_digest,
-            "actuation_mapping_digest": self.actuation_mapping_digest,
-            "scored_fan_regime_digest": self.scored_fan_regime_digest,
-            "ambient_semantics_digest": self.ambient_semantics_digest,
-        }
-        object.__setattr__(self, "fit_partition_digest", canonical_trajectory_digest(partition_payload))
+        partition = trajectory_fit_partition_digest(
+            segment_schema_version=self.schema_version,
+            observation_schema_version=self.observation_schema_version,
+            cadence_digest=self.cadence_digest,
+            model_structure_digest=self.model_structure_digest,
+            held_physics_digest=self.held_physics_digest,
+            delay_input_mapping_digest=self.delay_input_mapping_digest,
+            actuation_mapping_digest=self.actuation_mapping_digest,
+            scored_fan_regime_digest=self.scored_fan_regime_digest,
+            ambient_semantics_digest=self.ambient_semantics_digest,
+        )
+        object.__setattr__(self, "fit_partition_digest", partition)
         content_payload: dict[str, object] = {
             "schema_version": self.schema_version,
             "observation_schema_version": self.observation_schema_version,

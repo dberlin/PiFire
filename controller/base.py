@@ -271,7 +271,7 @@ class ControllerBase:
         """Receive the completed result carrying the calibration projection."""
         del result
 
-    def get_model_snapshot(self):
+    def get_model_snapshot(self) -> dict[str, object] | None:
         """A JSON-encodable record of learned plant parameters, or None.
 
         Must carry an integer `revision` that increases whenever the model
@@ -279,7 +279,7 @@ class ControllerBase:
         """
         return
 
-    def restore_model(self, snapshot):
+    def restore_model(self, snapshot: object) -> bool:
         """Adopt a persisted snapshot. True when it was adopted.
 
         The store validates that a snapshot is a bounded, JSON-safe record; the

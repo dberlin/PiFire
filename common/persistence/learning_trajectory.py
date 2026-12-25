@@ -220,6 +220,8 @@ def _frame_payload(frame: LearningTrajectoryFrame) -> dict[str, object]:
         payload["calibration_origin"] = True
     if frame.role_generation is not None:
         payload["role_generation"] = frame.role_generation
+    if frame.independent_readback:
+        payload["independent_readback"] = True
     return payload
 
 

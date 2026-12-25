@@ -49,6 +49,7 @@ from controller.learning_report import controller_learning_report
 from controller.model_learning.contracts import CandidateOrigin, FrameObservation
 from controller.mpc import Controller
 from controller.mpc_allocator import allocate
+from controller.runtime.actuation_delivery import ActuationDeliveryJournal, DeliveredGrillPlatform
 from controller.runtime.clock import ManualClock
 from controller.runtime.control_trace_recorder import ControlTraceRecorder
 from controller.runtime.control_trace_session import (
@@ -544,16 +545,21 @@ def test_pid_family_hold_records_completed_framed_pulse(hold_cycle, monkeypatch,
     assert (replay := validate_records(recorder.records)).valid, [(issue.code, issue.detail) for issue in replay.issues]
 
 
-def test_real_adaptive_hybrid_hold_replays_delivery_without_learning_evidence(hold_cycle, monkeypatch, request):
+def test_real_adaptive_hybrid_hold_replays_delivery_and_cold_model_observations(hold_cycle, monkeypatch, request, ds):
     import controller.runtime.runner as runner_module
 
     clock = ManualClock(wall_start=1_700_000_000.0, monotonic_start=100.0)
     recorder = _install_recorder(monkeypatch)
-    mode = hold_cycle(None, controller="adaptive_hybrid", clock=clock)
+    mode = hold_cycle(None, controller="adaptive_hybrid", clock=clock, dc_fan=True)
     monkeypatch.setattr(runner_module, "build_runner", build_runner)
+    mode.control["cook_id"] = "cook-adaptive-hybrid"
+    journal = ActuationDeliveryJournal(
+        monotonic_clock=lambda: round(clock.monotonic() * 1_000),
+        wall_clock=lambda: round(clock.wall_time() * 1_000),
+    )
+    mode.grill = DeliveredGrillPlatform(mode.grill, journal=journal, readback_authoritative=True)
     mode.setup()
     request.addfinalizer(lambda: mode.teardown(220.0, acquired_at_s=None))
-    mode.control["cook_id"] = "cook-adaptive-hybrid"
     assert isinstance(mode._runner, SyncControllerRunner)
     for _ in range(65):
         clock.advance(1.0)
@@ -566,14 +572,22 @@ def test_real_adaptive_hybrid_hold_replays_delivery_without_learning_evidence(ho
         TraceEventKind.ALLOCATION,
         TraceEventKind.ACTUATION_FRAME,
         TraceEventKind.APPLIED_OUTPUT,
+        TraceEventKind.MODEL_OBSERVATION,
     }
     assert all(record.controller is ControllerType.ADAPTIVE_HYBRID for record in records)
     header = records[0].payload
     assert isinstance(header, SessionPayload)
     assert header.model_revision is None and header.model_provenance is None
-    assert controller_learning_report(header.controller.value) is None
+    report = controller_learning_report(header.controller.value)
+    assert report is not None and report.controller == "adaptive_hybrid"
     frames = [record.payload for record in records if isinstance(record.payload, FramedPulseFramePayload)]
+    observations = [record.payload for record in records if isinstance(record.payload, ModelObservationPayload)]
     assert len(frames) >= 2
+    for frame, observation in zip(frames, observations, strict=True):
+        assert observation.eligible and observation.role_generation == 0, observation.rejection_reasons
+        assert observation.model_digest is not None
+        assert observation.result_revision == frame.result_revision
+        assert observation.realized_auger_duty == pytest.approx(frame.delivered_on_seconds / frame.frame_seconds)
     assert all(
         not frame.skipped
         and frame.reset_reason is None

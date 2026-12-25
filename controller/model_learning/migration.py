@@ -40,11 +40,15 @@ from common.persistence.model_evidence import (
     _activation_state_row,
     _model_evidence_connection,
 )
-from controller.model_learning.activation import GreyControlPairDescriptor
+from controller.model_learning.activation import GreyControlPairDescriptor, _record_from_persisted_state
 from controller.model_learning.contracts import (
     ActivationPolicy,
     CandidateOrigin,
     activation_policy_for_origin,
+)
+from controller.model_learning.installation_identity import (
+    InstallationIdentityUnavailable,
+    installation_identity_digest,
 )
 from controller.mpc_model import MODEL_SCHEMA
 
@@ -582,6 +586,86 @@ def commit_restore_revalidation_authority(
             )
 
 
+def is_unlearned_mpc_incumbent(owned) -> bool:
+    """Recognize a configured, not promoted, pair in an already validated v7 checkpoint."""
+    pair = owned["active_pair"]
+    identities = owned["identities"]
+    return (
+        pair is not None
+        and owned["revision"] > 0
+        and pair["candidate_generation"] == pair["role_generation"] == identities["active_generation"] == 0
+        and identities["active_digest"] == pair["model_digest"]
+        and identities["rollback_digest"] is None
+        and owned["identification"]["status"] == "unidentified"
+        and owned["active"]["metadata"] == {"rmse": None, "samples": 0, "band_c": [0.0, 0.0], "nfev": None}
+        and owned["origin"] is None
+        and owned["policy"] is None
+        and owned["activation"] == {"phase": "aborted", "pending_persistence": False, "pending_swap": False}
+    )
+
+
+def _passive_activation_checkpoint(
+    snapshot,
+    state: ModelActivationState,
+    challenger: ModelChallengerState,
+    selected,
+):
+    """Keep the checkpoint only when the independent active and fit authorities agree."""
+    from controller.mpc_snapshot import migrate_grey_learning_snapshot
+
+    if (
+        not isinstance(snapshot, dict)
+        or snapshot.get("version") != MODEL_SCHEMA
+        or state.phase not in ("active", "aborted")
+        or challenger.origin is not CandidateOrigin.PASSIVE_ONLINE
+        or challenger.phase not in ("built", "evaluating", "qualified")
+    ):
+        return None
+    try:
+        owned = migrate_grey_learning_snapshot(snapshot)
+        record, _ = _record_from_persisted_state(state)
+        installation = installation_identity_digest()
+    except InstallationIdentityUnavailable, KeyError, TypeError, ValueError:
+        return None
+
+    incumbent = challenger.incumbent
+    authority = owned["challenger_authority"]
+    identities = owned["identities"]
+    if (
+        authority is None
+        or authority["challenger_id"] != challenger.challenger_id
+        or authority["revision"] > challenger.revision
+        or owned["installation_identity_digest"] != installation
+        or owned["activation"] != selected["activation"]
+        or owned["active"]["parameters"] != selected["active"]["parameters"]
+        or owned["active_pair"] != incumbent.to_dict()
+        or state.active_pair != incumbent
+        or state.role_generation != incumbent.role_generation
+        or state.candidate_digest != record.candidate.model_digest
+        or state.candidate_generation != record.candidate.candidate_generation
+        or state.controller_configuration_digest != record.candidate.ownership_digest
+        or identities["active_digest"] != incumbent.model_digest
+        or identities["active_generation"] != incumbent.role_generation
+        or identities["rollback_digest"] is not None
+        and (
+            identities["rollback_digest"] != record.rollback.model_digest
+            or identities["rollback_generation"] != record.rollback.role_generation
+        )
+        or owned["origin"] != state.origin
+        or owned["policy"] != state.policy
+        or owned["evidence"]["confidence_decision_id"] != state.evidence_decision_id
+        and (
+            challenger.last_decision_id is None
+            or owned["evidence"]["confidence_decision_id"] != challenger.last_decision_id
+        )
+        or challenger.fit_preparation.get("fit_corpus_digest") != challenger.fit_corpus.corpus_digest
+        or challenger.candidate.role_generation != incumbent.role_generation + 1
+        or challenger.candidate.candidate_generation != incumbent.role_generation + 1
+    ):
+        return None
+    return owned
+
+
 def migrate_mpc_learning_authority(
     *,
     defaults,
@@ -798,13 +882,18 @@ def migrate_mpc_learning_authority(
                 imported = None
             if imported is not None:
                 selected["challenger_authority"] = {
-                    "challenger_id": durable_challenger.challenger_id,
-                    "revision": durable_challenger.revision,
+                    "challenger_id": imported.challenger_id,
+                    "revision": imported.revision,
                 }
+
+        if source == "active" and state is not None and durable_challenger is not None:
+            checkpoint = _passive_activation_checkpoint(controller_snapshot, state, durable_challenger, selected)
+            if checkpoint is not None:
+                selected = checkpoint
 
         authority_reference = selected.get("challenger_authority")
         reference_revision = authority_reference.get("revision") if isinstance(authority_reference, dict) else None
-        compatible_reference = (
+        if (
             isinstance(authority_reference, dict)
             and durable_challenger is not None
             and authority_reference.get("challenger_id") == durable_challenger.challenger_id
@@ -812,8 +901,10 @@ def migrate_mpc_learning_authority(
             and not isinstance(reference_revision, bool)
             and 0 <= reference_revision <= durable_challenger.revision
             and durable_challenger.phase != "retired"
-        )
-        if compatible_reference:
+            and selected["active_pair"] == durable_challenger.incumbent.to_dict()
+            and selected["identities"]["active_digest"] == durable_challenger.incumbent.model_digest
+            and selected["identities"]["active_generation"] == durable_challenger.incumbent.role_generation
+        ):
             selected["challenger_authority"] = {
                 "challenger_id": durable_challenger.challenger_id,
                 "revision": durable_challenger.revision,

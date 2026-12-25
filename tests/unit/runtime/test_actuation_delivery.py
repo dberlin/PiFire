@@ -199,6 +199,23 @@ def _establish_all_channels(
     delivered.set_duty_cycle(0.0)
 
 
+def test_submillisecond_readback_after_poll_uses_the_scheduler_clock(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from controller.runtime import actuation_delivery
+    from controller.runtime.logic.pulse import PulseScheduler
+
+    monkeypatch.setattr(actuation_delivery, "time", SimpleNamespace(monotonic=lambda: 100.0008))
+    scheduler = PulseScheduler()
+    scheduler.advance(0.25, 100.0006, False)
+    scheduler.observe_delivery_edge(actuation_delivery._monotonic_ms(), True)
+    scheduler.advance(0.25, 100.077, True)
+    scheduler.observe_delivery_edge(104_001, False)
+    (frame,) = scheduler.advance(0.25, 120.01, False).completed_frames
+    assert frame.observed_transition_count == 2
+    assert frame.delivered_on_s == 4.0
+
+
 def test_exact_auger_edges_and_piecewise_integral() -> None:
     delivered, raw, clock = _platform()
 

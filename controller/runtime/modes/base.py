@@ -346,6 +346,23 @@ class ControlMode:
     def _trajectory_clock_pair(self):
         return round(self.ctx.clock.monotonic() * 1_000), int(self.ctx.clock.wall_time() * 1_000)
 
+    def _emit_probe_temperature(self, sensor_data, ptemp):
+        # Publication can lag acquisition by a hardware read and a store write.
+        # A missing acquisition stamp cannot establish frame-end freshness.
+        stamp = self.probe_complex.last_clock_stamp
+        if stamp is not None:
+            self._emit_trajectory_temperature(
+                sensor_data, ptemp, round(stamp.observed_monotonic_s * 1_000), int(stamp.observed_wall_s * 1_000)
+            )
+
+    @staticmethod
+    def _trajectory_ambient_c(configs):
+        grey = configs.get("mpc", {}) if isinstance(configs, dict) else None
+        ambient = grey.get("T_amb", 20.0) if isinstance(grey, dict) else None
+        if type(ambient) not in (int, float) or not math.isfinite(ambient):
+            return None
+        return float(ambient)
+
     @staticmethod
     def _mode_value(mode):
         return mode.value if hasattr(mode, "value") else str(mode)
@@ -359,7 +376,33 @@ class ControlMode:
             controller_settings.get("selected", "unknown") if isinstance(controller_settings, dict) else "unknown"
         )
         controller_configs = controller_settings.get("config", {}) if isinstance(controller_settings, dict) else {}
-        selected_config = controller_configs.get(selected, {}) if isinstance(controller_configs, dict) else {}
+
+        from common.probe_map import pit_inputs
+        from controller.model_learning.hybrid_fitting import HYBRID_CONFIG_DIGEST
+        from controller.model_learning.installation_identity import (
+            InstallationIdentityUnavailable,
+            installation_identity_digest,
+        )
+        from controller.mpc_config import DEFAULT_MPC_CONFIG, MODEL_PARAMETER_KEYS
+
+        # The policy which requested a pellet pulse is provenance, not physics.
+        # All targets consume the same measured duty and normalized load, with
+        # one installation, probe, delivery mapping and ambient convention.
+        try:
+            installation = installation_identity_digest()
+        except InstallationIdentityUnavailable:
+            installation = None
+        probe_map = settings.get("probe_settings", {}).get("probe_map")
+        primary = pit_inputs(probe_map) if probe_map else None
+        ambient_c = self._trajectory_ambient_c(controller_configs)
+        grey = controller_configs.get("mpc", {}) if ambient_c is not None else {}
+        physical = installation is not None and primary is not None and ambient_c is not None
+        physics = {
+            "installation": installation,
+            "primary": primary,
+            "hybrid": HYBRID_CONFIG_DIGEST,
+            "grey": {key: grey.get(key, DEFAULT_MPC_CONFIG[key]) for key in MODEL_PARAMETER_KEYS},
+        }
         units = globals_settings.get("units", "F") if isinstance(globals_settings, dict) else "F"
         cycle_data = settings.get("cycle_data", {})
         auger_duty_ceiling = cycle_data.get("u_max", 0.9) if isinstance(cycle_data, dict) else 0.9
@@ -403,11 +446,15 @@ class ControlMode:
             configuration_provenance={
                 "settings_digest": settings_digest,
                 "controller": str(selected),
+                "physical_evidence_version": 1 if physical else None,
+                "configured_ambient_c": ambient_c,
             },
             cadence_digest=self._trajectory_digest({"frame_ms": 20_000, "sample_sleep_ms": 50}),
-            model_structure_digest=self._trajectory_digest({"controller": selected, "structure": selected_config}),
-            held_physics_digest=self._trajectory_digest(selected_config),
-            delay_input_mapping_digest=self._trajectory_digest({"input": "normalized-combustion-load", "version": 1}),
+            model_structure_digest=self._trajectory_digest({"physical_hold": 1, "structure": physics}),
+            held_physics_digest=self._trajectory_digest(physics),
+            delay_input_mapping_digest=self._trajectory_digest(
+                {"inputs": ["realized-auger-duty", "normalized-combustion-load"], "version": 1}
+            ),
             actuation_mapping_digest=self._trajectory_digest(
                 {
                     "cycle_data": settings.get("cycle_data", {}),
@@ -425,7 +472,7 @@ class ControlMode:
             ambient_semantics_digest=self._trajectory_digest(
                 {
                     "source": "configured",
-                    "T_amb": (selected_config.get("T_amb", 20.0) if isinstance(selected_config, dict) else 20.0),
+                    "T_amb": ambient_c,
                 }
             ),
             source_trace_digest=self._trajectory_digest(
@@ -464,10 +511,10 @@ class ControlMode:
         globals_settings = settings.get("globals", {})
         units = str(globals_settings.get("units", "F")) if isinstance(globals_settings, dict) else "F"
         controller_settings = settings.get("controller", {})
-        selected = controller_settings.get("selected") if isinstance(controller_settings, dict) else None
         configs = controller_settings.get("config", {}) if isinstance(controller_settings, dict) else {}
-        selected_config = configs.get(selected, {}) if isinstance(configs, dict) else {}
-        ambient_c = float(selected_config.get("T_amb", 20.0)) if isinstance(selected_config, dict) else 20.0
+        ambient_c = self._trajectory_ambient_c(configs)
+        if ambient_c is None:
+            return
         ambient = ambient_c * 9.0 / 5.0 + 32.0 if units == "F" else ambient_c
         primary = sensor_data.get("primary", {}) if isinstance(sensor_data, dict) else {}
         probe_source = next(iter(primary), None) if isinstance(primary, dict) else None
@@ -931,7 +978,11 @@ class ControlMode:
             reason = None
             if previous_globals.get("units") != current_globals.get("units"):
                 reason = TrajectoryBreakReason.UNITS_CHANGED
-            elif previous_selected != current_selected or previous_selected_config != current_selected_config:
+            elif (
+                previous_selected != current_selected
+                or previous_selected_config != current_selected_config
+                or previous_configs.get("mpc") != current_configs.get("mpc")
+            ):
                 reason = TrajectoryBreakReason.STRUCTURE_CHANGED
             elif previous_ambient != current_ambient:
                 reason = TrajectoryBreakReason.AMBIENT_SEMANTICS_CHANGED
@@ -1373,13 +1424,7 @@ class ControlMode:
         if self._admit_clock() is None:
             return ()
         preflight_ptemp = next(iter(preflight_data["primary"].values()), None)
-        preflight_monotonic_ms, preflight_wall_ms = self._trajectory_clock_pair()
-        self._emit_trajectory_temperature(
-            preflight_data,
-            preflight_ptemp,
-            preflight_monotonic_ms,
-            preflight_wall_ms,
-        )
+        self._emit_probe_temperature(preflight_data, preflight_ptemp)
         self._last_valid_ptemp = preflight_ptemp if isinstance(preflight_ptemp, (int, float)) else None
         self._last_valid_ptemp_monotonic_s = (
             self._last_probe_monotonic_s if self._last_valid_ptemp is not None else None
@@ -1430,13 +1475,7 @@ class ControlMode:
         if self._admit_clock() is None:
             return ()
         ptemp = next(iter(sensor_data["primary"].values()))  # Primary Temperature or the Pit Temperature
-        sample_monotonic_ms, sample_wall_ms = self._trajectory_clock_pair()
-        self._emit_trajectory_temperature(
-            sensor_data,
-            ptemp,
-            sample_monotonic_ms,
-            sample_wall_ms,
-        )
+        self._emit_probe_temperature(sensor_data, ptemp)
 
         # ---- thermocouple health precedes mode-specific numeric safety ----
         if self._process_thermocouple_health(sensor_data):
@@ -1538,13 +1577,7 @@ class ControlMode:
             now = stamp.observed_monotonic_s
             self._account_auger_delivery(now, bool(current_output_status["auger"]))
             ptemp = next(iter(sensor_data["primary"].values()))  # Primary Temperature or the Pit Temperature
-            sample_monotonic_ms, sample_wall_ms = self._trajectory_clock_pair()
-            self._emit_trajectory_temperature(
-                sensor_data,
-                ptemp,
-                sample_monotonic_ms,
-                sample_wall_ms,
-            )
+            self._emit_probe_temperature(sensor_data, ptemp)
 
             in_data["probe_history"] = sensor_data
             in_data["primary_setpoint"] = control["primary_setpoint"] if mode == Mode.HOLD else 0

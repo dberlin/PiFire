@@ -5,6 +5,7 @@ from importlib import import_module
 from common.cook_diagnostics import ControllerLearningReport
 
 _PROVIDER_MODULES = {
+    "adaptive_hybrid": "controller.model_learning.hybrid_runtime",
     "mpc": "controller.model_learning.report",
     "pid_sp": "controller.pid_sp_learning",
 }

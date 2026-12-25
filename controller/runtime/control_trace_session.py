@@ -209,6 +209,7 @@ class ControlTraceSession:
         self._pending_model_events: list[tuple[ModelEventPayload, int]] = []
         self._closed = False
         self._model_authority: TraceModelAuthority | None = None
+        self._retired_revision = 0
         self._last_update_payload: MpcUpdatePayload | None = None
         self._runner_snapshot_fallback_safe = True
         self._update_state = TraceUpdateState()
@@ -261,6 +262,23 @@ class ControlTraceSession:
         self._last_update_payload = None
         self._update_state = TraceUpdateState()
         self._applied_state = TraceAppliedState()
+        self._retired_revision = 0
+
+    def rotate_cook(
+        self, *, controller: ControllerType | None, runner_snapshot_fallback_safe: bool, latched_revision: int
+    ) -> None:
+        """A live frame can outlast its cook, but its evidence cannot."""
+        self._retired_revision = max(self._retired_revision, self._update_state.result_revision, latched_revision)
+        if controller is ControllerType.ADAPTIVE_HYBRID:
+            self._identity = None
+        else:
+            self.rotate_identity(runner_snapshot_fallback_safe=runner_snapshot_fallback_safe)
+            self._applied_state = TraceAppliedState()
+        self._last_update_payload = None
+        self._update_state = TraceUpdateState()
+
+    def retired_command(self, revision: int) -> bool:
+        return 0 < revision <= self._retired_revision
 
     def ensure_open(self, context: TraceSessionContext, *, timestamp_ms: int) -> TraceSessionIdentity | None:
         if self._closed or self._recorder is None:
@@ -275,9 +293,27 @@ class ControlTraceSession:
         ):
             return None
 
-        authority = self._session_authority(context)
-        revision = self._authority_revision(authority)
-        provenance = authority.provenance if authority is not None and revision is not None else None
+        role_generation = model_digest = None
+        if context.controller is ControllerType.ADAPTIVE_HYBRID:
+            # Reconfiguration can leave a restore pending on a threaded runner.
+            # A submitted snapshot or runner fallback is not restored authority.
+            if context.submitted_model is not None:
+                return None
+            authority = self._model_authority
+            revision = provenance = None
+            if authority is not None and authority.provenance == "restored":
+                from controller.model_learning.hybrid_runtime import validated_hybrid_authority
+
+                projection = validated_hybrid_authority(authority.snapshot)
+                if projection is not None:
+                    role_generation, model_digest, revision = projection
+                    provenance = authority.provenance
+            if revision is None:
+                self.clear_model_authority()
+        else:
+            authority = self._session_authority(context)
+            revision = self._authority_revision(authority)
+            provenance = authority.provenance if authority is not None and revision is not None else None
         payload = SessionPayload(
             controller=context.controller,
             controller_config=self._flatten_settings(context.controller_config),
@@ -285,6 +321,8 @@ class ControlTraceSession:
             control_period_seconds=context.control_period_seconds,
             model_revision=revision,
             model_provenance=provenance,
+            role_generation=role_generation,
+            model_digest=model_digest,
             pulse_slot_seconds=context.pulse_slot_seconds,
             pulse_frame_seconds=context.pulse_frame_seconds,
             fan_authority=context.fan_authority,
@@ -316,8 +354,6 @@ class ControlTraceSession:
         return identity
 
     def _session_authority(self, context: TraceSessionContext) -> TraceModelAuthority | None:
-        if context.controller is ControllerType.ADAPTIVE_HYBRID:
-            return None
         authority = self._model_authority
         if authority is None and context.submitted_model is not None:
             authority = self._validated_authority(
@@ -814,10 +850,12 @@ class ControlTraceSession:
                 output_source=applied.source,
                 combustion_load=context.measured_combustion_load,
             )
+        # PID may need more than one physical frame before the first
+        # positive revision is latched. These are one uninterrupted seed.
         coalesce_seed = (
             context.pulse_frame_result_revision == 0
             and self._applied_state.output_source is OutputSource.SEED
-            and applied.source is OutputSource.CONTROLLER
+            and applied.source in (OutputSource.SEED, OutputSource.CONTROLLER)
         )
         if not coalesce_seed:
             self.record_applied_interval(
@@ -872,6 +910,9 @@ class ControlTraceSession:
         )
         start_ms = state.interval_start_ms
         if start_ms is None or start_ms >= context.monotonic_ms or state.output_source is None:
+            return False
+        if self.retired_command(state.result_revision):
+            self._applied_state = replace(state, interval_start_ms=context.monotonic_ms)
             return False
         mean_fan_duty = (
             None

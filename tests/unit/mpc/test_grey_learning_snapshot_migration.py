@@ -14,6 +14,7 @@ from common.controller_model_state import MODEL_STATE_KEY, SCHEMA_VERSION
 from common.persistence.model_challenger import (
     compare_and_swap_model_challenger,
     read_model_challenger,
+    retire_model_challenger,
 )
 from common.persistence.model_evidence import read_model_activation, read_model_evidence
 from controller.model_learning.activation import (
@@ -1118,6 +1119,42 @@ def test_v7_older_revision_reference_adopts_newer_durable_progress(ds) -> None:
         "revision": advanced.revision,
     }
     assert read_model_challenger() == advanced
+
+
+def test_matching_challenger_id_cannot_transfer_progress_to_a_different_parent(ds) -> None:
+    legacy, _, _ = _ready_review_v4()
+    _seed_controller(legacy)
+    imported = migrate_mpc_learning_authority(defaults=PARAMS)
+    challenger = read_model_challenger()
+    assert challenger is not None
+    other_parent = replace(challenger.incumbent, role_generation=7, ownership_digest="")
+    checkpoint = imported.snapshot
+    checkpoint["active_pair"] = other_parent.to_dict()
+    checkpoint["identities"]["active_generation"] = other_parent.role_generation
+    _seed_controller(checkpoint)
+
+    result = migrate_mpc_learning_authority(defaults=PARAMS)
+
+    retired = read_model_challenger()
+    assert retired is not None and retired.phase == "retired"
+    assert retired.fit_lineage == challenger.fit_lineage
+    assert result.snapshot["challenger_authority"] is None
+
+
+def test_migration_never_reopens_a_terminal_challenger_from_an_old_checkpoint(ds) -> None:
+    legacy, _, _ = _ready_review_v4()
+    _seed_controller(legacy)
+    migrate_mpc_learning_authority(defaults=PARAMS)
+    challenger = read_model_challenger()
+    assert challenger is not None
+    retired = retire_model_challenger(
+        expected_revision=challenger.revision, reason="operator-retired", retired_ms=challenger.updated_ms + 1
+    )
+
+    result = migrate_mpc_learning_authority(defaults=PARAMS)
+
+    assert result.snapshot["challenger_authority"] is None
+    assert read_model_challenger() == retired
 
 
 def test_unreadable_challenger_row_is_removed_during_migration(ds) -> None:

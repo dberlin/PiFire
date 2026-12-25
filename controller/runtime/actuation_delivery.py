@@ -107,6 +107,12 @@ class ActuationDeliveryJournal:
         with self._lock:
             return tuple(self._edges)
 
+    @property
+    def latest_edge(self) -> DeliveredActuationEdge | None:
+        """Return the last confirmed output change without copying the timeline."""
+        with self._lock:
+            return self._edges[-1] if self._edges else None
+
     def mark_uncertain(
         self,
         reason: str,
@@ -638,7 +644,9 @@ def _milliseconds(value: object, context: str) -> int:
 
 
 def _monotonic_ms() -> int:
-    return time.monotonic_ns() // 1_000_000
+    # Use the scheduler's millisecond coordinate, including sub-ms edges
+    # observed on the same control tick as the preceding hardware poll.
+    return round(time.monotonic() * 1_000)
 
 
 def _wall_ms() -> int:

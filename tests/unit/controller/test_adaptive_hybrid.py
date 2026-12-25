@@ -70,7 +70,9 @@ def test_running_hold_can_switch_to_hybrid_without_falling_back_or_restarting():
         assert 0 < result.cycle_ratio == result.allocation.auger_duty <= 0.6
         assert result.allocation.u_max == 0.6
         assert result.fan is None
-        assert result.learning is None
+        assert result.learning is not None
+        assert runner.get_model_snapshot() is None
+        assert runner.controller_state()["role_generation"] == 0
         runner.set_target(180)
         assert runner.latest_from(250).cycle_ratio == 0
         runner.set_target(400)

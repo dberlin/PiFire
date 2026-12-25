@@ -498,6 +498,38 @@ def _observation(index: int = 0, **changes) -> FrameObservation:
     return replace(observation, **changes)
 
 
+@pytest.mark.parametrize(
+    ("changes", "reason"),
+    [
+        ({"manual_override": True, "output_source": "manual_override"}, "manual"),
+        ({"lid_open": True}, "lid-open"),
+        ({"safety_inhibited": True}, "safety"),
+        ({"stale": True}, "stale"),
+        ({"skipped": True}, "skipped-or-reset"),
+        ({"reset": True}, "skipped-or-reset"),
+        ({"continuous": False}, "discontinuity"),
+        ({"role_generation": 1}, "stale-generation"),
+        ({"probe_valid": False}, "invalid-probe"),
+        ({"probe_source": None}, "invalid-probe"),
+        ({"actual_fan_duty": None}, "full-fan-delivery-unconfirmed"),
+        ({"actual_fan_duty": 0.75}, "full-fan-delivery-unconfirmed"),
+        ({"output_source": "seed"}, "non-controller-output"),
+        ({"calibration_stage": "low", "calibration_fit": True}, "calibration"),
+    ],
+)
+def test_adaptive_hybrid_excludes_untrusted_delivery_from_learning(changes, reason):
+    from controller.adaptive_hybrid import Controller
+
+    core = Controller({}, "F", {"u_max": 0.8})
+    sample = _observation(probe_source="chamber", actual_fan_duty=1.0)
+    assert core.observe_frame(sample)["eligible"]
+    refused = core.observe_frame(replace(sample, **changes))
+    assert not refused["eligible"]
+    assert refused["rejection_reasons"] == (reason,)
+    assert refused["effective_updates"] == 0
+    assert refused["model_digest"] is None
+
+
 def _outcome(*, role_generation: int = 0, evaluation: ModelEvaluationPayload | None = None):
     return {
         "role_generation": role_generation,
@@ -870,6 +902,15 @@ class _ReplayTrajectory:
     def barrier(self, timeout: float = 2.0) -> bool:
         del timeout
         return True
+
+
+def test_switch_to_hybrid_does_not_consume_observations_for_previous_mpc_seed():
+    runtime, *_ = _runtime()
+    runtime.set_seed_warmup_remaining(8)
+    runtime.restore_model(controller_name="adaptive_hybrid", timestamp_ms=5_000)
+    assert runtime.seed_warmup_remaining == 0
+    assert runtime.evidence_available
+    assert "warming" not in str(runtime.status_fragment())
 
 
 def test_seed_warmup_does_not_advance_when_capture_is_rejected() -> None:

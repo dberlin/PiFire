@@ -13,17 +13,20 @@ import pytest
 
 from common import datastore
 from common.control_trace import AllocationClampReason, TraceEventKind
+from common.controller_model_state import ControllerModelStore
 from common.learning_trajectory import LearningTrajectorySegment, TrajectoryBreakReason
 from common.model_evidence import (
     MODEL_EVIDENCE_SCHEMA_VERSION,
     AllocationEvidence,
     CalibrationSummaryEvidence,
     EvidenceKind,
+    FitLifecycleEvidence,
     ModelEvidenceRecord,
 )
 from common.persistence.learning_trajectory import FitCorpusSnapshot, LearningTrajectoryRepository
 from common.persistence.model_challenger import read_model_challenger
-from common.persistence.model_evidence import append_model_evidence, read_model_activation
+from common.persistence.model_evidence import append_model_evidence, read_model_activation, read_model_evidence
+from controller import mpc_core
 from controller.model_learning.contracts import (
     ActivationPolicy,
     CandidateOrigin,
@@ -36,6 +39,7 @@ from controller.model_learning.evaluation import (
 )
 from controller.model_learning.grey_runtime import GreyLearningProcessOwner
 from controller.model_learning.report import build_learning_report
+from controller.mpc import Controller
 from controller.mpc_model import EstimatorSeed
 from controller.runtime.model_fitting import (
     CandidatePair,
@@ -52,6 +56,7 @@ from controller.runtime.model_fitting import (
     persistent_corpus_trigger,
     segmented_corpus_fit_job,
 )
+from controller.runtime.runner import ThreadedControllerRunner
 from tests.unit.common._learning_trajectory_helpers import _finalize_segment, _segment
 from tests.unit.common._model_challenger_helpers import _corpus
 from tests.unit.mpc._grey_learning_runtime_helpers import (
@@ -78,6 +83,7 @@ from tests.unit.mpc._grey_learning_runtime_helpers import (
     _SubmissionFailureWorker,
     _SuccessfulWorker,
 )
+from tests.unit.mpc._solver_fixtures import CYCLE
 
 
 def test_accepted_fit_lineage_advances_once_and_blocks_passive_fit_until_retired(
@@ -935,6 +941,123 @@ def test_passive_mid_cook_corpus_submission_follows_only_online_adaptation(
     assert repository.snapshot_fit_corpus(partition).identity == corpus_before
     harness.runtime.close()
     harness.activation.close()
+
+
+@pytest.mark.parametrize("newer_checkpoint", [False, True])
+def test_identification_only_stop_persists_replayable_challenger_without_activating(
+    ds, tmp_path, monkeypatch, newer_checkpoint
+):
+    repository, partition = _reopened_replayable_passive_corpus(tmp_path)
+    segment = repository.snapshot_fit_corpus(partition).segments[-1]
+    monkeypatch.setattr(mpc_core, "AcadosGreyBoxMPC", _ProbeSolver)
+    config = {"enable_identification": True, "enable_online_adaptation": False, "h_amb": 0.65, "T_amb": 18.0}
+    store = ControllerModelStore()
+
+    def controller(owner=None):
+        return Controller(
+            config,
+            "C",
+            CYCLE,
+            trajectory_repository=repository,
+            fit_partition_digest=lambda: partition,
+            grey_learning_process=owner,
+            installation_identity_provider=lambda: "test-installation",
+        )
+
+    owner = GreyLearningProcessOwner()
+    core = controller(owner)
+    runner = ThreadedControllerRunner(core)
+    try:
+        runner.bind_evidence_context(0, segment.trace_session_ids[0], segment.cook_id)
+        incumbent = core.active_control_pair.descriptor
+        original = runner.get_model_snapshot()
+        if newer_checkpoint:
+            original["revision"] += 2
+        assert store.save("mpc", original)
+        assert not core.schedule_corpus_fit(CandidateOrigin.PASSIVE_ONLINE)
+        assert runner.stop_and_retain_for_teardown()
+        assert runner.schedule_corpus_fit(CandidateOrigin.PASSIVE_ONLINE)
+        finished = threading.Event()
+        runner.finish_teardown(finished.set)
+        assert finished.wait(5)
+        drain = runner._corpus_fit_thread
+        if drain is not None:
+            drain.join(timeout=2)
+            assert not drain.is_alive()
+        if newer_checkpoint:
+            retired = read_model_challenger()
+            assert retired is not None and retired.retirement_reason == "stop-checkpoint-failed"
+            assert owner.learning.prepared is None
+            assert store.load_strict("mpc") == original
+            assert read_model_activation() is None
+            return
+    finally:
+        runner.stop()
+        owner.close()
+
+    durable = read_model_challenger()
+    assert durable is not None and durable.phase == "evaluating"
+    assert durable.incumbent == incumbent
+    assert durable.candidate.configuration["C_c"] == pytest.approx(410.0, rel=1e-3)
+    assert repository.replay_fit(durable.fit_lineage.request_id).identity == durable.fit_corpus
+    assert [
+        (record.payload.status, record.session_id, record.cook_id)
+        for record in read_model_evidence()
+        if isinstance(record.payload, FitLifecycleEvidence)
+    ] == [
+        ("queued", segment.trace_session_ids[0], segment.cook_id),
+        ("succeeded", segment.trace_session_ids[0], segment.cook_id),
+    ]
+    checkpoint = store.load_strict("mpc")
+    assert checkpoint["active_pair"] == incumbent.to_dict()
+    assert checkpoint["challenger_authority"] == {
+        "challenger_id": durable.challenger_id,
+        "revision": durable.revision,
+    }
+    restarted = controller()
+    try:
+        assert restarted.restore_model(checkpoint)
+        recovered = read_model_challenger()
+        assert recovered is not None and recovered.phase == "evaluating"
+        assert recovered.challenger_id == durable.challenger_id
+        assert recovered.evaluation_epoch == durable.evaluation_epoch + 1
+        assert restarted.active_control_pair.descriptor == incumbent
+        assert read_model_activation() is None
+    finally:
+        restarted.close()
+
+
+@pytest.mark.parametrize("case", ["disabled", "insufficient", "different-session"])
+def test_selected_stop_requires_identification_and_sufficient_evidence(ds, tmp_path, monkeypatch, case):
+    identification = case != "disabled"
+    corpus = _reopened_corpus if case == "insufficient" else _reopened_ready_passive_corpus
+    repository, partition = corpus(tmp_path)
+    segment = repository.snapshot_fit_corpus(partition).segments[-1]
+    monkeypatch.setattr(mpc_core, "AcadosGreyBoxMPC", _ProbeSolver)
+    core = Controller(
+        {"enable_identification": identification, "enable_online_adaptation": False},
+        "C",
+        CYCLE,
+        trajectory_repository=repository,
+        fit_partition_digest=lambda: partition,
+    )
+    try:
+        session = "another-session" if case == "different-session" else segment.trace_session_ids[0]
+        core.bind_learning_identity(session, segment.cook_id, 0)
+        origin = CandidateOrigin.PASSIVE_ONLINE
+        assert not core.schedule_corpus_fit(origin)
+        ticket = core._schedule_corpus_fit_ticket(origin)
+        if identification:
+            assert ticket is not None
+            core.poll_learning_off_path()
+            assert core._consume_terminal_corpus_fit_ticket(ticket, origin)
+        else:
+            assert ticket is None
+        assert read_model_challenger() is None
+        assert not read_model_evidence()
+        assert core.schedule_corpus_fit(CandidateOrigin.OPERATOR_CALIBRATION)
+    finally:
+        core.close()
 
 
 def test_teardown_ticket_joins_an_already_submitted_passive_fit(

@@ -170,6 +170,20 @@ class PulseScheduler:
             completed_frames=completed_frames,
         )
 
+    def observe_delivery_edge(self, monotonic_ms: int, active: bool) -> None:
+        """Account confirmed hardware readback at its edge, not at the next poll.
+
+        The scheduler's request, pulse credit and next deadline are unchanged.
+        Never extrapolate a late command across a nominal frame boundary.
+        """
+        if self._last_at_s is None or self._frame_start_s is None:
+            return
+        end_ms = round((self._frame_start_s + self.timing.frame_s) * 1_000)
+        if not round(self._last_at_s * 1_000) <= monotonic_ms < end_ms:
+            return
+        self._account_until(max(self._last_at_s, monotonic_ms / 1_000))
+        self._observe_actual(active)
+
     def _advance_frames(self, request: float, at_s: float) -> tuple[PulseFrameResult, ...]:
         assert self._frame_start_s is not None
         nominal_end_s = self._frame_start_s + self.timing.frame_s
@@ -177,7 +191,7 @@ class PulseScheduler:
             self._account_until(at_s)
             return ()
 
-        crossed = int(floor((at_s - self._frame_start_s) / self.timing.frame_s))
+        crossed = floor((at_s - self._frame_start_s) / self.timing.frame_s)
         self._account_until(nominal_end_s)
         first_completed = self._finish_frame(nominal_end_s, complete=True, skipped=False, reset_reason=None)
         assert first_completed is not None

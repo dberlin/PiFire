@@ -1,7 +1,8 @@
 ## Plugabble Controllers
 
-PiFire supports three built-in controllers for HOLD mode: standard PID (`pid`),
-PID Smith Predictor (`pid_sp`), and Model Predictive Control (`mpc`).
+PiFire supports four built-in controllers for HOLD mode: standard PID (`pid`),
+PID Smith Predictor (`pid_sp`), Model Predictive Control (`mpc`) and
+Adaptive Hybrid (`adaptive_hybrid`).
 Pluggable controllers let you add future controller types alongside them.
 
 ### Implementation 
@@ -106,6 +107,22 @@ specific cook or session and database path for calibration rather than copying
 or exporting trace rows.
 
 #### Passive learning and temporary fit failures
+
+Only the selected controller commands the grill. Eligible Hold frames from
+any of the four controllers can train both MPC and Adaptive Hybrid. Changing
+controllers or toggling Plateau trim doesn't erase this history. A different
+installation, pit sensor or incompatible feed mapping starts a separate history.
+
+Adaptive Hybrid estimates the fire afresh each cook. At the end of Hold it
+checks learned heat response and fuel delay against temperatures it did not
+train on, including the rise after fuel cuts. Only qualified dynamics carry
+over. It needs confirmed auger delivery, full fan and a fresh pit sample;
+short or steady cooks may not provide enough information.
+
+MPC's online adaptation and end-of-cook identification settings still apply
+when another controller is selected. A background fit can prepare a challenger
+but cannot change the controller driving the grill. Only selected MPC can
+evaluate the challenger against live predictions and authorize a replacement.
 
 Collecting observations, fitting a candidate, and activating a model are separate
 states. A warm-up or numerical fit rejection retains the corpus and leaves the

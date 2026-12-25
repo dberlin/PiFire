@@ -1,3 +1,4 @@
+import logging
 from dataclasses import replace
 from types import MappingProxyType
 from uuid import UUID
@@ -25,8 +26,10 @@ from common.control_trace import (
     SessionPayload,
     TraceEventKind,
 )
+from common.controller_model_state import ControllerModelStore
 from common.cook_diagnostics import collect_cook_learning_diagnostics
 from common.persistence.control_trace import append_control_trace
+from common.persistence.learning_trajectory import LearningTrajectoryRepository
 from controller.applied_output import AppliedOutput, FrameFeedbackDisposition, OutputSource, seed_output
 from controller.base import (
     ControllerLearningDiagnostics,
@@ -36,6 +39,7 @@ from controller.base import (
 )
 from controller.control_trace_replay import ReplayIssueCode, validate_records
 from controller.learning_report import controller_learning_report
+from controller.model_learning.contracts import CandidateOrigin
 from controller.mpc_allocator import allocate
 from controller.runtime.control_trace_session import (
     ControlTraceSession,
@@ -50,6 +54,7 @@ from controller.runtime.control_trace_session import (
 )
 from controller.runtime.framed_pulse import FramedPulseCompletion
 from controller.runtime.logic.pulse import PulseFrameResult
+from controller.runtime.model_persistence import ModelPersistenceWorker
 from controller.runtime.runner import ControllerUpdateResult
 
 
@@ -385,6 +390,50 @@ def test_model_authority_validation_and_explicit_fallback_policy() -> None:
     assert (third.model_revision, third.model_provenance) == (3, "runner")
 
 
+def test_hybrid_session_waits_for_restore_and_ignores_unvalidated_snapshot_authority(ds, monkeypatch) -> None:
+    from controller.model_learning import hybrid_runtime
+
+    monkeypatch.setattr(hybrid_runtime, "installation_identity_digest", lambda: "d" * 64)
+    logger = logging.getLogger(__name__)
+    worker = ModelPersistenceWorker(ControllerModelStore(), logger)
+    try:
+        learner = hybrid_runtime.HybridLearner(
+            trajectory_repository=LearningTrajectoryRepository(),
+            model_persistence=worker,
+            fit_partition_digest=lambda: "a" * 64,
+            logger=logger,
+        )
+        learner.bind_learning_identity("previous", "cook-0", 0)
+        learner.schedule_corpus_fit(CandidateOrigin.PASSIVE_ONLINE)
+        learner.close()
+        snapshot = learner.snapshot()
+    finally:
+        worker.close()
+    assert snapshot is not None
+    recorder = _Recorder()
+    session = ControlTraceSession(recorder, warning=pytest.fail)
+    context = _context(controller=ControllerType.ADAPTIVE_HYBRID)
+    pending = replace(context, submitted_model=TraceModelAuthority(snapshot, "restore_submitted"))
+    assert session.ensure_open(pending, timestamp_ms=1_000) is None
+    assert not recorder.records
+    session.set_model_authority(snapshot, "restored")
+    assert session.ensure_open(context, timestamp_ms=2_000) is not None
+    header = recorder.records[0]
+    assert header.payload.model_revision == snapshot["revision"]
+    assert header.payload.model_provenance == "restored"
+    assert header.payload.role_generation == snapshot["role_generation"]
+    assert header.payload.model_digest == snapshot["model_digest"]
+    assert type(header).from_db_row(header.to_db_row()) == header
+
+    session.rotate(runner_snapshot_fallback_safe=True)
+    session.set_model_authority({**snapshot, "model_digest": "b" * 64}, "restored")
+    fallback = replace(context, fallback_model=TraceModelAuthority(snapshot, "persisted"))
+    assert session.ensure_open(fallback, timestamp_ms=3_000) is not None
+    cold = recorder.records[-1].payload
+    assert cold.model_revision is cold.model_provenance is cold.role_generation is cold.model_digest is None
+    assert session.model_authority is None
+
+
 def test_adaptive_hybrid_requires_reproducible_allocations_without_model_authority(ds) -> None:
     recorder = _Recorder()
     warnings: list[str] = []
@@ -418,7 +467,7 @@ def test_adaptive_hybrid_requires_reproducible_allocations_without_model_authori
     diagnostics = collect_cook_learning_diagnostics(context.cook_id, controller_learning_report)
     assert diagnostics.capture_errors == ()
     assert diagnostics.controllers == ("adaptive_hybrid",)
-    assert diagnostics.reports == ()
+    assert tuple(report.controller for report in diagnostics.reports) == ("adaptive_hybrid",)
     assert diagnostics.model_evidence.records == ()
     assert diagnostics.trajectory_segments == ()
     header, command, allocated = diagnostics.control_trace.records

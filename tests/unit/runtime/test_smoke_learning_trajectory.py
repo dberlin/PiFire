@@ -840,6 +840,40 @@ def test_hold_fan_evidence_uses_observed_integral_not_numeric_request(verified: 
         assert runtime.status().last_break_reason is TrajectoryBreakReason.ACTUATION_UNKNOWN
 
 
+@pytest.mark.parametrize("defect", ["unknown-auger", "contradictory-auger", "stale-probe", "late-probe", None])
+def test_hybrid_scores_only_exact_readback_and_the_fresh_in_frame_probe_sample(defect: str | None) -> None:
+    runtime, journal, persistence = _runtime()
+    runtime.mode_entered(replace(_entered("Hold"), configuration_provenance={"controller": "adaptive_hybrid"}))
+    journal.set_exact(0, _FRAME_MS, auger_on_s=4.0 if defect == "contradictory-auger" else 5.0)
+    if defect == "unknown-auger":
+        journal.integrals[(0, _FRAME_MS)] = replace(
+            journal.integrals[(0, _FRAME_MS)],
+            auger_certainty=FrameDeliveryCertainty.UNKNOWN,
+            unknown_reasons=("uncertified auger readback",),
+        )
+    if defect != "late-probe":
+        age = _SAMPLE_AGE_LIMIT_MS + int(defect == "stale-probe")
+        runtime.observe_temperature(_sample(_FRAME_MS - age, 111.5))
+    # The control tick may close a frame several seconds late. Its temperature
+    # must never be backdated and attributed to the preceding delivery.
+    runtime.observe_temperature(_sample(_FRAME_MS + 2_000, 115.0))
+    observation = replace(
+        _hold_frame(1, temp_c=115.0), output_source="controller", requested_fan_duty=None, actual_fan_duty=1.0
+    )
+    assert runtime.observe_hold_frame(observation) is (defect is None)
+    scored = _scored_frames(persistence)
+    if defect:
+        assert not scored
+        assert runtime.status().last_break_reason is (
+            TrajectoryBreakReason.PROBE_GAP if "probe" in defect else TrajectoryBreakReason.ACTUATION_UNKNOWN
+        )
+    else:
+        assert scored[0].chamber_temperature_c == 111.5
+        assert scored[0].temperature_sample_age_ms == _SAMPLE_AGE_LIMIT_MS
+        assert scored[0].probe_source == "grill-probe-1"
+        assert scored[0].realized_auger_duty == 0.25
+
+
 def test_pure_hold_begins_without_pre_roll_and_anchors_first_valid_measurement() -> None:
     runtime, _journal, persistence = _runtime()
     runtime.mode_entered(_entered("Hold"))

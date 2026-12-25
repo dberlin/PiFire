@@ -232,12 +232,10 @@ class FramedPulseRuntime:
         timing: AugerTiming,
         now: float,
         calibration_command_revision: int = 0,
-        collect_observations: bool = True,
     ) -> None:
         if str(actuation_mode) != ActuationMode.FRAMED_PULSE.value:
             raise ValueError("FramedPulseRuntime requires framed pulse actuation")
         self._controller = controller
-        self._collect_observations = collect_observations
         self._scheduler = PulseScheduler(timing)
         self._frame_wall_start_ms = self._wall_clock_ms()
         self._last_observation_key = None
@@ -699,13 +697,13 @@ class FramedPulseRuntime:
         observation = None
         missing_reason = None
         sequence = None
-        # A delivery-only controller still gets the same physical completion,
-        # but has no paired corpus sample to defer or report as missing.
-        if self._collect_observations and not duplicate and duration_ms > 0:
+        if not duplicate and duration_ms > 0:
             self._observation_sequence += 1
             sequence = self._observation_sequence
             self._last_observation_key = frame_key
-            if sample.temperature is None:
+            if sample.temperature is None or not all(
+                math.isfinite(value) for value in (sample.temperature, sample.setpoint, sample.ambient_c)
+            ):
                 missing_reason = "missing-temperature"
             elif latched.result_revision <= 0:
                 missing_reason = "missing-result-revision"

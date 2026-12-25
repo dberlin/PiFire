@@ -15,6 +15,7 @@ from uuid import UUID, uuid4
 
 from common.learning_trajectory import (
     TRAJECTORY_OBSERVATION_SCHEMA_VERSION,
+    TRAJECTORY_SEGMENT_SCHEMA_VERSION,
     FrameDeliveryCertainty,
     HoldEntrySample,
     LearningTrajectoryFrame,
@@ -22,8 +23,10 @@ from common.learning_trajectory import (
     TrajectoryBreakReason,
     canonical_generation_audit_ranges,
     canonical_trajectory_digest,
+    trajectory_fit_partition_digest,
 )
 from common.persistence.learning_trajectory import SegmentCursor
+from controller.model_learning.evaluation import causal_frame_eligible
 from controller.mpc_allocator import normalized_load_from_auger_duty
 from controller.runtime.actuation_delivery import DeliveredActuationIntegral
 
@@ -31,6 +34,7 @@ if TYPE_CHECKING:
     from controller.model_learning.contracts import FrameObservation
     from controller.mpc_model import EstimatorSeed
     from controller.runtime.model_persistence import TrajectoryAppendBatch
+    from controller.runtime.passive_learning import PassiveLearning
 
 
 _FRAME_MS = 20_000
@@ -125,6 +129,20 @@ class ModeEntered:
             raise ValueError("trajectory auger duty ceiling must be finite and positive")
         object.__setattr__(self, "auger_duty_ceiling", float(self.auger_duty_ceiling))
 
+    @property
+    def fit_partition_digest(self) -> str:
+        return trajectory_fit_partition_digest(
+            segment_schema_version=TRAJECTORY_SEGMENT_SCHEMA_VERSION,
+            observation_schema_version=TRAJECTORY_OBSERVATION_SCHEMA_VERSION,
+            cadence_digest=self.cadence_digest,
+            model_structure_digest=self.model_structure_digest,
+            held_physics_digest=self.held_physics_digest,
+            delay_input_mapping_digest=self.delay_input_mapping_digest,
+            actuation_mapping_digest=self.actuation_mapping_digest,
+            scored_fan_regime_digest=self.scored_fan_regime_digest,
+            ambient_semantics_digest=self.ambient_semantics_digest,
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class ModeExited:
@@ -188,10 +206,18 @@ class _DeliveryJournal(Protocol):
 
 class _PersistenceReceipt(Protocol):
     accepted: bool
-    completed: bool
-    durable: bool
-    cursor: SegmentCursor | None
-    error: str | None
+
+    @property
+    def completed(self) -> bool: ...
+
+    @property
+    def durable(self) -> bool: ...
+
+    @property
+    def cursor(self) -> SegmentCursor | None: ...
+
+    @property
+    def error(self) -> str | None: ...
 
     @property
     def segments(self) -> tuple[LearningTrajectorySegment, ...]: ...
@@ -240,6 +266,7 @@ class LearningTrajectoryRuntime:
     segment_id_factory: Callable[[], str] = field(default=lambda: uuid4().hex)
     sample_age_limit_ms: int = _DEFAULT_SAMPLE_AGE_LIMIT_MS
     trajectory_session_id_factory: Callable[[], str] = field(default=lambda: str(uuid4()))
+    passive: PassiveLearning | None = field(init=False, default=None, repr=False)
     _mode: ModeEntered | None = field(init=False, default=None)
     _trajectory_session_id: str = field(init=False)
     _trace_session_id: str | None = field(init=False, default=None)
@@ -776,6 +803,17 @@ class LearningTrajectoryRuntime:
         if self._mode.effective_mode == "Smoke":
             self._close_due_smoke_frames(sample.monotonic_ms, sample.wall_ms)
 
+    def _passive_for_mode(self, mode: ModeEntered) -> PassiveLearning | None:
+        passive = self.passive
+        if passive is None or (
+            passive.session_id != mode.trace_session_id
+            or passive.cook_id != mode.cook_id
+            or passive.controller != mode.configuration_provenance.get("controller")
+            or passive.partition != mode.fit_partition_digest
+        ):
+            return None
+        return passive
+
     @_replay_synchronized
     def observe_hold_frame(
         self,
@@ -819,40 +857,68 @@ class LearningTrajectoryRuntime:
             self._finalize(TrajectoryBreakReason.PROBE_GAP)
             self._last_break_reason = TrajectoryBreakReason.PROBE_GAP
             return False
-        # FrameObservation owns synchronized values and provenance. A fresh
-        # independent sample published inside the physical frame contributes
-        # only its actual timing and numeric uncertainty; a later publication
-        # cannot move the completed frame beyond its boundary.
-        buffered_timing = self._sample_for_frame_end(end_ms)
-        if (
-            buffered_timing is not None
-            and start_ms <= buffered_timing.monotonic_ms <= end_ms
-            and self._valid_sample(buffered_timing)
-        ):
-            sample_monotonic_ms = buffered_timing.monotonic_ms
-            sample_wall_ms = buffered_timing.wall_ms
-            ambient_uncertainty_c = (
-                float(buffered_timing.ambient_uncertainty)
-                if buffered_timing.units == "C"
-                else float(buffered_timing.ambient_uncertainty) * 5.0 / 9.0
-            )
-        else:
-            sample_monotonic_ms = end_ms
-            sample_wall_ms = wall_end_ms
-            ambient_uncertainty_c = 0.0
-        sample = ThermalSample(
-            monotonic_ms=sample_monotonic_ms,
-            wall_ms=sample_wall_ms,
-            chamber_temperature=observation.temp_c,
-            units="C",
-            probe_valid=True,
-            probe_source=observation.probe_source,
-            ambient_temperature=observation.ambient_c,
-            ambient_source=observation.ambient_source.value,
-            ambient_uncertainty=ambient_uncertainty_c,
-            settings_revision=mode.settings_revision,
-            recipe_step_id=mode.recipe_step_id,
+        source = mode.configuration_provenance.get("controller")
+        hybrid = source == "adaptive_hybrid"
+        buffered = self._sample_for_frame_end(end_ms)
+        if buffered is not None and (buffered.monotonic_ms < start_ms or not self._valid_sample(buffered)):
+            buffered = None
+        try:
+            delivered = self.journal.integrate(start_ms, end_ms)
+        except Exception:
+            delivered = None
+        if delivered is None or delivered.fan_certainty is not FrameDeliveryCertainty.EXACT:
+            self._finalize(TrajectoryBreakReason.ACTUATION_UNKNOWN)
+            self._last_break_reason = TrajectoryBreakReason.ACTUATION_UNKNOWN
+            return False
+        exact_auger = delivered.auger_certainty is FrameDeliveryCertainty.EXACT and round(
+            delivered.auger_on_seconds * 1_000
+        ) == round(observation.delivered_on_s * 1_000)
+        passive = self._passive_for_mode(mode)
+        verified = (
+            passive is not None
+            and not replay_only
+            and buffered is not None
+            and exact_auger
+            and observation.result_revision > 0
+            and causal_frame_eligible(observation, observation.role_generation)
         )
+        if source == "pid" and not verified:
+            reason = TrajectoryBreakReason.PROBE_GAP if buffered is None else TrajectoryBreakReason.ACTUATION_UNKNOWN
+            self._finalize(reason)
+            self._last_break_reason = reason
+            return False
+        if hybrid or verified:
+            # Never backdate a post-boundary control reading to score a coast.
+            # Use the actual acquisition and its provenance as one atomic sample.
+            if buffered is None:
+                self._finalize(TrajectoryBreakReason.PROBE_GAP)
+                self._last_break_reason = TrajectoryBreakReason.PROBE_GAP
+                return False
+            if hybrid and (not exact_auger or delivered.fan_duty_integral_seconds != _FRAME_MS / 1_000):
+                self._finalize(TrajectoryBreakReason.ACTUATION_UNKNOWN)
+                self._last_break_reason = TrajectoryBreakReason.ACTUATION_UNKNOWN
+                return False
+            sample = buffered
+        else:
+            # Existing estimators own their synchronized value; only timing and
+            # numeric uncertainty come from a fresh independent sample.
+            sample = ThermalSample(
+                monotonic_ms=end_ms if buffered is None else buffered.monotonic_ms,
+                wall_ms=wall_end_ms if buffered is None else buffered.wall_ms,
+                chamber_temperature=observation.temp_c,
+                units="C",
+                probe_valid=True,
+                probe_source=observation.probe_source,
+                ambient_temperature=observation.ambient_c,
+                ambient_source=observation.ambient_source.value,
+                ambient_uncertainty=(
+                    0.0
+                    if buffered is None
+                    else float(buffered.ambient_uncertainty) * (1.0 if buffered.units == "C" else 5.0 / 9.0)
+                ),
+                settings_revision=mode.settings_revision,
+                recipe_step_id=mode.recipe_step_id,
+            )
         if self._replay_frames and self._replay_frames[-1].monotonic_end_ms < start_ms:
             # Both Smoke-to-Hold setup and a missing Hold observation can
             # leave a physical interval unaccounted for. Late publication of
@@ -904,22 +970,16 @@ class LearningTrajectoryRuntime:
                     probe_valid=True,
                     probe_source=entry_sample.probe_source,
                 )
-        try:
-            delivered = self.journal.integrate(start_ms, end_ms)
-        except Exception:
-            delivered = None
-        if delivered is None or delivered.fan_certainty is not FrameDeliveryCertainty.EXACT:
-            self._finalize(TrajectoryBreakReason.ACTUATION_UNKNOWN)
-            self._last_break_reason = TrajectoryBreakReason.ACTUATION_UNKNOWN
-            return False
-        integral = replace(
-            delivered,
-            auger_on_seconds=float(observation.delivered_on_s),
-            auger_start_active=False,
-            auger_end_active=False,
-            auger_certainty=FrameDeliveryCertainty.EXACT,
-            unknown_reasons=(),
-        )
+        integral = delivered
+        if not hybrid and not verified:
+            integral = replace(
+                delivered,
+                auger_on_seconds=float(observation.delivered_on_s),
+                auger_start_active=False,
+                auger_end_active=False,
+                auger_certainty=FrameDeliveryCertainty.EXACT,
+                unknown_reasons=(),
+            )
         frame = self._frame_from_integral(
             start_ms=start_ms,
             end_ms=end_ms,
@@ -930,7 +990,10 @@ class LearningTrajectoryRuntime:
             effective_mode="Hold",
             partial=False,
             boundary_reason=None,
-            normalized_load=float(observation.realized_q),
+            # PID-SP's local allocation uses a unit ceiling. The shared model
+            # coordinate, unlike feedback to that controller, uses the grill's.
+            normalized_load=None if source in ("pid", "pid_sp") else float(observation.realized_q),
+            independent_readback=verified,
             calibration_origin=observation.calibration_fit,
             role_generation=observation.role_generation,
         )
@@ -947,6 +1010,17 @@ class LearningTrajectoryRuntime:
             if not replay_only:
                 self._retain_replay_frame(frame)
             self._seen_hold_frames.add(identity)
+            if verified and passive is not None:
+                passive.observe(
+                    replace(
+                        observation,
+                        temp_c=frame.chamber_temperature_c,
+                        probe_source=frame.probe_source,
+                        realized_q=frame.normalized_combustion_load,
+                        ambient_c=frame.ambient_temperature_c,
+                        actual_fan_duty=frame.mean_actual_fan_duty,
+                    )
+                )
         return submitted
 
     @_replay_synchronized
@@ -1246,6 +1320,7 @@ class LearningTrajectoryRuntime:
         boundary_reason: TrajectoryBreakReason | None,
         normalized_load: float | None = None,
         calibration_origin: bool = False,
+        independent_readback: bool = False,
         role_generation: int | None = None,
     ) -> LearningTrajectoryFrame:
         duration_seconds = (end_ms - start_ms) / 1_000
@@ -1298,6 +1373,7 @@ class LearningTrajectoryRuntime:
             boundary_reason=boundary_reason,
             calibration_origin=calibration_origin,
             role_generation=role_generation,
+            independent_readback=independent_readback,
         )
 
     def _submit_frame(
@@ -1437,15 +1513,22 @@ class LearningTrajectoryRuntime:
             raise ValueError("trajectory segment requires at least one frame")
         first = frames[0]
         last = frames[-1]
+        provenance = _plain_mapping(mode.configuration_provenance)
+        passive = self._passive_for_mode(mode)
+        if passive is not None and passive.hybrid_generation is not None:
+            provenance["hybrid_generation"] = passive.hybrid_generation
+            # The immutable header declares the protocol. Each frame carries
+            # its own attestation, so a missed read never cuts MPC replay.
+            provenance["hybrid_readback"] = True
         return LearningTrajectorySegment(
-            schema_version=1,
+            schema_version=TRAJECTORY_SEGMENT_SCHEMA_VERSION,
             observation_schema_version=TRAJECTORY_OBSERVATION_SCHEMA_VERSION,
             segment_id=segment_id,
             cook_id=mode.cook_id,
             trajectory_session_id=self._trajectory_session_id,
             trace_session_ids=(mode.trace_session_id,),
             collection_provenance=_plain_mapping(mode.collection_provenance),
-            configuration_provenance=_plain_mapping(mode.configuration_provenance),
+            configuration_provenance=provenance,
             cadence_digest=mode.cadence_digest,
             model_structure_digest=mode.model_structure_digest,
             held_physics_digest=mode.held_physics_digest,

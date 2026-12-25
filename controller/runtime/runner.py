@@ -255,21 +255,27 @@ def _frame_learning_core_for(core) -> _FrameLearningCore | None:
     return delegated if isinstance(delegated, _FrameLearningCore) else None
 
 
+def _corpus_owner(core) -> object:
+    """Resolve a dedicated learner or a controller that owns its own fit lifecycle."""
+    delegated = core._core if isinstance(core, _ControllerCoreCompatibilityAdapter) else core
+    return getattr(delegated, "learner", delegated)
+
+
 def _controller_corpus_learning_core_for(
     core,
 ) -> _ControllerCorpusLearningCore | None:
-    delegated = core._core if isinstance(core, _ControllerCoreCompatibilityAdapter) else core
-    return delegated if isinstance(delegated, _ControllerCorpusLearningCore) else None
+    owner = _corpus_owner(core)
+    return owner if isinstance(owner, _ControllerCorpusLearningCore) else None
 
 
 def _corpus_fit_disabled_core_for(core) -> _CorpusFitDisabledCore | None:
-    delegated = core._core if isinstance(core, _ControllerCoreCompatibilityAdapter) else core
-    return delegated if isinstance(delegated, _CorpusFitDisabledCore) else None
+    owner = _corpus_owner(core)
+    return owner if isinstance(owner, _CorpusFitDisabledCore) else None
 
 
 def _corpus_fit_failure_core_for(core) -> _CorpusFitFailureCore | None:
-    delegated = core._core if isinstance(core, _ControllerCoreCompatibilityAdapter) else core
-    return delegated if isinstance(delegated, _CorpusFitFailureCore) else None
+    owner = _corpus_owner(core)
+    return owner if isinstance(owner, _CorpusFitFailureCore) else None
 
 
 def _mpc_learning_core_for(core) -> _MpcLearningCore | None:
@@ -1518,6 +1524,12 @@ class ThreadedControllerRunner(ControllerRunner):
         """Delegate the nonblocking boundary to the sole activation state owner."""
         return True if self._activation_core is None else self._activation_core.advance_activation()
 
+    def _reset_hybrid_solve_locked(self, core) -> None:
+        self._output = ControllerUpdateResult(cycle_ratio=0.0, fan=None, input_temperature=0.0)
+        self._initial_status = _safe_initial_status(core)
+        self._temp = None
+        self._seed_pending_for_solve = False
+
     def _loop(self):
         while True:
             stopping = self._stop_event.is_set()
@@ -1564,6 +1576,10 @@ class ThreadedControllerRunner(ControllerRunner):
                     self._model_snapshot = _owned_model_snapshot(
                         restore_outcome.effective_authority,
                     )
+                    if self._controller_type is ControllerType.ADAPTIVE_HYBRID:
+                        # A retiring Hold tick can submit one more reading between
+                        # installation and restore. Its cold solve is not authoritative.
+                        self._reset_hybrid_solve_locked(self._core)
             if seed_source is not _UNSET and mpc_learning_core is not None:
                 mpc_learning_core.bind_estimator_seed_source(seed_source)
             if seed is not _UNSET:
@@ -1721,6 +1737,10 @@ class ThreadedControllerRunner(ControllerRunner):
                     if new_controller_type is ControllerType.MPC:
                         self._seed_pending_for_solve = True
                         self._seed_failure = None
+                    elif new_controller_type is ControllerType.ADAPTIVE_HYBRID:
+                        # Never attribute a cached MPC/PID result to a new Hybrid session.
+                        self._model_snapshot = None
+                        self._reset_hybrid_solve_locked(new_core)
                     self._quality.control_period = _control_period_seconds(self._control_period)
                     self._configuration_revision += 1
                     pending_learning_identities = tuple(self._pending_learning_identities)
@@ -1877,7 +1897,7 @@ class ThreadedControllerRunner(ControllerRunner):
     def submit(self, temp):
         with self._lock:
             self._temp = temp
-            wake_first_solve = self._revision == 0
+            wake_first_solve = self._output.revision == 0
         if wake_first_solve:
             self._work_event.set()
 
@@ -2059,6 +2079,8 @@ class ThreadedControllerRunner(ControllerRunner):
                 restore_token,
                 _owned_model_snapshot(snapshot),
             )
+            if self._controller_type is ControllerType.ADAPTIVE_HYBRID:
+                self._work_event.set()
         return ModelRestoreOutcome(
             restore_token=restore_token,
             accepted=True,
@@ -2424,13 +2446,13 @@ def _build_core(
         controller_kwargs = {"logger": event_logger}
         if controller_type in {"pid", "pid_sp", "adaptive_hybrid"}:
             controller_kwargs["clock"] = clock
-        if controller_type in {"mpc", "pid_sp"}:
+        if controller_type in {"mpc", "pid_sp", "adaptive_hybrid"}:
             controller_kwargs["trajectory_repository"] = trajectory_repository
             controller_kwargs["fit_partition_digest"] = fit_partition_digest
         if controller_type == "mpc":
             controller_kwargs["activation_persistence"] = model_persistence
             controller_kwargs["grey_learning_process"] = grey_learning_process
-        elif controller_type == "pid_sp":
+        elif controller_type in {"pid_sp", "adaptive_hybrid"}:
             controller_kwargs["model_persistence"] = model_persistence
         core = module.Controller(
             settings["controller"]["config"][controller_type],
@@ -2444,10 +2466,10 @@ def _build_core(
         if logger is not None:
             logger.exception(f"Error occurred building the [{controller_type}] controller. Trace dump: ")
         return None, "Inactive"
-    corpus_learning_controller = controller_type in {"mpc", "pid_sp"}
+    corpus_learning_controller = controller_type in {"mpc", "pid_sp", "adaptive_hybrid"}
     missing_required_learning = (
         corpus_learning_controller
-        and (not isinstance(core, _ControllerCorpusLearningCore) or not isinstance(core, _FrameLearningCore))
+        and (_controller_corpus_learning_core_for(core) is None or not isinstance(core, _FrameLearningCore))
     ) or (controller_type == "mpc" and not isinstance(core, _MpcLearningCore))
     if missing_required_learning:
         try:
@@ -2455,7 +2477,8 @@ def _build_core(
         except Exception:
             logging.getLogger(__name__).exception("Could not close a controller missing required learning capability")
         if logger is not None:
-            capability = "MPC learning capability" if controller_type == "mpc" else "PID-SP learning capability"
+            name = {"mpc": "MPC", "pid_sp": "PID-SP", "adaptive_hybrid": "Adaptive Hybrid"}[controller_type]
+            capability = f"{name} learning capability"
             logger.exception(
                 f"Error occurred building the [{controller_type}] controller: "
                 f"missing required {capability}. Trace dump: "

@@ -28,6 +28,7 @@ from pydantic import (
 )
 from pydantic.dataclasses import dataclass
 
+from common.learning_trajectory import TRAJECTORY_OBSERVATION_SCHEMA_VERSION, TRAJECTORY_SEGMENT_SCHEMA_VERSION
 from common.mpc_learning import MPC_FORECAST_HORIZON_SECONDS, forecast_horizon_spec
 from controller.applied_output import OutputSource
 
@@ -245,13 +246,30 @@ class SessionPayload:
     software_version: NonBlankString
     build_version: NonBlankString
     payload_type: Literal["session"] = "session"
+    # Absent from delivery-only v10 sessions and other controllers' canonical digests.
+    role_generation: Annotated[NonNegativeInt | None, Field(exclude_if=lambda value: value is None)] = None
+    model_digest: Annotated[Digest | None, Field(exclude_if=lambda value: value is None)] = None
 
     @model_validator(mode="after")
     def validate_authority(self) -> SessionPayload:
-        if self.controller is ControllerType.ADAPTIVE_HYBRID and (
-            self.model_revision is not None or self.model_provenance is not None
+        hybrid_identity = self.role_generation is not None or self.model_digest is not None
+        hybrid = self.controller is ControllerType.ADAPTIVE_HYBRID
+        if hybrid_identity and not hybrid:
+            raise ValueError("only Adaptive Hybrid sessions carry a checkpoint identity")
+        has_model = hybrid_identity or self.model_revision is not None or self.model_provenance is not None
+        if (
+            hybrid
+            and has_model
+            and (
+                self.model_provenance != "restored"
+                or self.model_revision is None
+                or self.model_revision < 1
+                or self.role_generation is None
+                or self.role_generation > self.model_revision
+                or self.model_digest is None
+            )
         ):
-            raise ValueError("Adaptive Hybrid sessions cannot claim model authority")
+            raise ValueError("Adaptive Hybrid model authority requires a restored checkpoint identity")
         if self.fan_min_duty > self.fan_max_duty:
             raise ValueError("fan_min_duty must not exceed fan_max_duty")
         slots = self.pulse_frame_seconds / self.pulse_slot_seconds
@@ -689,6 +707,45 @@ class ModelObservationPayload:
         if self.eligible and self.model_digest is None:
             raise ValueError("eligible model observation requires a model digest")
         return self
+
+
+def _validate_hybrid_observation(observation: ModelObservationPayload) -> None:
+    if (
+        observation.calibration_probe_load != 0
+        or observation.calibration_fit
+        or observation.calibration_stage is not None
+        or observation.calibration_status != "inactive"
+        or observation.calibration_command_revision != 0
+        or observation.calibration_command_action != "none"
+        or observation.calibration_cancellation_reason is not None
+        or observation.cancellation_command_revision != 0
+        or observation.cancellation_command_action != "none"
+        or any(
+            allocation is not None and allocation.mpc_has_fan_authority
+            for allocation in (observation.baseline_allocation, observation.combined_allocation)
+        )
+    ):
+        raise ValueError("Adaptive Hybrid observations cannot carry calibration or MPC authority")
+    if not observation.eligible:
+        return
+    if (
+        observation.probe_source is None
+        or observation.requested_fan_duty is not None
+        or observation.actual_fan_duty != 1.0
+        or observation.output_source is not OutputSource.CONTROLLER
+        or observation.lid_open is not False
+        or observation.safety_inhibited is not False
+        or observation.manual_override is not False
+        or observation.stale is not False
+        or observation.skipped is not False
+        or observation.reset is not False
+        or observation.continuous is not True
+    ):
+        raise ValueError("eligible Adaptive Hybrid observations require uninterrupted controller delivery")
+    duration_ms = observation.frame_end_ms - observation.frame_start_ms
+    actual_duty = round(observation.delivered_on_seconds * 1_000) / duration_ms
+    if not math.isclose(observation.realized_auger_duty, actual_duty, rel_tol=0, abs_tol=1e-9):
+        raise ValueError("Adaptive Hybrid duty must match measured delivery")
 
 
 @dataclass(frozen=True, slots=True, config=_DATACLASS_CONFIG)
@@ -1166,6 +1223,22 @@ class ControlTraceRecord(BaseModel):
                 raise ValueError("Adaptive Hybrid cannot publish model events")
             if isinstance(self.payload, AllocationPayload) and self.payload.mpc_has_fan_authority:
                 raise ValueError("Adaptive Hybrid cannot grant MPC fan authority")
+            if isinstance(self.payload, ModelObservationPayload):
+                if self.cook_id is None:
+                    raise ValueError("Adaptive Hybrid observations require cook identity")
+                _validate_hybrid_observation(self.payload)
+        if (
+            self.controller in (ControllerType.ADAPTIVE_HYBRID, ControllerType.PID)
+            and isinstance(self.payload, TrajectorySegmentTracePayload)
+            and (
+                self.schema_version < 10
+                or self.payload.cook_id != self.cook_id
+                or self.payload.trace_session_ids != (self.session_id,)
+                or self.payload.segment_schema_version != TRAJECTORY_SEGMENT_SCHEMA_VERSION
+                or self.payload.observation_schema_version != TRAJECTORY_OBSERVATION_SCHEMA_VERSION
+            )
+        ):
+            raise ValueError("Physical trajectory requires the owning cook, session and current schemas")
         if (
             self.schema_version >= 10
             and isinstance(self.payload, (ModelObservationPayload, FramedPulseFramePayload))
@@ -1282,13 +1355,9 @@ class ControlTraceRecord(BaseModel):
         if isinstance(self.payload, ModelObservationPayload) and self.controller not in (
             ControllerType.MPC,
             ControllerType.PID_SP,
+            ControllerType.ADAPTIVE_HYBRID,
         ):
-            raise ValueError("model observation records require MPC or PID-SP")
-        if isinstance(self.payload, TrajectorySegmentTracePayload) and self.controller not in (
-            ControllerType.MPC,
-            ControllerType.PID_SP,
-        ):
-            raise ValueError("trajectory segment records require MPC or PID-SP")
+            raise ValueError("corpus records require Adaptive Hybrid, MPC or PID-SP")
         if (
             isinstance(
                 self.payload,

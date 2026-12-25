@@ -60,6 +60,7 @@ from controller.runtime.runner import (
     _freeze_evidence,
     build_runner,
 )
+from tests.characterization.fixtures import base_control, base_settings
 from tests.unit.mpc._solver_fixtures import owned_pair
 from tests.unit.runtime._persistence_helpers import _current_pair_descriptor
 
@@ -869,6 +870,40 @@ def test_threaded_reconfigure_atomically_refreshes_capabilities_and_stale_budget
         assert stale.stale_state is ResultStaleState.STALE
     finally:
         barrier.release.set()
+        runner.stop()
+
+
+def test_threaded_hybrid_handoff_waits_for_its_own_reading_and_never_reuses_old_fuel():
+    settings = base_settings()
+    settings["controller"]["selected"] = "adaptive_hybrid"
+    control = base_control(mode="Hold")
+    control["primary_setpoint"] = 225
+    runner = ThreadedControllerRunner(FakeCore(ratio=0.8), controller_type=ControllerType.MPC)
+    try:
+        runner.submit(95.0)
+        assert _wait_for(lambda: runner.latest().revision > 0)
+        previous = runner.latest()
+        assert previous.cycle_ratio == 0.8
+        assert runner.reconfigure(settings, control) == "Active"
+        assert _wait_for(lambda: runner.controller_type() is ControllerType.ADAPTIVE_HYBRID)
+        assert runner.latest().revision == 0
+        assert runner.latest().cycle_ratio == 0
+        assert runner.get_model_snapshot() is None
+        runner.submit(325.0)
+        assert _wait_for(lambda: runner.latest().revision > previous.revision)
+        fresh = runner.latest()
+        assert fresh.input_temperature == 325.0
+        assert fresh.allocation is not None and fresh.allocation.auger_duty == 0
+        assert fresh.learning is not None
+        # A retiring tick may have submitted the above temperature before
+        # Hold observed the change of generation and requested restoration.
+        assert runner.restore_model({"revision": 1}, restore_token="new-hold").pending
+        assert _wait_for(lambda: runner.drain_restore_outcome() is not None)
+        assert runner.latest().revision == 0
+        runner.submit(95.0)
+        assert _wait_for(lambda: runner.latest().revision > fresh.revision)
+        assert runner.latest().cycle_ratio > 0
+    finally:
         runner.stop()
 
 

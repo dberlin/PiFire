@@ -14,6 +14,64 @@ from controller.hybrid_control import (
 from tools.experiments.cook_benchmark import _feedback_trial
 
 
+@pytest.mark.parametrize("policy", [HybridMPC, TrimmedHybridMPC])
+def test_learned_transport_delay_controls_when_a_delivered_pulse_can_heat_the_chamber(policy):
+    delayed = policy.from_profile(CookProfile(dead_s=80), maximum=0.8)
+    immediate = policy.from_profile(CookProfile(dead_s=0), maximum=0.8)
+    assert np.ptp(delayed.burning) > 0  # a learned profile isn't a saved fire
+    for model in (immediate, delayed):
+        assert 0 <= model.request(100, 105) <= 0.8
+        model.observe_delivery(0.8)
+    assert np.all(immediate.expected > delayed.expected)
+    for _ in range(3):
+        delayed.request(100, 105)
+        delayed.observe_delivery(0)
+    delayed.request(100, 105)
+    before_arrival = delayed.cool * 80 + delayed.fire_gain * delayed.burning
+    delayed.observe_delivery(0)
+    np.testing.assert_allclose(delayed.expected, before_arrival + delayed.feed_gain * 0.8)
+
+
+@pytest.mark.parametrize("delay", [19.9, 320])
+def test_learned_controller_rejects_delay_outside_the_physical_grid(delay):
+    with pytest.raises(ValueError):
+        HybridMPC.from_profile(CookProfile(dead_s=delay), maximum=0.8)
+
+
+@pytest.mark.parametrize("delay", [0, 80])
+def test_initial_delivery_advances_only_fuel_when_the_opening_temperature_is_unknown(delay):
+    profile = CookProfile(dead_s=delay)
+    replay = CoastController.from_profile(profile, maximum=0.8)
+    measured = CoastController.from_profile(profile, maximum=0.8)
+    measured.request(85, 100)
+    measured.observe_delivery(0.8)
+    replay.prime_delivery(0.8)
+    np.testing.assert_array_equal(replay.history, measured.history)
+    np.testing.assert_array_equal(replay.burning, measured.burning)
+    assert replay.expected is None
+    replay.predict_delivery(88, 0.0)
+    np.testing.assert_array_equal(replay.score, 0.0)
+    with pytest.raises(RuntimeError):
+        replay.prime_delivery(0.8)
+
+
+def test_open_loop_coast_keeps_fuel_in_transit_without_consuming_the_next_frame():
+    hot, cold = (HybridMPC.from_profile(CookProfile(dead_s=80), maximum=0.8) for _ in range(2))
+    for model, duty in ((hot, 0.8), (cold, 0)):
+        with pytest.raises(RuntimeError):
+            model.coast_forecast(6)
+        model.predict_delivery(90, duty)
+        model.predict_delivery(90, 0.0)
+    with pytest.raises(ValueError):
+        hot.coast_forecast(0)
+    forecast = hot.coast_forecast(6)
+    baseline = cold.coast_forecast(6)
+    assert forecast[:3] == baseline[:3]
+    assert forecast[3] > baseline[3]
+    assert hot.coast_forecast(6) == forecast
+    assert hot.predict_delivery(91, 0.0) == cold.predict_delivery(91, 0.0)
+
+
 @pytest.mark.parametrize("plant_type", [GrillSim, MAKGrillSim])
 @pytest.mark.parametrize("controller_type", [HybridMPC, TrimmedHybridMPC])
 def test_archive_free_controller_reaches_and_holds_target_with_physical_pulses(plant_type, controller_type):
