@@ -1,4 +1,4 @@
-import type { ProbeMap, ProbeModuleData } from "@pifire/core/contracts/wizard";
+import type { ProbeMap, ProbeModuleData, ThermoworksRow } from "@pifire/core/contracts/wizard";
 import { afterEach, beforeEach, describe, expect, it, rs } from "@rstest/core";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
@@ -78,32 +78,93 @@ it("adding a device runs the reducer and emits the new probe_map", async () => {
   );
 });
 
-it("replaces a legacy login and saves the ThermoWorks selection together", async () => {
-  const tw: ProbeModuleData = {
-    friendly_name: "ThermoWorks Cloud",
-    filename: "thermoworks_cloud",
-    device_specific: {
-      type: "network",
-      ports: ["TWC0", "TWC1", "TWC2"],
-      config: [
+const tw: ProbeModuleData = {
+  friendly_name: "ThermoWorks Cloud",
+  filename: "thermoworks_account",
+  device_specific: {
+    type: "network",
+    ports: [],
+    config: [
+      {
+        label: "api_key",
+        friendly_name: "API Key",
+        type: "string",
+        description: "ThermoWorks Cloud → Settings → Account Settings → Integrations",
+      },
+      {
+        label: "channel_labels",
+        friendly_name: "Channels",
+        type: "string",
+        hidden: true,
+        default: null,
+      },
+      { label: "poll_interval", friendly_name: "Poll interval", type: "int", default: 30, min: 15 },
+    ],
+  },
+};
+const discovered: ThermoworksRow[] = [
+  {
+    label: "Purple",
+    serial: "S1",
+    legacy_serial: "OTHER",
+    channel_labels: { TWC_one_00: "Purple — Internal" },
+    legacy_ports: { TWC0: "TWC_one_00" },
+  },
+  {
+    label: "Pink",
+    serial: "S2",
+    legacy_serial: "OLD",
+    channel_labels: { TWC_two_01: "Pink — Sensor 1" },
+    legacy_ports: { TWC0: "TWC_two_01" },
+  },
+];
+const accountLabels = { ...discovered[0].channel_labels, ...discovered[1].channel_labels };
+
+it("adds all discovered channels without selecting a device or creating any probes", async () => {
+  const onChange = rs.fn();
+  rs.mocked(scanThermoworks).mockClear().mockResolvedValueOnce({ rows: discovered, error: null });
+  render(
+    <DevicesCard
+      probeMap={emptyMap}
+      modules={{ thermoworks_cloud: tw }}
+      baseUrl=""
+      onChange={onChange}
+    />,
+  );
+  fireEvent.change(screen.getByLabelText(/add device module/i), {
+    target: { value: "thermoworks_cloud" },
+  });
+  expect(screen.queryByLabelText(/Device Serial/i)).not.toBeInTheDocument();
+  fireEvent.change(screen.getByLabelText("API Key"), { target: { value: " api-key " } });
+  fireEvent.click(screen.getByRole("button", { name: "Test Connection" }));
+  await screen.findByText("Purple — Internal");
+  expect(screen.getByText("Pink — Sensor 1")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Add" }));
+  await waitFor(() =>
+    expect(onChange).toHaveBeenCalledWith({
+      probe_devices: [
         {
-          label: "api_key",
-          friendly_name: "API Key",
-          type: "string",
-          description: "ThermoWorks Cloud → Settings → Account Settings → Integrations",
+          device: "ThermoWorksCloud",
+          module: "thermoworks_cloud",
+          module_filename: "thermoworks_account",
+          config: { api_key: "api-key", poll_interval: 30, channel_labels: accountLabels },
+          ports: Object.keys(accountLabels),
         },
-        { label: "device_serial", friendly_name: "Device Serial", type: "string", hidden: true },
-        { label: "num_probes", friendly_name: "Number of Probes", type: "int", hidden: true },
       ],
-    },
-  };
+      probe_info: [],
+    }),
+  );
+  expect(scanThermoworks).toHaveBeenCalledTimes(1);
+});
+
+it("replaces a legacy login and migrates only the matching device's probe", async () => {
   const pm: ProbeMap = {
     probe_devices: [
       {
         device: "Wireless",
-        module: tw.filename,
-        module_filename: tw.filename,
-        ports: tw.device_specific.ports,
+        module: "thermoworks_cloud",
+        module_filename: "thermoworks_cloud",
+        ports: ["TWC0", "TWC1"],
         config: {
           email: "old@example.com",
           password: "old-password",
@@ -126,13 +187,14 @@ it("replaces a legacy login and saves the ThermoWorks selection together", async
     ],
   };
   const onChange = rs.fn();
-  const channel_labels = { TWC0: "Pink", TWC2: "Purple" };
-  rs.mocked(scanThermoworks).mockResolvedValueOnce({
-    rows: [{ label: "Signals", type: "signals", serial: "S1", num_channels: 3, channel_labels }],
-    error: null,
-  });
+  rs.mocked(scanThermoworks).mockClear().mockResolvedValueOnce({ rows: discovered, error: null });
   render(
-    <DevicesCard probeMap={pm} modules={{ [tw.filename]: tw }} baseUrl="" onChange={onChange} />,
+    <DevicesCard
+      probeMap={pm}
+      modules={{ thermoworks_cloud: tw }}
+      baseUrl=""
+      onChange={onChange}
+    />,
   );
   fireEvent.click(screen.getByRole("button", { name: "Edit" }));
   const key = screen.getByLabelText("API Key");
@@ -144,18 +206,94 @@ it("replaces a legacy login and saves the ThermoWorks selection together", async
   expect(scanThermoworks).not.toHaveBeenCalled();
   fireEvent.change(key, { target: { value: "new-key" } });
   fireEvent.click(screen.getByRole("button", { name: "Test Connection" }));
-  fireEvent.click(await screen.findByRole("button", { name: /Signals/ }));
-  expect(screen.getByLabelText("Device Serial")).toHaveValue("S1");
+  await screen.findByText("Pink — Sensor 1");
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
   await waitFor(() => expect(onChange).toHaveBeenCalled());
-  expect(onChange.mock.calls[0][0].probe_devices[0].config).toEqual({
-    api_key: "new-key",
-    device_serial: "S1",
-    num_probes: 3,
-    channel_labels,
-    poll_interval: 60,
+  expect(onChange.mock.calls[0][0].probe_devices[0]).toEqual({
+    ...pm.probe_devices[0],
+    module_filename: tw.filename,
+    ports: Object.keys(accountLabels),
+    config: { api_key: "new-key", channel_labels: accountLabels, poll_interval: 60 },
   });
-  expect(onChange.mock.calls[0][0].probe_info).toEqual(pm.probe_info);
+  expect(onChange.mock.calls[0][0].probe_info).toEqual([
+    { ...pm.probe_info[0], port: "TWC_two_01" },
+  ]);
+});
+
+it("requires a fresh discovery after changing the API key", async () => {
+  const onChange = rs.fn();
+  rs.mocked(scanThermoworks).mockResolvedValueOnce({ rows: discovered, error: null });
+  render(
+    <DevicesCard
+      probeMap={emptyMap}
+      modules={{ thermoworks_cloud: tw }}
+      baseUrl=""
+      onChange={onChange}
+    />,
+  );
+  fireEvent.change(screen.getByLabelText(/add device module/i), {
+    target: { value: "thermoworks_cloud" },
+  });
+  const key = screen.getByLabelText("API Key");
+  fireEvent.change(key, { target: { value: "one" } });
+  fireEvent.click(screen.getByRole("button", { name: "Test Connection" }));
+  await screen.findByText("Pink — Sensor 1");
+  fireEvent.change(key, { target: { value: "two" } });
+  expect(screen.queryByText("Pink — Sensor 1")).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Add" }));
+  expect(screen.getByRole("alert")).toHaveTextContent(/Test Connection/);
+  expect(onChange).not.toHaveBeenCalled();
+});
+
+it("rescans a saved account without retargeting a probe from a missing device", async () => {
+  const account = {
+    device: "Wireless",
+    module: "thermoworks_cloud",
+    module_filename: tw.filename,
+    ports: Object.keys(accountLabels),
+    config: { api_key: "stored", channel_labels: accountLabels, poll_interval: 45 },
+  };
+  const pm: ProbeMap = {
+    probe_devices: [account],
+    probe_info: [
+      {
+        device: "Wireless",
+        port: "TWC_two_01",
+        name: "Custom",
+        label: "Custom",
+        type: "Aux",
+        enabled: false,
+        profile: {},
+      },
+    ],
+  };
+  const onChange = rs.fn();
+  rs.mocked(scanThermoworks).mockResolvedValueOnce({ rows: [discovered[0]], error: null });
+  render(
+    <DevicesCard
+      probeMap={pm}
+      modules={{ thermoworks_cloud: tw }}
+      baseUrl=""
+      onChange={onChange}
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+  expect(screen.getByLabelText("API Key")).toHaveValue("stored");
+  fireEvent.click(screen.getByRole("button", { name: "Test Connection" }));
+  await screen.findByText("Purple — Internal");
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() =>
+    expect(onChange).toHaveBeenCalledWith({
+      probe_devices: [
+        {
+          ...account,
+          ports: ["TWC_one_00", "TWC_two_01"],
+          config: { ...account.config, channel_labels: discovered[0].channel_labels },
+        },
+      ],
+      probe_info: pm.probe_info,
+    }),
+  );
 });
 
 it("surfaces a duplicate-name error without emitting", async () => {
@@ -246,6 +384,18 @@ const pmWithAttachedProbe: ProbeMap = {
 };
 
 describe("deleting a device", () => {
+  it("cancels a pending cascade when the device becomes protected", () => {
+    const onChange = rs.fn();
+    const props = { probeMap: pmWithAttachedProbe, modules, baseUrl: "", onChange };
+    const { rerender } = render(<DevicesCard {...props} />);
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    expect(screen.getByRole("button", { name: "Confirm" })).toBeInTheDocument();
+    rerender(<DevicesCard {...props} lockedDevices={new Set(["ADS1115"])} />);
+    expect(screen.queryByRole("button", { name: "Confirm" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Delete" })).toBeDisabled();
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
   it("asks first instead of deleting on the click", () => {
     const onChange = rs.fn();
     render(

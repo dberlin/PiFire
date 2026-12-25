@@ -54,13 +54,13 @@ it("hidden field renders null", () => {
   expect(container).toBeEmptyDOMElement();
 });
 
-it("device_serial stays visible despite hidden (Test Connection widget)", () => {
-  const f: ProbeConfigField = { ...base, label: "device_serial", type: "string", hidden: true };
+it("offers discovery in place of the hidden channel labels", () => {
+  const f: ProbeConfigField = { ...base, label: "channel_labels", type: "string", hidden: true };
   render(
     <DeviceConfigField
       field={f}
       value=""
-      allValues={{ email: "a@b.c", password: "x" }}
+      allValues={{ api_key: "key" }}
       availableProbes={[]}
       baseUrl=""
       onChange={rs.fn()}

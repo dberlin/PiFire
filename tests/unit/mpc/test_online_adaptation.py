@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 
 import pytest
 
@@ -207,6 +207,26 @@ def test_forecasts_from_another_role_or_candidate_generation_cannot_join() -> No
             role_generation=4,
             candidate_generation=9,
             prior_consecutive_wins=0,
+            config=EvaluationConfig(),
+        )
+
+
+@pytest.mark.parametrize("invalid", ["duplicate", "probe", "wrong elapsed time"])
+def test_completed_windows_reject_invalid_rows_before_awarding_a_win(invalid: str) -> None:
+    rows = _winning_window()
+    first = rows[0]
+    with pytest.raises(ValueError, match="duplicate|probe|horizon"):
+        if invalid == "duplicate":
+            rows += (first,)
+        elif invalid == "probe":
+            rows = (replace(first, forecast=replace(first.forecast, calibration_fit=True)), *rows[1:])
+        else:
+            rows = (replace(first, completion_time_s=first.completion_time_s + 1.0), *rows[1:])
+        evaluate_forecasts(
+            rows,
+            role_generation=4,
+            candidate_generation=9,
+            prior_consecutive_wins=1,
             config=EvaluationConfig(),
         )
 

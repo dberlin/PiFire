@@ -1853,13 +1853,13 @@ def paired_forecast_origin(
     """Call both predictors with one shared immutable, pre-observation origin."""
     from common.mpc_learning import ForecastHorizonSpec
     from controller.model_learning.contracts import FrameObservation
-    from controller.model_learning.evaluation import ForecastOrigin
+    from controller.model_learning.evaluation import ForecastOrigin, causal_frame_eligible
 
     if not isinstance(frame, FrameObservation):
         raise TypeError("frame must be a FrameObservation")
     if not isinstance(horizon, ForecastHorizonSpec):
         raise TypeError("horizon must be a ForecastHorizonSpec")
-    if frame.calibration_fit or frame.calibration_stage is not None or frame.probe_q != 0.0:
+    if not causal_frame_eligible(frame, frame.role_generation):
         return None
     shared = CausalForecastInput(
         frame=frame,
@@ -1885,7 +1885,7 @@ def paired_forecast_origin(
         incumbent_prediction_c=incumbent_prediction,
         challenger_prediction_c=challenger_prediction,
         temperature_band=frame.temperature_band or "unknown",
-        phase="hold",
+        phase="heating" if frame.realized_q > 0.0 else "coasting",
         ambient_source=frame.ambient_source,
         calibration_fit=False,
     )
@@ -2289,6 +2289,8 @@ class GreyLearningOrchestrator:
         timing_probe: Callable[..., Any] | None = None,
     ) -> None:
         """Rebind a new cook while retaining a compatible prepared candidate."""
+
+        cook_changed = identity.cook_id != self.identity.cook_id
         compatible = (
             identity.configuration_digest == self.identity.configuration_digest
             and identity.incumbent_digest == self.identity.incumbent_digest
@@ -2310,32 +2312,17 @@ class GreyLearningOrchestrator:
             self.controller_factory = controller_factory
         if timing_probe is not None:
             self.timing_probe = timing_probe
-        if compatible and self._prepared is not None and self._prepared.accepted:
-            self._resumed_from_previous_cook = True
+        if compatible and cook_changed and self._prepared is not None and self._prepared.accepted:
+            from controller.model_learning.evaluation import CausalForecastEvaluator
 
-    @staticmethod
-    def _frame_rejection(frame: Any, role_generation: int) -> str | None:
-        if frame.manual_override or frame.output_source == "manual-override":
-            return "manual"
-        if frame.lid_open:
-            return "lid-open"
-        if frame.safety_inhibited:
-            return "safety"
-        if frame.stale:
-            return "stale"
-        if frame.skipped or frame.reset:
-            return "skipped-or-reset"
-        if not frame.continuous:
-            return "discontinuity"
-        if frame.role_generation != role_generation:
-            return "stale-generation"
-        if frame.allocation_join_reason is not None:
-            return "unknown-actuation"
-        if frame.output_source != "controller":
-            return "non-controller-output"
-        if frame.calibration_fit and not frame.probe_valid:
-            return "invalid-probe"
-        return None
+            # Only complete wins belong to the challenger. Pending targets and
+            # partial rounds use a sequence and monotonic clock local to the cook.
+            self._evaluator = CausalForecastEvaluator(
+                role_generation=identity.role_generation,
+                candidate_generation=identity.candidate_generation,
+            )
+            self._evaluation_cursor = 0
+            self._resumed_from_previous_cook = True
 
     def observe_completed_frame(
         self,
@@ -2345,13 +2332,14 @@ class GreyLearningOrchestrator:
     ) -> GreyLearningObservation:
         """Complete causal origins without retaining a volatile fit corpus."""
         from controller.model_learning.contracts import FrameObservation
+        from controller.model_learning.evaluation import frame_rejection
 
         if not isinstance(frame, FrameObservation):
             raise TypeError("frame must be a FrameObservation")
         del identifiability
         self.start()
-        completed = () if self._evaluator is None or frame.calibration_fit else self._evaluator.observe(frame)
-        reason = self._frame_rejection(frame, self.identity.role_generation)
+        reason = frame_rejection(frame, self.identity.role_generation)
+        completed = () if self._evaluator is None else self._evaluator.observe(frame)
         decision = HistoryDecision(reason is None, () if reason is None else (reason,))
         trigger = TriggerDecision(False, ("persistent-corpus",), 0.0, 0)
         return GreyLearningObservation(

@@ -45,10 +45,10 @@ def test_probe_modules_lists_every_manifest_module(ds, client):
 def test_probe_modules_flags_which_modules_need_the_wizard(ds, client):
     body = client.get("/api/probe_modules").get_json()
     req = body["data"]["requires_install"]
-    # The six dep-free modules, verified against the manifest 2026-07-26.
     for free in (
         "max31865",
         "prototype",
+        "thermoworks_cloud",
         "virtual_average",
         "virtual_highest",
         "virtual_lowest",
@@ -58,7 +58,6 @@ def test_probe_modules_flags_which_modules_need_the_wizard(ds, client):
     # ds18b20 has a py_dependency AND a command_list entry; bt_ibbq has all three.
     assert req["ds18b20"] is True
     assert req["bt_ibbq"] is True
-    assert req["thermoworks_cloud"] is True
     assert set(req) == set(body["data"]["modules"])
 
 
@@ -71,8 +70,7 @@ def _map(devices=None, probes=None):
 
 
 def _virtual_device(name="VirtDev", probes_list=()):
-    # virtual_average declares no py/apt/command dependencies, so it is one of
-    # the six modules addable without the wizard.
+    # virtual_average has no install dependencies, so it can be added without the wizard.
     return {
         "config": {"probes_list": list(probes_list)},
         "device": name,
@@ -170,7 +168,7 @@ def test_apply_regenerates_the_history_probe_config(ds, client):
     assert set(read_settings()["history_page"]["probe_config"]) == {"Grill"}
 
 
-def test_apply_refuses_while_the_grill_is_running(ds, client):
+def test_apply_refuses_removing_the_pit_while_the_grill_is_running(ds, client):
     _set_mode(Mode.SMOKE)
     before = read_settings()["probe_settings"]["probe_map"]
 
@@ -179,6 +177,59 @@ def test_apply_refuses_while_the_grill_is_running(ds, client):
     assert resp.status_code == 409
     assert resp.get_json()["message"] == "system_active"
     assert read_settings()["probe_settings"]["probe_map"] == before
+
+
+@pytest.mark.parametrize("mode", [Mode.HOLD, Mode.SMOKE, Mode.MONITOR])
+def test_running_map_applies_food_changes_and_retains_pit_alarm(ds, client, mode):
+    settings = _seed_two_probes()
+    probe_map = settings["probe_settings"]["probe_map"]
+    probe_map["probe_devices"].append(_virtual_device("FoodDevice"))
+    probe_map["probe_info"][1]["device"] = "FoodDevice"
+    write_settings_store(settings)
+    _set_mode(mode)
+    probe_map["probe_info"].pop()
+    assert client.post("/api/probe_map", json={"probe_map": probe_map}).status_code == 200
+    assert read_settings()["recipe"]["probe_map"]["food"] == []
+    execute_control_writes(timer_now=clock_stamp())
+    control = read_control()
+    assert control["mode"] == mode
+    assert control["probe_map_update"] is True
+    assert not any(n["label"] == "Probe1" for n in control["notify_data"])
+    assert any(n["label"] == "Grill" and n["req"] and n["target"] == 225 for n in control["notify_data"])
+    probe_map["probe_info"].append(_probe("New", "FoodDevice", "VIRT0", "Food"))
+    assert client.post("/api/probe_map", json={"probe_map": probe_map}).status_code == 200
+    assert read_settings()["recipe"]["probe_map"]["food"] == ["New"]
+
+
+@pytest.mark.parametrize("change", ["remap", "disable", "driver", "duplicate", "dependency", "device", "shadow"])
+def test_running_map_refuses_indirect_changes_to_pit(ds, client, change):
+    settings = _seed_two_probes()
+    probe_map = settings["probe_settings"]["probe_map"]
+    probe_map["probe_devices"][0]["config"]["probes_list"] = ["Probe1"]
+    probe_map["probe_devices"].insert(0, _virtual_device("Source"))
+    probe_map["probe_info"][1]["device"] = "Source"
+    write_settings_store(settings)
+    _set_mode(Mode.HOLD)
+    before = read_settings()
+    pit, food = probe_map["probe_info"]
+    if change == "remap":
+        pit["port"] = "other"
+    elif change == "disable":
+        pit["enabled"] = False
+    elif change == "driver":
+        probe_map["probe_devices"][1]["module_filename"] = "prototype"
+    elif change == "duplicate":
+        food["label"] = pit["label"]
+    elif change == "dependency":
+        food["port"] = "other"
+    elif change == "shadow":
+        probe_map["probe_info"].append(_probe("Shadow", "VirtDev", "VIRT0", "Food"))
+    else:
+        probe_map["probe_devices"].pop()
+    response = client.post("/api/probe_map", json={"probe_map": probe_map})
+    assert response.status_code == 409
+    assert response.get_json()["message"] == "system_active"
+    assert read_settings() == before
 
 
 def test_apply_refuses_a_module_that_needs_the_installer(ds, client):
@@ -283,29 +334,37 @@ def test_apply_rejects_invalid_nested_probe_contracts(ds, client):
 
 
 def test_cloud_probe_names_survive_save_and_reach_history_and_recipes(ds, client):
-    _stop_mode()
-    settings = read_settings()
-    cloud = {
-        "device": "Signals",
-        "module": "thermoworks_cloud",
-        "module_filename": "thermoworks_cloud",
-        "ports": ["TWC0", "TWC1", "TWC2"],
-        "config": {"device_serial": "SN1", "num_probes": 3},
+    probe_map = _seed_two_probes()["probe_settings"]["probe_map"]
+    labels = {
+        "TWC_abc_00": "Purple — Internal",
+        **{f"TWC_abc_{n:02}": f"Purple — Sensor {n}" for n in range(1, 5)},
+        **{f"TWC_def_{n:02}": f"Pink — Sensor {n}" for n in range(1, 5)},
     }
-    probe_map = settings["probe_settings"]["probe_map"]
+    cloud = {
+        "device": "ThermoWorks Cloud",
+        "module": "thermoworks_cloud",
+        "module_filename": "thermoworks_account",
+        "ports": list(labels),
+        "config": {"api_key": "test-key", "poll_interval": 30, "channel_labels": labels},
+    }
     probe_map["probe_devices"].append(cloud)
-    write_settings_store(settings)
-    cloud["config"].update(api_key="test-key", channel_labels={"TWC0": "Pink", "TWC2": "Purple"})
-    probe_map["probe_info"].extend(
-        [_probe("Pink", "Signals", "TWC0", "Food"), _probe("Purple", "Signals", "TWC2", "Food")]
-    )
 
     response = client.post("/api/probe_map", json={"probe_map": probe_map})
     assert response.status_code == 200
+    stored = read_settings()["probe_settings"]["probe_map"]
+    assert stored["probe_devices"][-1] == cloud
+    assert stored["probe_info"] == probe_map["probe_info"]
+
+    selected = ["TWC_abc_00", "TWC_def_04"]
+    stored["probe_info"].extend(_probe(labels[port], cloud["device"], port, "Food") for port in selected)
+    response = client.post("/api/probe_map", json={"probe_map": stored})
+    assert response.status_code == 200
     saved = read_settings()
-    assert saved["probe_settings"]["probe_map"]["probe_devices"][-1]["config"] == cloud["config"]
-    assert saved["recipe"]["probe_map"]["food"][-2:] == ["Pink", "Purple"]
-    assert saved["history_page"]["probe_config"]["Purple"]["name"] == "Purple"
+    assert saved["probe_settings"]["probe_map"]["probe_info"] == stored["probe_info"]
+    assert saved["recipe"]["probe_map"]["food"] == ["Probe1", "Purple — Internal", "Pink — Sensor 4"]
+    history = saved["history_page"]["probe_config"]
+    for port in selected:
+        assert history[labels[port]]["name"] == labels[port]
 
 
 def test_live_probe_map_round_trips_through_the_pydantic_contract(ds):

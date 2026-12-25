@@ -1,4 +1,9 @@
-import type { Config, ProbeMap, ProbeModuleData } from "@pifire/core/contracts/wizard";
+import type {
+  Config,
+  ProbeMap,
+  ProbeModuleData,
+  ThermoworksRow,
+} from "@pifire/core/contracts/wizard";
 import { useState } from "react";
 
 import {
@@ -18,6 +23,7 @@ import "./probes.css";
 export interface DevicesCardProps {
   probeMap: ProbeMap;
   modules: Record<string, ProbeModuleData>;
+  lockedDevices?: ReadonlySet<string>;
   baseUrl: string;
   onChange: (next: ProbeMap) => void;
 }
@@ -28,6 +34,7 @@ interface FormState {
   originalName: string; // edit only
   name: string;
   values: Config;
+  thermoworksRows?: ThermoworksRow[];
 }
 
 function defaultsFor(mod: ProbeModuleData): Config {
@@ -38,11 +45,23 @@ function defaultsFor(mod: ProbeModuleData): Config {
   return output;
 }
 
-export function DevicesCard({ probeMap, modules, baseUrl, onChange }: DevicesCardProps) {
+export function DevicesCard({
+  probeMap,
+  modules,
+  baseUrl,
+  lockedDevices,
+  onChange,
+}: DevicesCardProps) {
   const [form, setForm] = useState<FormState | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<string | null>(null);
   const probes = availableProbes(probeMap);
+
+  if (form?.mode === "edit" && lockedDevices?.has(form.originalName)) {
+    setForm(null);
+    setError(null);
+  }
+  if (pendingDelete !== null && lockedDevices?.has(pendingDelete)) setPendingDelete(null);
 
   function openAdd(module: string) {
     const mod = modules[module];
@@ -63,6 +82,12 @@ export function DevicesCard({ probeMap, modules, baseUrl, onChange }: DevicesCar
     // §2 backfill: manifest fields absent from saved config get their default.
     const values = { ...defaultsFor(mod), ...device.config };
     if (device.module === "thermoworks_cloud") {
+      // A legacy shortlist describes one physical device, not the account.
+      if (device.config.device_serial || device.ports.some((port) => /^TWC\d+$/.test(port))) {
+        delete values.channel_labels;
+      }
+      delete values.device_serial;
+      delete values.num_probes;
       delete values.email;
       delete values.password;
     }
@@ -79,16 +104,6 @@ export function DevicesCard({ probeMap, modules, baseUrl, onChange }: DevicesCar
   async function submit() {
     if (!form) return;
     const mod = modules[form.module];
-    if (form.module === "thermoworks_cloud") {
-      if (typeof form.values.api_key !== "string" || !form.values.api_key.trim()) {
-        setError("Enter a ThermoWorks Cloud API key before saving.");
-        return;
-      }
-      if (!form.values.device_serial || !form.values.channel_labels) {
-        setError("Click Test Connection and select a ThermoWorks device before saving.");
-        return;
-      }
-    }
     const result =
       form.mode === "add"
         ? addDevice(probeMap, {
@@ -101,6 +116,8 @@ export function DevicesCard({ probeMap, modules, baseUrl, onChange }: DevicesCar
             originalName: form.originalName,
             newName: form.name,
             config: form.values,
+            moduleData: mod,
+            thermoworksRows: form.thermoworksRows,
           });
     if (!result.ok) {
       setError(result.error);
@@ -146,10 +163,18 @@ export function DevicesCard({ probeMap, modules, baseUrl, onChange }: DevicesCar
               <td>{d.device}</td>
               <td>{modules[d.module]?.friendly_name ?? d.module}</td>
               <td>
-                <button type="button" onClick={() => openEdit(d)}>
+                <button
+                  type="button"
+                  disabled={lockedDevices?.has(d.device)}
+                  onClick={() => openEdit(d)}
+                >
                   Edit
                 </button>
-                <button type="button" onClick={() => setPendingDelete(d.device)}>
+                <button
+                  type="button"
+                  disabled={lockedDevices?.has(d.device)}
+                  onClick={() => setPendingDelete(d.device)}
+                >
                   Delete
                 </button>
               </td>
@@ -179,6 +204,7 @@ export function DevicesCard({ probeMap, modules, baseUrl, onChange }: DevicesCar
 
       {form && (
         <DeviceForm
+          key={form.originalName}
           mode={form.mode}
           moduleData={modules[form.module]}
           values={form.values}
@@ -187,18 +213,20 @@ export function DevicesCard({ probeMap, modules, baseUrl, onChange }: DevicesCar
           baseUrl={baseUrl}
           error={error}
           onNameChange={(name) => setForm({ ...form, name })}
-          onFieldChange={(label, value) =>
+          onFieldChange={(label, value, thermoworksRows) => {
+            setError(null);
             setForm((current) => {
               if (!current) return current;
               const values = { ...current.values, [label]: value };
-              if (current.module === "thermoworks_cloud" && label === "api_key") {
-                values.device_serial = "";
-                values.num_probes = 0;
-                delete values.channel_labels;
+              if (current.module === "thermoworks_cloud") {
+                if (label === "api_key") delete values.channel_labels;
+                if (label === "api_key" || label === "channel_labels") {
+                  return { ...current, values, thermoworksRows };
+                }
               }
               return { ...current, values };
-            })
-          }
+            });
+          }}
           onSubmit={() => void submit()}
           onCancel={() => {
             setForm(null);

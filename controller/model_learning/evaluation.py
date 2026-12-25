@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from math import isfinite, sqrt
 
 from common.control_trace import AmbientSource
-from common.mpc_learning import MPC_FORECAST_HORIZON_SECONDS, forecast_horizon_spec
+from common.mpc_learning import MPC_FORECAST_HORIZON_SECONDS, MPC_OBSERVATION_FRAME_S, forecast_horizon_spec
 
 from .contracts import FrameObservation
 
@@ -35,6 +35,41 @@ def _digest(value: object, name: str) -> str:
     return value
 
 
+def frame_rejection(frame: FrameObservation, role_generation: int) -> str | None:
+    """Reject unsuitable history before it can contribute to model evaluation."""
+    if frame.manual_override or frame.output_source == "manual-override":
+        return "manual"
+    if frame.lid_open:
+        return "lid-open"
+    if frame.safety_inhibited:
+        return "safety"
+    if frame.stale:
+        return "stale"
+    if frame.skipped or frame.reset:
+        return "skipped-or-reset"
+    if not frame.continuous:
+        return "discontinuity"
+    if frame.role_generation != role_generation:
+        return "stale-generation"
+    if frame.allocation_join_reason is not None:
+        return "unknown-actuation"
+    if frame.output_source != "controller":
+        return "non-controller-output"
+    if not frame.probe_valid:
+        return "invalid-probe"
+    return None
+
+
+def causal_frame_eligible(frame: FrameObservation, role_generation: int) -> bool:
+    """Calibration may inform a fit, but never a forecast or its future observations."""
+    return (
+        frame_rejection(frame, role_generation) is None
+        and not frame.calibration_fit
+        and frame.calibration_stage is None
+        and frame.probe_q == 0.0
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class ForecastOrigin:
     """One pair of grey forecasts frozen before any future observation exists."""
@@ -58,6 +93,7 @@ class ForecastOrigin:
     def __post_init__(self) -> None:
         object.__setattr__(self, "origin_sequence", _generation(self.origin_sequence, "origin_sequence"))
         object.__setattr__(self, "origin_time_s", _finite(self.origin_time_s, "origin_time_s"))
+        _generation(self.role_generation, "role_generation")
         horizon = forecast_horizon_spec(self.horizon_seconds)
         if self.prediction_steps != horizon.prediction_steps or self.observation_frames != horizon.observation_frames:
             raise ValueError("forecast horizon clock dimensions do not match the current contract")
@@ -100,8 +136,9 @@ class CompletedForecastOrigin:
         if not isinstance(self.forecast, ForecastOrigin):
             raise TypeError("forecast must be a ForecastOrigin")
         object.__setattr__(self, "completion_time_s", _finite(self.completion_time_s, "completion_time_s"))
-        if self.completion_time_s <= self.forecast.origin_time_s:
-            raise ValueError("completion_time_s must follow the forecast origin")
+        elapsed_ms = round(self.completion_time_s * 1_000) - round(self.forecast.origin_time_s * 1_000)
+        if elapsed_ms != self.forecast.horizon_seconds * 1_000:
+            raise ValueError("completion_time_s must match the forecast horizon")
         object.__setattr__(
             self,
             "observed_temperature_c",
@@ -258,10 +295,16 @@ class CausalForecastEvaluator:
     def observe(self, observation: FrameObservation) -> tuple[CompletedForecastOrigin, ...]:
         if not isinstance(observation, FrameObservation):
             raise TypeError("observation must be a FrameObservation")
+        if not self._pending:
+            return ()
+        eligible = causal_frame_eligible(observation, self._role_generation)
+        sequence = observation.observation_sequence
+        start_ms = round(observation.frame_start_s * 1_000)
+        end_ms = round(observation.frame_end_s * 1_000)
+        frame_ms = MPC_OBSERVATION_FRAME_S * 1_000
         newly_completed: list[CompletedForecastOrigin] = []
         survivors: list[ForecastOrigin] = []
         for origin in self._pending:
-            sequence = observation.observation_sequence
             target = origin.origin_sequence + origin.observation_frames
             if sequence <= origin.origin_sequence:
                 survivors.append(origin)
@@ -271,10 +314,10 @@ class CausalForecastEvaluator:
                 survivors.append(origin)
                 continue
             valid = (
-                sequence == expected
-                and observation.role_generation == origin.role_generation
-                and observation.continuous
-                and not observation.calibration_fit
+                eligible
+                and sequence == expected
+                and end_ms - start_ms == frame_ms
+                and end_ms == round(origin.origin_time_s * 1_000) + (sequence - origin.origin_sequence) * frame_ms
             )
             if not valid:
                 self._next_sequence.pop(origin, None)
@@ -320,6 +363,10 @@ def evaluate_forecasts(
         raise TypeError("completed forecast window must contain CompletedForecastOrigin values")
     if any((row.role_generation, row.candidate_generation) != (role, candidate) for row in rows):
         raise ValueError("forecast generation does not match requested generation")
+    if any(row.calibration_fit for row in rows):
+        raise ValueError("probe frames are forbidden in a causal forecast window")
+    if len({(row.origin_sequence, row.horizon_seconds) for row in rows}) != len(rows):
+        raise ValueError("duplicate causal forecast origin")
     incumbent_digests = {row.incumbent_digest for row in rows}
     challenger_digests = {row.challenger_digest for row in rows}
     if len(incumbent_digests) != 1 or len(challenger_digests) != 1:

@@ -17,9 +17,11 @@ Description:
 import importlib
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
 from common.clock_domain import CONTROL_DISCONTINUITY_SECONDS, ClockStamp, RuntimeClockDomain, stamp_age_s
+from common.probe_map import active_map_compatible, protected_device_names
 from probes.thermocouple_health import (
     ThermocoupleHealthReport,
     ThermocoupleHealthState,
@@ -63,9 +65,15 @@ class ProbesMain:
         self._thermocouple_health: dict[str, ThermocoupleHealthReport] = {}
         self._thermocouple_health_by_device: dict[str, dict[str, ThermocoupleHealthReport]] = {}
         self._thermocouple_health_transitions: list[ThermocoupleHealthTransition] = []
+        # Only the controller owns the live readers. One FIFO worker owns
+        # detached devices and pending opens, so close always precedes reopen.
+        self._device_io = ThreadPoolExecutor(max_workers=1, thread_name_prefix="probe-map")
+        self._opening = {}
+        self._clock_generation = 0
+        self._optional_devices = set()
         self._setup_probe_devices(self.probe_devices)
 
-    def _close_probe_devices(self):
+    def _close_probe_devices(self, devices):
         """Release the resources of the devices built by the previous call.
 
         Called before the device list is rebuilt so a device that owns an OS
@@ -80,7 +88,7 @@ class ProbesMain:
         allowed to abort it. ProbeInterface.close() is a no-op by default, so
         modules with nothing to release need no special-casing here.
         """
-        for device in getattr(self, "probe_device_list", []):
+        for device in devices:
             try:
                 device.close()
             except Exception as exception:
@@ -88,6 +96,13 @@ class ProbesMain:
                     f"An error occurred closing probe device "
                     f"[{getattr(device, 'device_info', {}).get('device', 'unknown')}]: {exception}"
                 )
+
+    def _module_name(self, device):
+        if self.disable:
+            return "disabled"
+        name = device.get("module_filename", device["module"])
+        # Existing maps predate account-wide ThermoWorks discovery.
+        return "thermoworks_account" if name == "thermoworks_cloud" else name
 
     def _setup_probe_devices(self, probe_devices):
         """Construct one ReadProbes instance per configured device.
@@ -105,7 +120,7 @@ class ProbesMain:
         """
         error_event = None
         errors = []
-        self._close_probe_devices()
+        self._close_probe_devices(getattr(self, "probe_device_list", ()))
         self._thermocouple_inference_engines.clear()
         self._thermocouple_health.clear()
         self._thermocouple_health_by_device.clear()
@@ -113,14 +128,11 @@ class ProbesMain:
         self.last_clock_stamp = None
         self.probe_device_list = []
         for device in probe_devices:
+            modulename = self._module_name(device)
+            devicename = device["device"]
             try:
-                if not self.disable:
-                    modulename = device.get("module_filename", device["module"])
-                else:
-                    modulename = "disabled"
-                devicename = device["device"]
                 newmodule = importlib.import_module(f"probes.{modulename}")
-            except:
+            except Exception:
                 newmodule = importlib.import_module("probes.disabled")
                 device["module"] = "disabled"
                 error_event = (
@@ -133,15 +145,9 @@ class ProbesMain:
                 errors.append(error_event)
                 self.logger.error(error_event)
 
-            """
-			Send the probe information and the device information to the device module 
-			"""
-            instance = newmodule.ReadProbes(self.probe_info, device, self.units)
-
-            """
-			Append the probe device to the devices list
-			"""
-            self.probe_device_list.append(instance)
+            # Drivers write status and hardware-discovered ports; keep those
+            # out of the configured map used to compare subsequent edits.
+            self.probe_device_list.append(newmodule.ReadProbes(self.probe_info, dict(device), self.units))
 
         return errors
 
@@ -188,6 +194,8 @@ class ProbesMain:
         Clock-domain loss also revokes device-local receipt authority. Confirmed
         faults survive either reset until their normal acknowledgment/recovery.
         """
+        if clock_discontinuity:
+            self._clock_generation += 1
         for engine in self._thermocouple_inference_engines.values():
             engine.invalidate_clock_domain()
         for device in self.probe_device_list:
@@ -221,6 +229,7 @@ class ProbesMain:
         clock_domain: RuntimeClockDomain | None = None,
     ):
         """Acquire using one identity-qualified monotonic/wall pair."""
+        self._collect_openings()
         domain = clock_domain or self._clock_domain
         stamp = domain.capture(monotonic_s=monotonic_s, wall_s=wall_s)
         previous_stamp = self.last_clock_stamp
@@ -255,14 +264,28 @@ class ProbesMain:
         # Phase A owns all hardware reads. No inferred state changes until every
         # current sample and hardware report has been captured.
         for device in self.probe_device_list:
-            device_data = device.read_all_ports(output_data)
-            device.apply_filters(device_data)
+            # Fixed-channel drivers index their first mapped port directly.
+            if not getattr(device, "port_map", True):
+                continue
+            device_info = getattr(device, "device_info", {})
+            device_name = str(device_info.get("device", ""))
+            try:
+                device_data = device.read_all_ports(output_data)
+                device.apply_filters(device_data)
+            except Exception as exc:
+                # A food device (e.g. a reducer whose inputs are still opening)
+                # must not abort acquisition. Never mask a pit input failure.
+                if device_name not in self._optional_devices:
+                    raise
+                message = f"Could not read probe device [{device_name}] ({type(exc).__name__})."
+                if message not in self.errors:
+                    self.errors.append(message)
+                    self.logger.error(message)
+                continue
             for group in device_data:
                 for probe in device_data[group]:
                     output_data[group][probe] = device_data[group][probe]
 
-            device_info = getattr(device, "device_info", {})
-            device_name = str(device_info.get("device", ""))
             device_health = device.get_thermocouple_health()
             hardware_health.update(device_health)
             hardware_by_device[device_name] = dict(device_health)
@@ -377,6 +400,124 @@ class ProbesMain:
         self.last_clock_stamp = stamp
         return output_data
 
+    def _open_device(self, device, probe_info):
+        module = importlib.import_module(f"probes.{self._module_name(device)}")
+        return module.ReadProbes(probe_info, dict(device), self.units)
+
+    def _close_superseded(self, future):
+        # Runs behind the corresponding open on the same worker. Its result
+        # has already been removed from the controller's adoption list.
+        if future.exception() is None:
+            self._close_probe_devices((future.result(),))
+
+    def _discard_opening(self, name):
+        future, _, _ = self._opening.pop(name)
+        if not future.cancel():
+            self._device_io.submit(self._close_superseded, future)
+
+    def _collect_openings(self):
+        """Non-blocking handoff at an acquisition or idle status boundary."""
+        if not self._opening:
+            return
+        added = False
+        for name, (future, initial_info, generation) in list(self._opening.items()):
+            if not future.done():
+                continue
+            del self._opening[name]
+            reader = None
+            try:
+                reader = future.result()
+                if initial_info is not self.probe_info:
+                    reader.remap_ports(self.probe_info)
+                if generation != self._clock_generation:
+                    reader.invalidate_clock_domain()
+            except Exception as exc:
+                if reader is not None:
+                    self._device_io.submit(self._close_probe_devices, (reader,))
+                # Do not expose credentials from a driver's exception text.
+                error = f"Could not initialize probe device [{name}] ({type(exc).__name__})."
+                self.errors.append(error)
+                self.logger.error(error)
+                continue
+            self.probe_device_list.append(reader)
+            added = True
+        if added:
+            self._order_readers()
+
+    def _order_readers(self):
+        # Virtual reducers consume earlier devices, independent of open order.
+        order = {device["device"]: index for index, device in enumerate(self.probe_devices)}
+        self.probe_device_list.sort(key=lambda reader: order[reader.device_info["device"]])
+
+    def _retain_health(self, retained):
+        labels = set(retained.values())
+        self._thermocouple_inference_engines = {
+            key: engine for key, engine in self._thermocouple_inference_engines.items() if key in retained
+        }
+        self._thermocouple_health = {
+            label: report for label, report in self._thermocouple_health.items() if label in labels
+        }
+        self._thermocouple_health_by_device = {
+            name: {label: report for label, report in reports.items() if label in labels}
+            for name, reports in self._thermocouple_health_by_device.items()
+            if any(label in labels for label in reports)
+        }
+        self._thermocouple_health_transitions = [
+            event for event in self._thermocouple_health_transitions if event.label in labels
+        ]
+
+    def request_probe_map(self, probe_map):
+        """Apply an active edit between samples. Never open, join or close here."""
+        live = {"probe_devices": self.probe_devices, "probe_info": self.probe_info}
+        if not active_map_compatible(live, probe_map):
+            return ["Cannot change the active pit probe or its inputs."]
+        devices = probe_map["probe_devices"]
+        probes = probe_map["probe_info"]
+        protected = protected_device_names(probe_map)
+        previous = {device["device"]: device for device in self.probe_devices}
+        unchanged = protected | {device["device"] for device in devices if previous.get(device["device"]) == device}
+
+        # Remove superseded work before it can be harvested. A pending reader
+        # with the same hardware can instead take the latest logical mapping.
+        for name in self._opening.keys() - unchanged:
+            self._discard_opening(name)
+        retained = {}
+        retired = []
+        readers = {}
+        for reader in self.probe_device_list:
+            name = reader.device_info["device"]
+            if name not in unchanged:
+                retired.append(reader)
+                continue
+            readers[name] = reader
+            old = [p for p in self.probe_info if p["device"] == name]
+            new = [p for p in probes if p["device"] == name]
+            if old == new:
+                retained.update({(name, p["port"]): p["label"] for p in new})
+            else:
+                # Electrical constants are derived by the driver. Filter
+                # identity compares the effective profile, not its wire form.
+                old_filters = reader.port_filters
+                reader.remap_ports(new)
+                for port, kalman in reader.port_filters.items():
+                    if old_filters.get(port) is kalman:
+                        retained[(name, port)] = reader.port_map[port]
+
+        self._optional_devices = {device["device"] for device in devices} - protected
+        self.probe_devices = devices
+        self.probe_info = probes
+        self.probe_device_list = list(readers.values())
+        self._order_readers()
+        self._retain_health(retained)
+        if retired:
+            self._device_io.submit(self._close_probe_devices, retired)
+        for device in devices:
+            name = device["device"]
+            if name not in readers and name not in self._opening:
+                future = self._device_io.submit(self._open_device, device, probes)
+                self._opening[name] = (future, probes, self._clock_generation)
+        return []
+
     def update_probe_map(self, probe_map):
         """Rebuild every probe device from a new map, in place.
 
@@ -394,11 +535,18 @@ class ProbesMain:
         this on control mode == Stop, for the independent reason that the
         rebuild leaves the probes unreadable for its duration.
         """
+        # Only the stopped path may wait for outstanding physical I/O.
+        for name in tuple(self._opening):
+            self._discard_opening(name)
+        self._device_io.shutdown()
+        self._device_io = ThreadPoolExecutor(max_workers=1, thread_name_prefix="probe-map")
+        self._optional_devices.clear()
         self.probe_devices = probe_map["probe_devices"]
         self.probe_info = probe_map["probe_info"]
         return self._setup_probe_devices(self.probe_devices)
 
     def update_probe_profiles(self, probe_info):
+        self.probe_info = probe_info
         for device in self.probe_device_list:
             device.set_profiles(probe_info)
 
@@ -411,6 +559,7 @@ class ProbesMain:
 
         :return: None
         """
+        self.units = units
         for device in self.probe_device_list:
             device.update_units(units)
 
@@ -429,6 +578,7 @@ class ProbesMain:
 
     def get_device_info(self):
         """Return driver information with the fused health used by safety."""
+        self._collect_openings()
         self.device_info_list = []
         for device in self.probe_device_list:
             driver_info = device.get_device_info()

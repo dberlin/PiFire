@@ -2,7 +2,7 @@ import json
 
 import pytest
 from thermoworks_cloud import ApiAuthenticationError, RateLimitError
-from thermoworks_cloud.models import DeviceChannel
+from thermoworks_cloud.models import Device, DeviceChannel
 
 from tools import thermoworks_list
 from tools.thermoworks_list import channel_label, format_temp, resolve_api_key
@@ -46,11 +46,20 @@ def test_format_temp_accepts_cloud_values(value, units, reported, celsius, fahre
 
 
 @pytest.mark.parametrize("json_output", [False, True])
-def test_cli_displays_numeric_string_and_missing_channel(monkeypatch, capsys, json_output):
+def test_cli_displays_numeric_string_and_unavailable_channel(monkeypatch, capsys, json_output):
     async def gather_readings(api_key):
         assert api_key == "env-key"
-        device = {"serial": "SN1", "label": "Signals", "type": "signals"}
-        return [(device, {2: None, 1: _channel("212", "F")})]
+        return [
+            Device(
+                device_id="SN1",
+                label="Signals",
+                type="signals",
+                channels=[
+                    DeviceChannel(number="0", value="212", units="F"),
+                    DeviceChannel(number="2", value=None, units="F"),
+                ],
+            )
+        ]
 
     monkeypatch.setenv("THERMOWORKS_API_KEY", " env-key ")
     monkeypatch.setattr(thermoworks_list, "gather_readings", gather_readings)
@@ -60,6 +69,7 @@ def test_cli_displays_numeric_string_and_missing_channel(monkeypatch, capsys, js
     assert output.err == ""
     if json_output:
         reading, missing = json.loads(output.out)[0]["channels"]
+        assert reading["number"] == 0
         assert reading["value"] == "212"  # Retain the value as reported by the cloud.
         assert reading["celsius"] == pytest.approx(100.0)
         assert missing["number"] == 2
@@ -68,7 +78,7 @@ def test_cli_displays_numeric_string_and_missing_channel(monkeypatch, capsys, js
     else:
         assert "212 °F" in output.out
         assert "Channel 2" in output.out
-        assert "(not found)" in output.out
+        assert "(no reading)" in output.out
 
 
 def test_channel_label_prefers_label_then_type_then_number():

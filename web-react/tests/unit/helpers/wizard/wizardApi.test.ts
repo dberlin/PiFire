@@ -172,10 +172,10 @@ describe("wizardApi", () => {
       rows: [
         {
           label: "TW",
-          type: "smoke",
-          serial: "SN1",
-          num_channels: 3,
-          channel_labels: { TWC0: "Pink", TWC2: "Purple" },
+          serial: "id1",
+          legacy_serial: "SN1",
+          channel_labels: { TWC_xyz_01: "TW — Sensor 1", TWC_xyz_03: "TW — Sensor 3" },
+          legacy_ports: { TWC0: "TWC_xyz_01", TWC2: "TWC_xyz_03" },
         },
       ],
       error: null,

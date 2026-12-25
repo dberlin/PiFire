@@ -37,6 +37,7 @@ from common.persistence.runtime import (
     read_status,
     write_settings,
 )
+from common.probe_map import active_map_compatible
 from common.server_status import get_server_status
 from common.settings_schema import (
     SettingsValidationError,
@@ -662,7 +663,7 @@ def _api_post_probe_map(settings, request_json):
 
     Four guards, in the order a rejection is cheapest:
       1. shape          -> 400, nothing read
-      2. control mode   -> 409, mirrors /api/wizard/finish (api_wizard:406)
+      2. pit protection -> 409, active cooks must retain the same pit inputs
       3. new modules    -> 422, the installer is the only thing that can
                            install dependencies and it does not run here
       4. bus kinds      -> 422, FULL cross-subsystem (settings passed, not
@@ -681,12 +682,18 @@ def _api_post_probe_map(settings, request_json):
     with datastore.transaction():
         settings = read_settings()
         control = read_control()
-        if control.get("mode") != Mode.STOP:
+        live_map = settings["probe_settings"]["probe_map"]
+        profiles = settings["probe_settings"]["probe_profiles"]
+        for probe in probe_map["probe_info"]:
+            profile_id = probe["profile"].get("id")
+            if profile_id in profiles:
+                probe["profile"] = profiles[profile_id].copy()
+
+        if control.get("mode") != Mode.STOP and not active_map_compatible(live_map, probe_map):
             response = ProbeMapErrorResponse(result="error", message="system_active")
             return jsonify(response.model_dump(mode="json", by_alias=True, exclude_unset=True)), 409
 
         manifest_modules = read_wizard().get("modules", {}).get("probes", {})
-        live_map = settings["probe_settings"]["probe_map"]
         offenders = unsupported_new_modules(probe_map, live_map, manifest_modules)
         if offenders:
             response = ProbeMapErrorResponse(
@@ -705,12 +712,6 @@ def _api_post_probe_map(settings, request_json):
                 detail=str(exc),
             )
             return jsonify(response.model_dump(mode="json", by_alias=True, exclude_unset=True)), 422
-
-        profiles = settings["probe_settings"]["probe_profiles"]
-        for probe in probe_map["probe_info"]:
-            profile_id = probe["profile"].get("id")
-            if profile_id in profiles:
-                probe["profile"] = profiles[profile_id].copy()
 
         settings = set_probe_map(settings, probe_map, control)
         # A map change rebuilds devices; a profile-only change merely reloads

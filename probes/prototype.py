@@ -97,6 +97,8 @@ class ProtoDevice:
             elif seed < down_seed and self.port_value[port] > self.minPrimaryVoltage:
                 self.port_value[port] -= self.primaryChangeFactor
         else:
+            # A food channel can be mapped after the simulated board starts.
+            self.port_value.setdefault(port, 3000)
             if self.transient:
                 """ If transient, then return None-type approximately 80% of the time. """
                 if random.randint(0, 100) < 80:

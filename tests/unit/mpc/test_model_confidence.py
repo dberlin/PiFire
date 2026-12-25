@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 
 import pytest
 
 from common.model_evidence import (
     EvidenceKind,
+    ForecastOriginEvidence,
     ModelEvidenceRecord,
     RecorderGapEvidence,
 )
@@ -200,6 +201,26 @@ def test_candidate_generation_and_digest_isolate_confidence_evidence() -> None:
 
     assert report.status is LearningStatus.COLLECTING
     assert "candidate-lineage" in report.blockers
+
+
+def test_confidence_rejects_an_error_that_does_not_match_the_frozen_prediction() -> None:
+    record = next(row for row in _qualifying() if isinstance(row.payload, ForecastOriginEvidence))
+    tampered = _rebuild(record, payload=replace(record.payload, challenger_error_c=0.0))
+    assert "ledger-integrity" in _report((tampered,)).blockers
+
+
+def test_conflicting_completions_cannot_double_count_one_session_origin() -> None:
+    record = next(row for row in _qualifying() if isinstance(row.payload, ForecastOriginEvidence))
+    shifted = _rebuild(
+        record,
+        evidence_id="shifted",
+        payload=replace(
+            record.payload,
+            origin_time_ms=record.payload.origin_time_ms + 1_000,
+            completion_time_ms=record.payload.completion_time_ms + 1_000,
+        ),
+    )
+    assert "ledger-integrity" in _report((record, shifted)).blockers
 
 
 def test_destructive_evidence_gap_fails_closed_without_changing_the_grey_owner() -> None:

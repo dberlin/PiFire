@@ -975,26 +975,28 @@
           "title": "Label",
           "type": "string"
         },
-        "num_channels": {
-          "minimum": 0,
-          "title": "Num Channels",
-          "type": "integer"
+        "legacy_ports": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Legacy Ports",
+          "type": "object"
+        },
+        "legacy_serial": {
+          "title": "Legacy Serial",
+          "type": "string"
         },
         "serial": {
           "title": "Serial",
           "type": "string"
-        },
-        "type": {
-          "title": "Type",
-          "type": "string"
         }
       },
       "required": [
-        "label",
-        "type",
         "serial",
-        "num_channels",
-        "channel_labels"
+        "legacy_serial",
+        "label",
+        "channel_labels",
+        "legacy_ports"
       ],
       "title": "ThermoworksRow",
       "type": "object"

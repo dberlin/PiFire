@@ -892,13 +892,29 @@ class ControlMode:
         grill_platform = self.grill
         dist_device = self.dist_device
 
-        # Check if user changed settings and reload
-        if control["settings_update"]:
-            ctx.hopper_cooldowns.clear()
-            previous_settings = self.settings
+        # A map edit also raises settings_update. Read one coherent snapshot
+        # and don't restart cycle timing for a probe-only settings save.
+        settings_update = control["settings_update"]
+        map_update = control.get("probe_map_update", False)
+        previous_settings = self.settings
+        if settings_update or map_update:
             control["settings_update"] = False
+            if map_update:
+                control["probe_map_update"] = False
             ctx.store.write_control_snapshot(control, origin="control")
             self.settings = ctx.store.read_settings()
+        if map_update:
+            errors = self.probe_complex.request_probe_map(self.settings["probe_settings"]["probe_map"])
+            for error in errors:
+                ctx.event_log.error(error)
+            settings_update = settings_update and any(
+                previous_settings.get(key) != value
+                for key, value in self.settings.items()
+                if key not in ("probe_settings", "history_page", "recipe", "dashboard", "lastupdated")
+            )
+
+        if settings_update:
+            ctx.hopper_cooldowns.clear()
             previous_globals = previous_settings.get("globals", {})
             current_globals = self.settings.get("globals", {})
             previous_controller = previous_settings.get("controller", {})

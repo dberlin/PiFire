@@ -263,6 +263,29 @@ def test_excitation_uses_actual_auger_igniter_union_without_double_counting():
     ]
 
 
+@pytest.mark.parametrize("settings_update", [True, False])
+def test_active_map_reload_preserves_excitation_time_and_auger(settings_update):
+    mode = _make_mode()
+    mode.name = "Hold"
+    mode.grill.auger_on()
+    mode._read_probes_with_excitation()
+    mode.ctx.clock.advance(2.0)
+    mode.control.update(settings_update=settings_update, probe_map_update=True)
+    settings = mode.ctx.store._settings
+    edited = settings["probe_settings"]["probe_map"]
+    edited["probe_info"].append({"label": "Brisket", "type": "Food"})
+    mode._process_control_flags(mode.control, 2.0, mode.grill.get_input_status(), base_pellet_db())
+
+    assert mode.probe_complex.request_probe_map_calls == [edited]
+    assert mode.probe_complex.update_probe_map_calls == []
+    assert not mode.ctx.store.read_control()["probe_map_update"]
+    assert not mode.ctx.store.read_control()["settings_update"]
+    assert mode.grill.get_output_status()["auger"]
+    mode._read_probes_with_excitation()
+    assert [c["monotonic_s"] for c in mode.probe_complex.read_calls] == [0.0, 2.0]
+    assert mode.probe_complex.read_calls[-1]["excitation"].delivered_heat_on_s == 2.0
+
+
 def test_excitation_wall_regression_does_not_change_heat_duration():
     mode = _make_mode()
     mode.name = "Hold"

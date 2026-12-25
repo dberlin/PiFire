@@ -563,11 +563,6 @@ class GreyLearningRuntime:
     @staticmethod
     def _completed_forecast_evidence(value):
         forecast = value.forecast
-        phase = (
-            forecast.phase
-            if forecast.phase in {"heating", "coasting"}
-            else ("coasting" if value.observed_temperature_c <= forecast.challenger_prediction_c else "heating")
-        )
         return ForecastOriginEvidence(
             origin_sequence=value.origin_sequence,
             origin_time_ms=int(forecast.origin_time_s * 1_000),
@@ -583,7 +578,7 @@ class GreyLearningRuntime:
             incumbent_error_c=value.incumbent_error_c,
             challenger_error_c=value.challenger_error_c,
             temperature_band=value.temperature_band,
-            phase=phase,
+            phase=forecast.phase,
             ambient_source=value.ambient_source,
             calibration_fit=value.calibration_fit,
         )

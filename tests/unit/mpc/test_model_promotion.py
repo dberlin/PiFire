@@ -112,6 +112,17 @@ def test_a_parameter_outside_its_physical_range_is_refused():
     assert "C_c" in v.reason
 
 
+def test_boolean_or_overflowing_fit_values_cannot_qualify_a_model():
+    assert not _ev(GOOD, cand_rmse=True).accepted
+    assert not _ev(dict(GOOD, n_delay=True)).accepted
+    assert not _ev(dict(GOOD, C_c=10**400)).accepted
+
+
+def test_numeric_rmse_inputs_use_the_parsed_values_for_the_comparison():
+    assert _ev(GOOD, cand_rmse="2", inc_rmse="5").accepted
+    assert not _ev(GOOD, cand_rmse="6", inc_rmse="5").accepted
+
+
 def test_a_non_finite_parameter_is_refused():
     assert _ev(dict(GOOD, K_Q=float("nan"))).accepted is False
 

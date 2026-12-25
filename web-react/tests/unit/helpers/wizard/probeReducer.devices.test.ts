@@ -59,23 +59,157 @@ it("addDevice copies ports from the manifest and stores sanitized name", () => {
   }
 });
 
-it("discovering a device offers its named probes without adding any", () => {
-  const config = { channel_labels: { TWC0: "Pink", TWC2: "Purple" } };
-  const result = addDevice(empty(), {
-    name: "Signals",
-    module: "thermoworks_cloud",
-    moduleData: {
-      friendly_name: "ThermoWorks",
-      filename: "thermoworks_cloud",
-      device_specific: { ports: ["TWC0", "TWC1", "TWC2", "TWC3"], type: "network", config: [] },
-    },
-    config,
-  });
+const cloudModule: ProbeModuleData = {
+  friendly_name: "ThermoWorks Cloud",
+  filename: "thermoworks_account",
+  device_specific: { ports: [], type: "network", config: [] },
+};
+const cloud = {
+  name: "Wireless",
+  module: "thermoworks_cloud",
+  moduleData: cloudModule,
+  config: {
+    api_key: "key",
+    poll_interval: 30,
+    channel_labels: { TWC_one_00: "Purple — Internal", TWC_two_01: "Pink — Sensor 1" },
+  },
+};
+
+it("offers the named account channels without adding any probes", () => {
+  const result = addDevice(empty(), cloud);
   if (!result.ok) throw new Error(result.error);
   expect(result.probeMap.probe_info).toEqual([]);
   expect(devicePortOptions(result.probeMap).map((o) => o.label)).toEqual([
-    "Signals -> Pink",
-    "Signals -> Purple",
+    "Wireless -> Purple — Internal",
+    "Wireless -> Pink — Sensor 1",
+  ]);
+});
+
+it("rejects a duplicate account even under another name or after a key edit", () => {
+  const first = addDevice(empty(), cloud);
+  if (!first.ok) throw new Error(first.error);
+  const second = { ...cloud, name: "Other", config: { ...cloud.config, api_key: " key " } };
+  expect(addDevice(first.probeMap, second)).toMatchObject({
+    ok: false,
+    error: expect.stringMatching(/edit.*Wireless/i),
+  });
+  const another = addDevice(first.probeMap, {
+    ...second,
+    config: { ...cloud.config, api_key: "another-key" },
+  });
+  if (!another.ok) throw new Error(another.error);
+  expect(
+    editDevice(another.probeMap, {
+      originalName: "Other",
+      newName: "Other",
+      config: cloud.config,
+      moduleData: cloudModule,
+    }),
+  ).toMatchObject({ ok: false, error: expect.stringMatching(/edit.*Wireless/i) });
+});
+
+const legacy: ProbeMap = {
+  probe_devices: [
+    {
+      device: "Wireless",
+      module: "thermoworks_cloud",
+      module_filename: "thermoworks_cloud",
+      config: {
+        device_serial: "serial",
+        api_key: "key",
+        num_probes: 2,
+        channel_labels: { TWC1: "Pink" },
+      },
+      ports: ["TWC0", "TWC1"],
+    },
+    {
+      device: "Other",
+      module: "thermoworks_cloud",
+      module_filename: "thermoworks_cloud",
+      config: { device_serial: "different", api_key: "other-key", num_probes: 2 },
+      ports: ["TWC0", "TWC1"],
+    },
+  ],
+  probe_info: [
+    {
+      name: "Grill top",
+      label: "Grilltop",
+      device: "Wireless",
+      port: "TWC1",
+      type: "Primary",
+      enabled: true,
+      profile: {},
+    },
+    {
+      name: "Food",
+      label: "Food",
+      device: "Other",
+      port: "TWC1",
+      type: "Food",
+      enabled: false,
+      profile: {},
+    },
+  ],
+};
+const edited = {
+  originalName: "Wireless",
+  newName: "Renamed",
+  moduleData: cloudModule,
+  config: cloud.config,
+};
+const row = {
+  label: "Pink",
+  serial: "serial",
+  legacy_serial: "old",
+  legacy_ports: { TWC1: "TWC_two_01" },
+  channel_labels: { TWC_two_01: "Pink — Sensor 1" },
+};
+
+it("migrates by device ID and channel, preserving identity, role, and other devices", () => {
+  const result = editDevice(legacy, { ...edited, thermoworksRows: [row] });
+  if (!result.ok) throw new Error(result.error);
+  expect(result.probeMap.probe_info).toEqual([
+    { ...legacy.probe_info[0], device: "Renamed", port: "TWC_two_01" },
+    legacy.probe_info[1],
+  ]);
+});
+
+it("does not guess when a saved channel or original hardware cannot be identified", () => {
+  const unrelated = { ...row, serial: "other" };
+  for (const thermoworksRows of [
+    [unrelated],
+    [{ ...row, legacy_ports: {} }],
+    [row, { ...unrelated, legacy_serial: "serial" }],
+  ]) {
+    const result = editDevice(legacy, { ...edited, thermoworksRows });
+    expect(result).toMatchObject({ ok: false, error: expect.stringMatching(/Grill top.*Ports/i) });
+  }
+  expect(editDevice(legacy, { ...edited, config: legacy.probe_devices[0].config })).toMatchObject({
+    ok: false,
+    error: expect.stringMatching(/Test Connection/),
+  });
+});
+
+it("rescans only replace available channels, never reassigning a missing one", () => {
+  const migrated = editDevice(legacy, { ...edited, thermoworksRows: [row] });
+  if (!migrated.ok) throw new Error(migrated.error);
+  const result = editDevice(migrated.probeMap, {
+    ...edited,
+    originalName: "Renamed",
+    config: {
+      ...cloud.config,
+      channel_labels: { TWC_one_00: "Purple — Updated" },
+    },
+  });
+  if (!result.ok) throw new Error(result.error);
+  expect(result.probeMap.probe_info).toEqual(migrated.probeMap.probe_info);
+  expect(result.probeMap.probe_devices[0].ports).toEqual(["TWC_one_00", "TWC_two_01"]);
+  expect(devicePortOptions(result.probeMap).filter((o) => o.value.startsWith("Renamed:"))).toEqual([
+    {
+      value: "Renamed:TWC_one_00",
+      label: "Renamed -> Purple — Updated",
+      cloudName: "Purple — Updated",
+    },
   ]);
 });
 

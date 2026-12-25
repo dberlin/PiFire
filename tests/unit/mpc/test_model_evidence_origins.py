@@ -164,6 +164,38 @@ def test_discontinuity_or_probe_target_discards_a_pending_validation_origin() ->
         assert evaluator.pending_origins == ()
 
 
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"safety_inhibited": True},
+        {"lid_open": True},
+        {"manual_override": True},
+        {"output_source": "manual-override"},
+        {"stale": True},
+        {"skipped": True},
+        {"reset": True},
+        {"probe_valid": False},
+        {"allocation_join_reason": "unknown-actuation"},
+        {"calibration_stage": "coast"},
+        {"probe_q": 0.05, "baseline_q": 0.2},
+        {"frame_start_s": 100.001, "frame_end_s": 120.001},
+    ],
+)
+def test_ineligible_target_cannot_complete_a_forecast(changes) -> None:
+    evaluator = CausalForecastEvaluator(role_generation=7, candidate_generation=11)
+    evaluator.register(_origin(0, 100))
+    for sequence in range(1, 5):
+        evaluator.observe(_frame(sequence))
+    assert evaluator.observe(replace(_frame(5), **changes)) == ()
+    assert evaluator.pending_origins == ()
+    assert evaluator.completed_origins == ()
+
+
+def test_wrong_generation_type_cannot_alias_a_valid_role() -> None:
+    with pytest.raises(ValueError, match="role_generation"):
+        replace(_origin(0, 100), role_generation=True)
+
+
 def test_probe_frame_is_eligible_for_fitting_but_forbidden_as_a_causal_origin() -> None:
     evaluator = CausalForecastEvaluator(role_generation=7, candidate_generation=11)
     probe_origin = _origin(0, 100, calibration_fit=True)

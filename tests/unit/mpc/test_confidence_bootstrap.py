@@ -97,6 +97,9 @@ def test_grouped_blocks_are_scientifically_distinct_from_independent_rows() -> N
             record,
             payload=replace(
                 record.payload,
+                incumbent_prediction_c=record.payload.observed_temperature_c - 1.0,
+                challenger_prediction_c=record.payload.observed_temperature_c
+                - (0.1 if record.cook_id == "cook-a" else 0.9),
                 challenger_error_c=0.1 if record.cook_id == "cook-a" else 0.9,
                 incumbent_error_c=1.0,
             ),

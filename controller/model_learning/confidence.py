@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from math import isfinite, sqrt
+from math import isclose, isfinite, sqrt
 
 import numpy as np
 
@@ -328,7 +328,7 @@ def _records(evidence: Sequence[object]) -> tuple[tuple[ModelEvidenceRecord, ...
 
 
 def _origins(records: Sequence[ModelEvidenceRecord]) -> tuple[tuple[_Origin, ...], bool]:
-    unique: dict[tuple[str, str, int, int, int, int], _Origin] = {}
+    unique: dict[tuple[str, str, int, int, int], _Origin] = {}
     conflict = False
     for record in records:
         if (
@@ -341,7 +341,22 @@ def _origins(records: Sequence[ModelEvidenceRecord]) -> tuple[tuple[_Origin, ...
         if payload.horizon_seconds is None:
             conflict = True
             continue
-        if record.model_digest != payload.challenger_digest or record.provenance_digest != payload.incumbent_digest:
+        if (
+            record.model_digest != payload.challenger_digest
+            or record.provenance_digest != payload.incumbent_digest
+            or not isclose(
+                payload.incumbent_error_c,
+                payload.observed_temperature_c - payload.incumbent_prediction_c,
+                rel_tol=0.0,
+                abs_tol=1e-12,
+            )
+            or not isclose(
+                payload.challenger_error_c,
+                payload.observed_temperature_c - payload.challenger_prediction_c,
+                rel_tol=0.0,
+                abs_tol=1e-12,
+            )
+        ):
             conflict = True
             continue
         identity = (
@@ -350,7 +365,6 @@ def _origins(records: Sequence[ModelEvidenceRecord]) -> tuple[tuple[_Origin, ...
             record.role_generation,
             payload.horizon_seconds,
             payload.origin_sequence,
-            payload.completion_time_ms,
         )
         origin = _Origin(record, payload)
         prior = unique.get(identity)

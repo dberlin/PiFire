@@ -5,25 +5,30 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, is_dataclass
 from enum import Enum
+from functools import partial
 from typing import cast
+
+from pydantic import JsonValue
 
 from common.cook_diagnostics import ControllerLearningReport
 from common.model_evidence import (
     MODEL_EVIDENCE_SCHEMA_VERSION,
     ActivationLifecycleEvidence,
     CandidateAssessmentEvidence,
+    ChallengerRoundEvidence,
     ConfidenceDecisionEvidence,
     FitLifecycleEvidence,
     LearningFailureEvidence,
     ModelEvidenceRecord,
     SchemaInvalidationEvidence,
+    SessionSummaryEvidence,
 )
-from common.mpc_learning import MPC_FORECAST_HORIZON_SECONDS
-from common.persistence.protocols import JsonValue
+from common.mpc_learning import MPC_FORECAST_HORIZON_SECONDS, MPC_OBSERVATION_FRAME_S
 from common.web_contracts.learning import ModelEvidenceReport
 
 from .contracts import (
@@ -91,7 +96,7 @@ def _canonical_bytes(value: object) -> bytes:
     ).encode("utf-8")
 
 
-def _latest(records: Sequence[ModelEvidenceRecord], payload_type: type):
+def _latest(records: Sequence[ModelEvidenceRecord], payload_type: type | tuple[type, ...]):
     return next((record for record in reversed(records) if isinstance(record.payload, payload_type)), None)
 
 
@@ -244,6 +249,117 @@ class LearningReport:
         return value
 
 
+@dataclass(frozen=True, slots=True)
+class _BackendObservation:
+    status: Mapping[str, object]
+    control: Mapping[str, object]
+    errors: tuple[str, ...]
+
+
+def _publishing_challenger(
+    state: object,
+    checkpoint: Mapping[str, object],
+    records: Sequence[ModelEvidenceRecord],
+    live: Mapping[str, object],
+    observation: _BackendObservation,
+) -> bool:
+    """Prove one committed learning transition ahead of Hold's next checkpoint.
+
+    Learning writes off-path; the runner publishes its snapshot with the next
+    control result. Never carry this inference past another observed frame,
+    across cooks, or into recovery, qualification or activation.
+    """
+    from common.persistence.model_challenger import ModelChallengerState
+
+    status = observation.status
+    if (
+        not isinstance(state, ModelChallengerState)
+        or not isinstance(observation.control, Mapping)
+        or not isinstance(status, Mapping)
+        or observation.control.get("mode") != "Hold"
+        or status.get("mode") != "Hold"
+        or status.get("running") is not True
+    ):
+        return False
+    stamp = status.get("clock_stamp")
+    observed = stamp.get("observed_wall_s") if isinstance(stamp, Mapping) else None
+    start = status.get("start_time")
+    now = time.time()
+    summary = _latest(records, SessionSummaryEvidence)
+    identities = checkpoint.get("identities")
+    if (
+        not isinstance(start, (float, int))
+        or isinstance(start, bool)
+        or not isinstance(observed, (float, int))
+        or isinstance(observed, bool)
+        or not 0 <= now - observed < MPC_OBSERVATION_FRAME_S
+        or not 0 <= now - state.updated_ms / 1000 < MPC_OBSERVATION_FRAME_S
+        or summary is None
+        or summary.cook_id is None
+        or summary.cook_id != observation.control.get("cook_id")
+        or not start * 1000 <= summary.timestamp_ms <= state.updated_ms
+        or summary.model_digest != state.incumbent.model_digest
+        or summary.role_generation != state.incumbent.role_generation
+        or not isinstance(identities, Mapping)
+        or identities.get("active_digest") != state.incumbent.model_digest
+        or identities.get("active_generation") != state.incumbent.role_generation
+        or checkpoint.get("active_pair") != state.incumbent.to_dict()
+        or live.get("checkpoint_digest") != state.incumbent.model_digest
+        or live.get("role_generation") != state.incumbent.role_generation
+        or live.get("candidate_digest") not in (None, state.candidate.model_digest)
+        or live.get("candidate_generation") not in (None, state.candidate.candidate_generation)
+        or live.get("origin") not in (None, state.origin.value)
+        or live.get("status") not in ("evaluating", "collecting", "fitting")
+        or live.get("pending_persistence")
+        or live.get("pending_swap")
+    ):
+        return False
+
+    reference = checkpoint.get("challenger_authority")
+    transition = _latest(records, (FitLifecycleEvidence, ChallengerRoundEvidence))
+    if (
+        transition is None
+        or transition.session_id != summary.session_id
+        or transition.cook_id != summary.cook_id
+        or transition.model_digest != state.candidate.model_digest
+        or transition.provenance_digest != state.incumbent.model_digest
+        or transition.role_generation != state.incumbent.role_generation
+    ):
+        return False
+    payload = transition.payload
+    if isinstance(payload, FitLifecycleEvidence):
+        return (
+            reference is None
+            and state.phase == "evaluating"
+            and state.revision == state.evaluation_round == state.evaluation_epoch == 0
+            and state.last_decision_id is None
+            and summary.timestamp_ms <= transition.timestamp_ms <= state.created_ms == state.updated_ms
+            and payload.status == "succeeded"
+            and payload.error is None
+            and payload.request_id == state.fit_lineage.request_id
+            and payload.fit_corpus_digest == state.fit_corpus.corpus_digest
+            and payload.origin == state.origin.value
+            and payload.policy == state.policy.value
+        )
+    return (
+        isinstance(payload, ChallengerRoundEvidence)
+        and reference == {"challenger_id": state.challenger_id, "revision": state.revision - 1}
+        and transition.timestamp_ms == state.updated_ms
+        and transition.evidence_id == state.last_evidence_id
+        and payload.challenger_id == state.challenger_id
+        and payload.decision_id == state.last_decision_id
+        and payload.evaluation_epoch == state.evaluation_epoch
+        and payload.evaluation_round == state.evaluation_round
+        and payload.incumbent_digest == state.incumbent.model_digest
+        and payload.candidate_digest == state.candidate.model_digest
+        and payload.completed_horizon_seconds == MPC_FORECAST_HORIZON_SECONDS
+        and (
+            (payload.accepted and state.phase == "evaluating")
+            or (not payload.accepted and state.phase == "retired" and state.retirement_reason == "evaluation-lost")
+        )
+    )
+
+
 def build_learning_report(
     evidence: Sequence[ModelEvidenceRecord],
     *,
@@ -253,6 +369,7 @@ def build_learning_report(
     calibration_command_high_water: int,
     checkpoint: object = None,
     challenger_state: object = None,
+    _observation: _BackendObservation | None = None,
 ) -> LearningReport:
     """Project append-ordered ledger, durable authorities, live phases, and calibration once."""
 
@@ -268,13 +385,13 @@ def build_learning_report(
     )
     current_records = tuple(record for record in records if record.schema_version == MODEL_EVIDENCE_SCHEMA_VERSION)
 
-    errors: list[str] = []
+    errors = [] if _observation is None else list(_observation.errors)
     if checkpoint_map:
         try:
             checkpoint_map = _validated_checkpoint(checkpoint_map)
         except TypeError, ValueError:
             errors.append("checkpoint-schema-invalid")
-    elif checkpoint_required or (not activation and not live):
+    elif "checkpoint-schema-invalid" not in errors and (checkpoint_required or (not activation and not live)):
         errors.append("checkpoint-missing")
     challenger = _challenger_projection(challenger_state)
     if challenger.get("phase") == "retired":
@@ -289,9 +406,20 @@ def build_learning_report(
         }
     )
     if challenger_reference != expected_reference:
-        if challenger_reference is not None or challenger:
+        if (
+            not errors
+            and _observation is not None
+            and _publishing_challenger(challenger_state, checkpoint_map, current_records, live, _observation)
+        ):
+            if challenger and challenger_reference is None and live.get("status") == "fitting":
+                live.update(status="evaluating", fit_status="succeeded")
+            elif not challenger and live.get("status") == "evaluating":
+                # The rejected candidate is retired, even if the last control
+                # result still described its evaluation.
+                live.update(status="collecting", candidate_digest=None, candidate_generation=None, checks={})
+        else:
             errors.append("challenger-reference-mismatch")
-        challenger = {}
+            challenger = {}
 
     try:
         status = _enum_value(
@@ -491,9 +619,8 @@ def build_learning_report(
             "evidence_decision_id",
             activation_authority.get("decision_id"),
         )
-        lifecycle_decision_matches = (
-            not activation_authority or lifecycle_record.payload.decision_id == activation_decision_id
-        )
+        lifecycle_payload = cast(ActivationLifecycleEvidence, lifecycle_record.payload)
+        lifecycle_decision_matches = not activation_authority or lifecycle_payload.decision_id == activation_decision_id
         if not lifecycle_identity_matches or not lifecycle_decision_matches:
             lifecycle_record = None
     lifecycle = None if lifecycle_record is None else cast(ActivationLifecycleEvidence, lifecycle_record.payload)
@@ -772,35 +899,64 @@ def build_learning_artifact(
 def backend_learning_report() -> tuple[LearningReport, tuple[ModelEvidenceRecord, ...]]:
     """Read every backend authority once and return its one cached projection."""
 
+    from common import datastore
     from common.controller_model_state import ControllerModelStore
-    from common.persistence.control import (
-        mpc_calibration_command_revision,
-    )
+    from common.persistence.control import mpc_calibration_command_revision, read_control, read_pending_control_writes
     from common.persistence.model_challenger import read_model_challenger
     from common.persistence.model_evidence import read_model_activation, read_model_evidence
     from common.persistence.runtime import (
         read_status,
     )
 
-    records = tuple(read_model_evidence())
-    status = read_status()
+    # Take a single deferred SQLite read snapshot. BEGIN IMMEDIATE would
+    # unnecessarily exclude the controller writer. Never use a staged or
+    # cached checkpoint to patch over missing or corrupt persisted bytes.
+    connection = datastore.connection()
+    connection.execute("SAVEPOINT learning_report")
+    errors = []
+    try:
+        records = tuple(read_model_evidence())
+        status = read_status()
+        try:
+            challenger = read_model_challenger()
+        except ValueError:
+            challenger = None
+            errors.append("challenger-schema-invalid")
+        try:
+            checkpoint = ControllerModelStore().load_strict("mpc")
+        except ValueError:
+            checkpoint = None
+            errors.append("checkpoint-schema-invalid")
+        activation = read_model_activation()
+        control = read_control()
+        high_water = mpc_calibration_command_revision(control, read_pending_control_writes())
+    finally:
+        connection.execute("RELEASE learning_report")
     live = None
     if isinstance(status, Mapping):
         direct = status.get("learning")
         controller = status.get("controller")
         nested = controller.get("learning") if isinstance(controller, Mapping) else None
         live = direct if isinstance(direct, Mapping) else nested
-    try:
-        challenger = read_model_challenger()
-    except ValueError:
-        challenger = None
-    report = current_learning_report(
+    reference = checkpoint.get("challenger_authority") if checkpoint else None
+    expected = (
+        None
+        if challenger is None or challenger.phase == "retired"
+        else {"challenger_id": challenger.challenger_id, "revision": challenger.revision}
+    )
+    # An unresolved transition is time-sensitive: never cache the result
+    # beyond this read or let a cached projection mask a stalled writer.
+    project = current_learning_report
+    if errors or reference != expected:
+        observation = _BackendObservation(status, control, tuple(errors))
+        project = partial(build_learning_report, _observation=observation)
+    report = project(
         records,
-        activation_state=read_model_activation(),
-        checkpoint=ControllerModelStore().load("mpc"),
+        activation_state=activation,
+        checkpoint=checkpoint,
         checkpoint_required=True,
         live_status=live,
-        calibration_command_high_water=mpc_calibration_command_revision(),
+        calibration_command_high_water=high_water,
         challenger_state=challenger,
     )
     return report, records

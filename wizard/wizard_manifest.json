@@ -2965,11 +2965,11 @@
       },
       "thermoworks_cloud": {
         "friendly_name": "ThermoWorks Cloud",
-        "filename": "thermoworks_cloud",
-        "description": "Read temperatures from ThermoWorks Cloud. Enter an API key and click Test Connection to find your devices and named probes.",
+        "filename": "thermoworks_account",
+        "description": "PiFire automatically discovers every device and channel in your ThermoWorks Cloud account. You choose which probes to add or update.",
         "default": false,
         "image": "default.png",
-        "py_dependencies": ["thermoworks-cloud>=2.0.1"],
+        "py_dependencies": [],
         "apt_dependencies": [],
         "command_list": [],
         "settings_dependencies": {
@@ -2981,31 +2981,23 @@
           }
         },
         "device_specific": {
-          "ports": ["TWC0", "TWC1", "TWC2", "TWC3", "TWC4", "TWC5", "TWC6", "TWC7"],
+          "ports": [],
           "type": "network",
           "config": [
             {
               "label": "api_key",
               "friendly_name": "API Key",
-              "description": "Create a key in ThermoWorks Cloud → Settings → Account Settings → Integrations. Then click Test Connection and select your device.",
+              "description": "Create a key in ThermoWorks Cloud → Settings → Account Settings → Integrations. Paste it here to discover all channels.",
               "type": "string",
               "default": "",
               "hidden": false
             },
             {
-              "label": "device_serial",
-              "friendly_name": "Device Serial",
-              "description": "The serial number of the ThermoWorks device this entry reads from. This should be discovered by clicking Test Connection.",
+              "label": "channel_labels",
+              "friendly_name": "Channel Names",
+              "description": "Names of the channels discovered across your ThermoWorks Cloud account.",
               "type": "string",
-              "default": "",
-              "hidden": true
-            },
-            {
-              "label": "num_probes",
-              "friendly_name": "Number of Probes",
-              "description": "The number of channels this ThermoWorks device has. This should be discovered by clicking Test Connection.",
-              "type": "int",
-              "default": 0,
+              "default": null,
               "hidden": true
             },
             {

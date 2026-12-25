@@ -25,7 +25,7 @@ export async function getProbeModules(baseUrl: string): Promise<ProbeModuleCatal
 function explain(status: number, body: ProbeMapErrorResponse): string {
   switch (body.message) {
     case "system_active":
-      return "Stop the grill before changing probe configuration.";
+      return "The pit probe, its inputs and their devices cannot be changed while the grill is running.";
     case "modules_require_install":
       return `These probe modules need the setup wizard to install their dependencies first: ${(
         body.modules ?? []

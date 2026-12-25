@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -16,21 +17,27 @@ from common.model_evidence import (
     MODEL_EVIDENCE_SCHEMA_VERSION,
     ActivationLifecycleEvidence,
     CandidateAssessmentEvidence,
+    ChallengerRoundEvidence,
     EvidenceKind,
+    FitLifecycleEvidence,
     ModelEvidenceRecord,
     RecorderGapEvidence,
     SchemaInvalidationEvidence,
+    SessionSummaryEvidence,
 )
-from common.mpc_learning import MPC_FORECAST_HORIZON_SECONDS
+from common.mpc_learning import MPC_FORECAST_HORIZON_SECONDS, MPC_OBSERVATION_FRAME_S
+from common.persistence.control import write_control_snapshot
 from common.persistence.control_trace import read_control_trace_session
 from common.persistence.model_challenger import (
     ModelChallengerState,
     abort_model_challenger_activation,
+    complete_model_challenger_round,
     create_model_challenger,
     read_model_challenger,
     retire_model_challenger,
 )
-from common.persistence.model_evidence import read_model_evidence
+from common.persistence.model_evidence import append_model_evidence, read_model_evidence
+from common.persistence.runtime import write_status
 from controller.model_learning import report as report_module
 from controller.model_learning.activation import (
     GreyControlPairDescriptor,
@@ -1087,6 +1094,148 @@ def test_missing_and_incompatible_authority_are_explicit_terminal_states() -> No
     assert missing["errors"] == ["checkpoint-missing"]
     assert incompatible["status"] == "error"
     assert incompatible["errors"] == ["checkpoint-schema-invalid"]
+
+
+@pytest.mark.parametrize("transition", ("fit", "win", "loss"))
+def test_live_hold_reports_only_ledger_proven_unpublished_transitions(ds, monkeypatch, transition) -> None:
+    controller = Controller(dict(DEFAULT_MPC_CONFIG), "C", {"u_min": 0.1, "u_max": 0.9})
+    try:
+        incumbent = controller.active_control_pair.descriptor
+        checkpoint = controller.get_model_snapshot()
+    finally:
+        controller.close()
+    state = create_model_challenger(_stored_challenger(phase="evaluating", incumbent=incumbent))
+    control = {"mode": "Hold", "cook_id": "hold-cook"}
+    write_control_snapshot(control, origin="test")
+    if transition != "fit":
+        checkpoint["challenger_authority"] = {"challenger_id": state.challenger_id, "revision": 0}
+    store = ControllerModelStore()
+    assert store.save("mpc", checkpoint)
+    status = {
+        "mode": "Hold",
+        "running": True,
+        "start_time": 0.1,
+        "clock_stamp": {"observed_wall_s": 2.0},
+        "learning": {
+            "status": "evaluating",
+            "fit_status": "succeeded",
+            "role_generation": incumbent.role_generation,
+            "candidate_generation": state.candidate.candidate_generation,
+            "candidate_digest": state.candidate.model_digest,
+            "checkpoint_digest": incumbent.model_digest,
+            "origin": state.origin.value,
+        },
+    }
+    if transition == "fit":
+        status["learning"].update(status="fitting", fit_status="running", candidate_digest=None)
+    write_status(status)
+    monkeypatch.setattr(time, "time", lambda: 2.0)
+    context = {
+        "session_id": "hold-session",
+        "cook_id": "hold-cook",
+        "role_generation": incumbent.role_generation,
+    }
+    summary = ModelEvidenceRecord(
+        **context,
+        evidence_id="frame",
+        kind=EvidenceKind.SESSION_SUMMARY,
+        timestamp_ms=800,
+        model_digest=incumbent.model_digest,
+        provenance_digest=None,
+        payload=SessionSummaryEvidence(
+            accepted_observations=1, rejected_observations=0, completed_origins=0, rejection_reasons=()
+        ),
+    )
+    fit = ModelEvidenceRecord(
+        **context,
+        evidence_id="fit",
+        kind=EvidenceKind.FIT_LIFECYCLE,
+        timestamp_ms=999,
+        model_digest=state.candidate.model_digest,
+        provenance_digest=incumbent.model_digest,
+        payload=FitLifecycleEvidence(
+            request_id=state.fit_lineage.request_id,
+            origin=state.origin.value,
+            policy=state.policy.value,
+            fit_corpus_digest=state.fit_corpus.corpus_digest,
+            status="succeeded",
+            error=None,
+        ),
+    )
+    append_model_evidence((summary,))
+    if transition == "fit":
+        assert backend_learning_report()[0].as_dict()["errors"] == ["challenger-reference-mismatch"]
+    append_model_evidence((fit,))
+    if transition != "fit":
+        state = complete_model_challenger_round(
+            expected_revision=0,
+            evidence=ModelEvidenceRecord(
+                **context,
+                evidence_id="round",
+                kind=EvidenceKind.CHALLENGER_ROUND,
+                timestamp_ms=1_500,
+                model_digest=state.candidate.model_digest,
+                provenance_digest=incumbent.model_digest,
+                payload=ChallengerRoundEvidence(
+                    challenger_id=state.challenger_id,
+                    evaluation_epoch=0,
+                    evaluation_round=1,
+                    decision_id="decision",
+                    accepted=transition == "win",
+                    incumbent_digest=incumbent.model_digest,
+                    candidate_digest=state.candidate.model_digest,
+                    required_horizon_seconds=_REQUIRED_HORIZON_SECONDS,
+                    completed_horizon_seconds=_REQUIRED_HORIZON_SECONDS,
+                ),
+            ),
+        )
+
+    report = backend_learning_report()[0].as_dict()
+    assert report["errors"] == []
+    if transition == "loss":
+        assert report["status"] == "collecting"
+        assert report["candidate"] is None
+        assert report["identities"]["candidate_digest"] is None
+    else:
+        assert report["status"] == "evaluating"
+        assert report["fit"]["status"] == "succeeded"
+        assert report["candidate"]["challenger_id"] == state.challenger_id
+        assert report["evaluation"]["round"] == state.evaluation_round
+    assert store.load_strict("mpc") == checkpoint
+    write_control_snapshot({**control, "cook_id": "another-cook"}, origin="test")
+    assert backend_learning_report()[0].as_dict()["errors"] == ["challenger-reference-mismatch"]
+    write_control_snapshot(control, origin="test")
+    write_status({**status, "running": False})
+    assert backend_learning_report()[0].as_dict()["errors"] == ["challenger-reference-mismatch"]
+    write_status(status)
+    monkeypatch.setattr(time, "time", lambda: 2.0 + MPC_OBSERVATION_FRAME_S)
+    assert backend_learning_report()[0].as_dict()["errors"] == ["challenger-reference-mismatch"]
+    monkeypatch.setattr(time, "time", lambda: 2.0)
+    checkpoint.update(revision=2, challenger_authority={"challenger_id": "foreign", "revision": 0})
+    assert store.save("mpc", checkpoint)
+    assert backend_learning_report()[0].as_dict()["errors"] == ["challenger-reference-mismatch"]
+    checkpoint.update(
+        revision=3,
+        challenger_authority=(
+            None if transition == "loss" else {"challenger_id": state.challenger_id, "revision": state.revision}
+        ),
+    )
+    assert store.save("mpc", checkpoint)
+    assert backend_learning_report()[0].as_dict()["errors"] == []
+
+
+def test_unreferenced_corrupt_challenger_is_not_a_missing_challenger(ds) -> None:
+    from common import datastore
+
+    controller = Controller(dict(DEFAULT_MPC_CONFIG), "C", {"u_min": 0.1, "u_max": 0.9})
+    try:
+        assert ControllerModelStore().save("mpc", controller.get_model_snapshot())
+    finally:
+        controller.close()
+    assert backend_learning_report()[0].as_dict()["errors"] == []
+    create_model_challenger(_stored_challenger(phase="evaluating"))
+    datastore.execute_write("UPDATE model_challenger_state SET revision=revision+1")
+    assert backend_learning_report()[0].as_dict()["errors"] == ["challenger-schema-invalid"]
 
 
 def test_real_fit_submission_persists_queued_lifecycle_for_restart_report(ds) -> None:

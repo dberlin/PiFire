@@ -205,10 +205,10 @@ def test_artifact_generation_failure_is_read_only_and_returns_an_explicit_error(
     assert read_model_activation() == before
 
 
-def test_report_route_exposes_the_accepted_calibration_command_high_water(client, monkeypatch):
-    from common.persistence import control as control_persistence
+def test_report_route_exposes_the_accepted_calibration_command_high_water(client):
+    from common.persistence.control import read_control, write_control_snapshot
 
-    monkeypatch.setattr(control_persistence, "mpc_calibration_command_revision", lambda: 7)
+    write_control_snapshot({**read_control(), "mpc_calibration": {"revision": 7}}, origin="test")
 
     response = client.get("/api/model-evidence/report")
 

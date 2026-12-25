@@ -80,7 +80,7 @@ from controller.model_learning.contracts import (
     FrameObservation,
     activation_policy_for_origin,
 )
-from controller.model_learning.grey_runtime import GreyLearningProcessOwner
+from controller.model_learning.grey_runtime import GreyLearningProcessOwner, GreyLearningRuntime
 from controller.model_learning.report import build_learning_report
 from controller.mpc import Controller
 from controller.mpc_config import DEFAULT_MPC_CONFIG
@@ -1083,7 +1083,6 @@ def _evaluation_frame(
     sequence: int,
     *,
     temperature_c: float,
-    probe_q: float = 0.0,
 ) -> FrameObservation:
     normalized_load = 0.55
     return FrameObservation(
@@ -1096,8 +1095,8 @@ def _evaluation_frame(
         ambient_c=_TRUTH.T_amb,
         requested_q=normalized_load,
         realized_q=normalized_load,
-        baseline_q=normalized_load - probe_q,
-        probe_q=probe_q,
+        baseline_q=normalized_load,
+        probe_q=0.0,
         allocated_q=normalized_load,
         requested_auger_duty=normalized_load,
         scheduled_on_s=normalized_load * FIT_CADENCE_S,
@@ -1182,8 +1181,9 @@ def _complete_winning_evaluation_round(
         )
         == expected_clocks
     )
-    # Probe-bearing completion frames remain valid causal outcomes but cannot
-    # themselves become forecast origins, leaving exactly one five-horizon round.
+    # Observe the future of exactly the frozen origin above. Feed passive
+    # frames to the same learner without registering overlapping predictions:
+    # injecting a calibration pulse to suppress new origins invalidates the round.
     completed: list[ForecastOriginEvidence] = []
     for sequence in range(
         origin_sequence + 1,
@@ -1191,19 +1191,13 @@ def _complete_winning_evaluation_round(
     ):
         forecast = expected.get(sequence)
         temperature_c = 100.0 if forecast is None else forecast.challenger_prediction_c
-        observation = runtime.observe_frame(
-            _evaluation_frame(
-                sequence,
-                temperature_c=temperature_c,
-                probe_q=0.01,
-            ),
+        observation = learning.observe_completed_frame(
+            _evaluation_frame(sequence, temperature_c=temperature_c),
+            identifiability=1.0,
         )
-        assert observation is not None
+        assert observation.history.accepted
         completed.extend(
-            cast(
-                tuple[ForecastOriginEvidence, ...],
-                observation["forecast_origin_evidence"],
-            ),
+            GreyLearningRuntime._completed_forecast_evidence(value) for value in observation.completed_forecasts
         )
     assert (
         tuple((item.horizon_seconds, item.prediction_steps, item.observation_frames) for item in completed)

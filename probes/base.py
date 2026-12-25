@@ -147,15 +147,26 @@ class ProbeInterface:
             self.transient = True
         else:
             self.transient = False
+        self.remap_ports(probe_info)
+        self._init_device_with_retries()
+
+    def remap_ports(self, probe_info):
+        """Change logical ports between samples without touching the hardware."""
+        old_map = getattr(self, "port_map", {})
+        old_profiles = getattr(self, "probe_profiles", {})
         self.set_profiles(probe_info)
         self._build_port_map(probe_info)
         self._build_output_data(probe_info)
-        self._build_ports()
+        retained = {}
+        for port, label in self.port_map.items():
+            if old_map.get(port) == label and old_profiles[port] == self.probe_profiles[port]:
+                self.probe_profiles[port] = old_profiles[port]
+                retained[port] = self.port_filters[port]
+        self._build_ports(retained)
         self.primary_port = None
         self.food_ports = []
         self.aux_ports = []
         self._discover_port_types(probe_info)
-        self._init_device_with_retries()
 
     def _init_device(self):
         self.time_delay = 0
@@ -220,11 +231,30 @@ class ProbeInterface:
         for port in self.port_map:
             self.output_data["tr"][self.port_map[port]] = 0
 
-    def _build_ports(self):
-        """Build ports objects."""
-        self.port_filters = {}
+    def _build_ports(self, retained=None):
+        """Build filters only for new or remapped ports."""
+        self.port_filters = retained if retained is not None else {}
         for port in self.port_map:
-            self.port_filters[port] = TempKalman(units=self.units)
+            if port not in self.port_filters:
+                self.port_filters[port] = TempKalman(units=self.units)
+
+    def _read_indexed_ports(self, values, units):
+        """BLE frames use physical channel order, even when a port is unmapped."""
+        for index, port in enumerate(self.device_info["ports"]):
+            if port not in self.port_map:
+                continue
+            value = values[index] if values is not None and index < len(values) else None
+            if units != self.units:
+                value = self._to_celsius(value) if units == "F" else self._to_fahrenheit(value)
+            label = self.port_map[port]
+            self.output_data["tr"][label] = 0
+            if port == self.primary_port:
+                self.output_data["primary"][label] = value
+            elif port in self.food_ports:
+                self.output_data["food"][label] = value
+            elif port in self.aux_ports:
+                self.output_data["aux"][label] = value
+        return self.output_data
 
     def _temp_to_resistance(self, temp, probe_profile):
         """
@@ -334,9 +364,17 @@ class ProbeInterface:
             port_values[port] = self.device.read_voltage(port)
 
             """ Convert Voltage to Temperature and Tr """
-            port_values[port], self.output_data["tr"][self.port_map[port]] = self._voltage_to_temp(
-                port_values[port], self.probe_profiles[port], port=port
-            )
+            try:
+                port_values[port], self.output_data["tr"][self.port_map[port]] = self._voltage_to_temp(
+                    port_values[port], self.probe_profiles[port], port=port
+                )
+            except ArithmeticError, KeyError, TypeError, ValueError:
+                # An empty or invalid food calibration on a shared ADC must
+                # not discard the board's independent pit temperature.
+                if port not in self.food_ports:
+                    raise
+                port_values[port] = None
+                self.output_data["tr"][self.port_map[port]] = 0
 
             """ Store the raw temperature; Kalman filtering is applied centrally in
 			ProbesMain.read_probes() via apply_filters() so every probe module gets it. """
@@ -424,13 +462,16 @@ class ProbeInterface:
 
     def set_profiles(self, probe_info):
         """Set the probe profile for each of the probes."""
-        self.probe_profiles = {}
+        profiles = {}
         for port in self.device_info["ports"]:
             for probe in probe_info:
                 if probe["device"] == self.device_info["device"] and probe["port"] == port:
-                    self.probe_profiles[port] = probe["profile"]
-                    self.probe_profiles[port]["Rd"] = int(self.device_info["config"].get(port + "_rd", 10000))
-                    self.probe_profiles[port]["Vs"] = float(self.device_info["config"].get("voltage_ref", 3.28))
+                    profiles[port] = {
+                        **probe["profile"],
+                        "Rd": int(self.device_info["config"].get(port + "_rd", 10000)),
+                        "Vs": float(self.device_info["config"].get("voltage_ref", 3.28)),
+                    }
+        self.probe_profiles = profiles
 
     def get_port_map(self):
         return self.port_map

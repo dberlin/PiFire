@@ -199,6 +199,18 @@ def test_pause_and_resume_emit_auditable_zero_probe_decisions():
     assert resumed.events[-1].kind == "resumed"
 
 
+def test_resume_cannot_reissue_a_probe_at_the_stage_deadline():
+    coordinator, initial = start()
+    assert initial.probe_q != 0.0
+    coordinator.pause()
+    resumed = coordinator.resume(context(now_s=coordinator.config.stage_timeout_s))
+    assert not resumed.active
+    assert resumed.probe_q == 0.0
+    assert resumed.command_action == "resume"
+    assert resumed.events[-1].kind == "stage_timeout"
+    assert coordinator.advance(context(now_s=3_601.0)) == resumed
+
+
 def test_stop_and_timeout_return_zero_probe_immediately_and_timeout_never_extends():
     coordinator, _ = start()
     stopped = coordinator.stop(context(now_s=1.0))

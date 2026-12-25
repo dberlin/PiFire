@@ -181,6 +181,21 @@ def test_meater_exp_close_stops_the_threads_and_disconnects(meater_exp):
     assert device.device_setup is False
 
 
+@pytest.mark.parametrize("driver", ["ibbq", "meater", "meater_exp"])
+def test_deleting_first_food_port_does_not_shift_pit_to_its_channel(driver, request, monkeypatch):
+    module = request.getfixturevalue(driver)
+    monkeypatch.setattr(module.ReadProbes, "_init_device", lambda self: None)
+    info = {"device": "BT", "config": {}, "ports": ["Tip", "Ambient"]}
+    pit = {"device": "BT", "port": "Ambient", "label": "Pit", "type": "Primary", "profile": {}}
+    food = {**pit, "port": "Tip", "label": "Food", "type": "Food"}
+    reader = module.ReadProbes([food, pit], info, "F" if driver == "meater_exp" else "C")
+    reader.device = types.SimpleNamespace(get_port_values=lambda: [40, 120])
+    reader.time_delay = 0
+    assert reader.read_all_ports({})["primary"] == {"Pit": 120}
+    reader.remap_ports([pit])
+    assert reader.read_all_ports({})["primary"] == {"Pit": 120}
+
+
 def test_meater_exp_close_before_the_setup_thread_ran_is_harmless(meater_exp):
     """probeHandler is created inside _setup_device, not __init__, so a device
     closed before that thread got going has no handler at all."""

@@ -11,7 +11,7 @@
 // LOCATOR DISCIPLINE: every getByRole below is scoped by getByRole("region")
 // or carries exact: true. "Save probe configuration" and "Save" are different
 // buttons on this page; do not shorten the name.
-import { expect, test } from "@playwright/test";
+import { expect, type Page, test } from "@playwright/test";
 
 import { ensureStopped, expectCurrentMatchesProbeMap } from "./helpers";
 
@@ -23,64 +23,26 @@ test.beforeAll(async ({ request }) => {
   expect(original).toBeTruthy();
 });
 
-// Putting the map back in SETTINGS is only half the restore -- and the missing
-// half used to take the rest of the suite down with it.
-//
-// control.py republishes the `current` blob -- the label -> temperature map the
-// socket payload is assembled from -- only while it is in a RUNNING mode; in
-// Stop it keeps the labels the last running mode left. The socket payload
-// builder indexes `current` by the labels the probe map declares
-// (blueprints/mobile/socket_io.py::_get_probe_data), so once the two disagree it
-// raises KeyError inside the `connect` handler, python-socketio refuses every
-// connection, and roundtrip.spec.ts and settings.spec.ts -- which run next and
-// both need the dashboard's live data -- sit on "Connecting to PiFire…" until
-// they time out. Three failures, none of them in the file that caused them.
-//
-// The fix is the test ORDER below, not a repair here: as long as this file
-// never runs the grill while the map is renamed, `current` stays on the
-// original labels the whole time and the restore genuinely restores. The check
-// is what keeps that true -- reintroduce a running mode after the rename and it
-// fails HERE, naming the invariant, instead of two files later. Repairing it
-// instead (a Monitor pass after the restore) is what the earlier version did,
-// and it was worse: that ends a cook, and a cook end whose history store spans
-// a probe rename fails create_cookfile and plants a permanent error banner on
-// every page, which then breaks the layout gates.
+// A stopped controller may retain the labels from its last running tick.
+// Restore active edits in Monitor before the stopped rename test.
 test.afterAll(async ({ request }) => {
   const res = await request.post("/api/probe_map", { data: { probe_map: original } });
   expect(res.ok(), "restoring the original probe map failed").toBeTruthy();
   await expectCurrentMatchesProbeMap(request);
 });
 
-// FIRST, deliberately: this is the only test in the file that runs the
-// controller, and running it after the rename below is what froze `current` on
-// the renamed labels. See the afterAll.
-test("the tab refuses to save while the grill is running", async ({ page, request }) => {
-  await request.post("/api/set/mode/monitor");
-  try {
-    await page.goto("/settings/probes");
-    await expect(page.getByRole("alert").filter({ hasText: "Stop it before" })).toBeVisible({
-      timeout: 15000,
-    });
-    await expect(
-      page.getByRole("button", { name: "Save probe configuration", exact: true }),
-    ).toBeDisabled();
-  } finally {
-    await ensureStopped(request);
-  }
-});
+function probeRows(page: Page, type: "Primary" | "Food") {
+  return page
+    .getByRole("region", { name: "Probe ports" })
+    .getByRole("row")
+    .filter({ has: page.getByRole("cell", { name: type, exact: true }) });
+}
 
-test("renaming a probe round-trips to live settings", async ({ page, request }) => {
-  // The tab refuses to save while the grill runs; make sure it is stopped.
-  // ensureStopped (helpers.ts) polls rather than fire-and-forgetting, because
-  // control.py applies the mode change on its own tick.
-  await ensureStopped(request);
-
-  await page.goto("/settings/probes");
-  const ports = page.getByRole("region", { name: "Probe ports" });
-  await expect(ports).toBeVisible({ timeout: 15000 });
-
+async function renameProbe(page: Page, type: "Primary" | "Food") {
   const renamed = `E2E${Date.now().toString().slice(-6)}`;
-  await ports.getByRole("button", { name: "Edit", exact: true }).first().click();
+  const row = probeRows(page, type).first();
+  await expect(row).toBeVisible({ timeout: 15000 });
+  await row.getByRole("button", { name: "Edit", exact: true }).click();
   const form = page.getByRole("dialog", { name: "edit probe" });
   await form.getByLabel("Probe Name").fill(renamed);
   await form.getByRole("button", { name: "Save", exact: true }).click();
@@ -89,20 +51,61 @@ test("renaming a probe round-trips to live settings", async ({ page, request }) 
   await expect(save).toBeEnabled();
   await save.click();
   await expect(page.getByText("Applied ✓", { exact: true })).toBeVisible({ timeout: 10000 });
+  return renamed;
+}
 
+test("Monitor applies food probe edits while locking the pit and its device", async ({
+  page,
+  request,
+}) => {
+  await request.post("/api/set/mode/monitor");
+  try {
+    await page.goto("/settings/probes");
+    await expect(page.getByText(/pit probe.*locked during Monitor/i)).toBeVisible({
+      timeout: 15000,
+    });
+    const pit = probeRows(page, "Primary");
+    const device = await pit.getByRole("cell").nth(3).innerText();
+    const backingDevice = page
+      .getByRole("region", { name: "Probe devices" })
+      .getByRole("row")
+      .filter({ has: page.getByRole("cell", { name: device, exact: true }) });
+    for (const row of [pit, backingDevice]) {
+      await expect(row.getByRole("button", { name: "Edit", exact: true })).toBeDisabled();
+      await expect(row.getByRole("button", { name: "Delete", exact: true })).toBeDisabled();
+    }
+    const renamed = await renameProbe(page, "Food");
+    const after = (await (await request.get("/api/settings")).json()).settings;
+    expect(after.probe_settings.probe_map.probe_info).toContainEqual(
+      expect.objectContaining({ label: renamed, type: "Food" }),
+    );
+    await expectCurrentMatchesProbeMap(request);
+    expect((await (await request.get("/api/get/mode")).json()).data.mode).toBe("Monitor");
+  } finally {
+    try {
+      const restored = await request.post("/api/probe_map", { data: { probe_map: original } });
+      expect(restored.ok()).toBeTruthy();
+      await expectCurrentMatchesProbeMap(request);
+    } finally {
+      await ensureStopped(request);
+    }
+  }
+});
+
+test("renaming the pit while stopped round-trips to live settings", async ({ page, request }) => {
+  await ensureStopped(request);
+  await page.goto("/settings/probes");
+  const renamed = await renameProbe(page, "Primary");
   const after = (await (await request.get("/api/settings")).json()).settings;
-  const labels = after.probe_settings.probe_map.probe_info.map((p: { name: string }) => p.name);
-  expect(labels).toContain(renamed);
+  expect(after.probe_settings.probe_map.probe_info).toContainEqual(
+    expect.objectContaining({ label: renamed, type: "Primary" }),
+  );
   // wizard.py:230's regeneration, ported into apply_probe_map: the history
   // chart config must have followed the map.
   expect(Object.keys(after.history_page.probe_config).length).toBeGreaterThan(0);
   expect(Object.keys(after.history_page.probe_config)).toContain(renamed);
 });
 
-// Runs with the probe renamed and the map not yet restored, so the socket is
-// refused for its duration (see the afterAll). Nothing here reads live data --
-// the probes tab is fed over REST -- and this is the shape the file has always
-// had between the rename and the restore.
 test("the page fits 1280x720 without page scroll", async ({ page }) => {
   await page.goto("/settings/probes");
   await expect(page.getByRole("region", { name: "Probe devices" })).toBeVisible({ timeout: 15000 });

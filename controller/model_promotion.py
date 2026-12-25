@@ -279,9 +279,11 @@ class Verdict:
 
 def _finite(value):
     """`value` as a float, or None if it isn't one or isn't finite."""
+    if isinstance(value, bool):
+        return None
     try:
         f = float(value)
-    except TypeError, ValueError:
+    except TypeError, ValueError, OverflowError:
         return None
     return f if math.isfinite(f) else None
 
@@ -490,7 +492,8 @@ def evaluate(candidate, incumbent, *, candidate_rmse, incumbent_rmse, identifiab
     if n_delay > 0 and theta <= 0:
         return Verdict(False, "theta must be positive whenever n_delay enables the transport-delay chain")
 
-    if _finite(candidate_rmse) is None or float(candidate_rmse) <= 0:
+    candidate_rmse = _finite(candidate_rmse)
+    if candidate_rmse is None or candidate_rmse <= 0:
         return Verdict(False, "candidate RMSE must be a positive, finite number")
 
     # Ahead of everything below, and ahead of the no-incumbent shortcut, because
@@ -514,7 +517,8 @@ def evaluate(candidate, incumbent, *, candidate_rmse, incumbent_rmse, identifiab
     if incumbent_rmse is None:
         return Verdict(False, "incumbent RMSE is not recorded; cannot compare")
 
-    if _finite(incumbent_rmse) is None or float(incumbent_rmse) <= 0:
+    incumbent_rmse = _finite(incumbent_rmse)
+    if incumbent_rmse is None or incumbent_rmse <= 0:
         return Verdict(False, "incumbent RMSE must be a positive, finite number")
 
     for key in _INCUMBENT_KEYS:

@@ -1,9 +1,9 @@
 import type { ThermocoupleHealthView } from "@pifire/core/contracts/core";
-import type { ProbeModuleCatalog } from "@pifire/core/contracts/wizard";
+import type { ProbeMap, ProbeModuleCatalog } from "@pifire/core/contracts/wizard";
 import { afterEach, beforeEach, describe, expect, it, rs } from "@rstest/core";
 import { QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import type { ReactElement } from "react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { type ReactElement, useState } from "react";
 import { createMemoryRouter, Outlet, RouterProvider } from "react-router";
 
 import { ProbesTab } from "../../../../../src/components/settings/tabs/ProbesTab";
@@ -50,12 +50,24 @@ const applySettingsMock = rs.mocked(applySettings);
 // data, and this tab reads BOTH. Same two-level router, plus a loader on the
 // child so useLoaderData() resolves exactly as it does under App.tsx's
 // /settings/probes route.
-function renderTab(ui: ReactElement, context: unknown, catalog: ProbeModuleCatalog) {
+function renderTab<T extends { settings: unknown; mode: string }>(
+  ui: ReactElement,
+  context: T,
+  catalog: ProbeModuleCatalog,
+) {
   // Also stands in for SettingsShell's draft store, which is where the working
   // probe map now lives (helpers/settings/settingsDrafts.ts).
   function Host() {
-    const store = useSettingsDraftStore((context as { settings?: unknown })?.settings);
-    return <Outlet context={{ ...(context as object), ...store }} />;
+    const store = useSettingsDraftStore(context.settings);
+    const [mode, setMode] = useState(context.mode);
+    return (
+      <>
+        <button type="button" onClick={() => setMode("Hold")}>
+          Start cook
+        </button>
+        <Outlet context={{ ...context, mode, ...store }} />
+      </>
+    );
   }
   const router = createMemoryRouter(
     [
@@ -108,7 +120,7 @@ function liveSettings() {
             device: "ADS1115",
             module: "virtual_average",
             module_filename: "virtual_average",
-            ports: ["ADC0"],
+            ports: ["ADC0", "ADC1"],
             config: {},
           },
         ],
@@ -123,10 +135,23 @@ function liveSettings() {
             profile: PROFILE,
           },
         ],
-      },
+      } satisfies ProbeMap,
     },
     thermocouple_health: { inference_policy: "observe" as const },
   };
+}
+
+function withFood() {
+  const settings = liveSettings();
+  const map: ProbeMap = settings.probe_settings.probe_map;
+  map.probe_info.push({
+    ...map.probe_info[0],
+    type: "Food",
+    name: "Roast",
+    label: "Roast",
+    port: "ADC1",
+  });
+  return { settings, map };
 }
 
 function ctx(mode = "Stop") {
@@ -158,7 +183,11 @@ function health(
       policy: "observe",
     },
     outcome,
-    freshness: { current, lastReportedAgeS: current ? 0 : 75, reason: current ? "current" : "stale" },
+    freshness: {
+      current,
+      lastReportedAgeS: current ? 0 : 75,
+      reason: current ? "current" : "stale",
+    },
   };
 }
 
@@ -202,12 +231,71 @@ describe("ProbesTab", () => {
     expect(discardButton()).toBeDisabled();
   });
 
-  it("refuses to save while the grill is running, and says why", async () => {
+  it("locks the running pit and its device but saves a new food probe on that device", async () => {
     renderTab(<ProbesTab />, ctx("Smoke"), CATALOG);
     await screen.findByRole("region", { name: "Probe devices" });
+    for (const button of screen.getAllByRole("button", { name: /^(Edit|Delete)$/ })) {
+      expect(button).toBeDisabled();
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Add Probe" }));
+    fireEvent.change(screen.getByLabelText(/Probe Name/), { target: { value: "Roast" } });
+    fireEvent.change(screen.getByLabelText(/Device & Port/), { target: { value: "ADS1115:ADC1" } });
+    fireEvent.change(screen.getByLabelText(/Probe Profile/), { target: { value: PROFILE.id } });
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    expect(saveButton()).toBeEnabled();
+    fireEvent.click(saveButton());
+    await waitFor(() => expect(applyMock).toHaveBeenCalledWith("", withFood().map));
+  });
+
+  it("saves food probe edits and deletion while cooking", async () => {
+    const { settings, map } = withFood();
+    renderTab(<ProbesTab />, { settings, mode: "Hold" }, CATALOG);
+    const row = within(await screen.findByRole("row", { name: /Roast/ }));
+    fireEvent.click(row.getByRole("button", { name: "Edit" }));
+    fireEvent.change(screen.getByLabelText(/Probe Name/), { target: { value: "Turkey" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    fireEvent.click(saveButton());
+    await waitFor(() =>
+      expect(applyMock).toHaveBeenCalledWith("", {
+        ...map,
+        probe_info: [map.probe_info[0], { ...map.probe_info[1], name: "Turkey", label: "Turkey" }],
+      }),
+    );
+    const updated = within(screen.getByRole("row", { name: /Turkey/ }));
+    fireEvent.click(updated.getByRole("button", { name: "Delete" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    fireEvent.click(saveButton());
+    await waitFor(() =>
+      expect(applyMock).toHaveBeenLastCalledWith("", liveSettings().probe_settings.probe_map),
+    );
+  });
+
+  it("locks virtual pit inputs and their devices against cascading deletion", async () => {
+    const { settings, map } = withFood();
+    map.probe_devices.push({
+      ...map.probe_devices[0],
+      device: "Average",
+      ports: ["VIRT0"],
+      config: { probes_list: ["Roast"] },
+    });
+    map.probe_info[0] = { ...map.probe_info[0], device: "Average", port: "VIRT0" };
+    renderTab(<ProbesTab />, { settings, mode: "Monitor" }, CATALOG);
+    await screen.findByRole("row", { name: /Roast/ });
+    for (const button of screen.getAllByRole("button", { name: /^(Edit|Delete)$/ })) {
+      expect(button).toBeDisabled();
+    }
+  });
+
+  it("blocks a pending pit edit if the grill starts before saving", async () => {
+    renderTab(<ProbesTab />, ctx(), CATALOG);
+    await screen.findByRole("region", { name: "Probe devices" });
     await renameGrillTo("Pit");
+    expect(saveButton()).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Start cook" }));
     expect(saveButton()).toBeDisabled();
-    expect(screen.getByRole("alert")).toHaveTextContent(/Stop it before changing probe/i);
+    expect(screen.getByRole("alert")).toHaveTextContent(/pit probe/i);
+    expect(discardButton()).toBeEnabled();
+    expect(applyMock).not.toHaveBeenCalled();
   });
 
   it("blocks a module the running system cannot install, via the real add flow", async () => {
@@ -244,7 +332,8 @@ describe("ProbesTab", () => {
   it("surfaces a server rejection and KEEPS the user's edits", async () => {
     applyMock.mockResolvedValue({
       ok: false,
-      message: "Stop the grill before changing probe configuration.",
+      message:
+        "The pit probe, its inputs and their devices cannot be changed while the grill is running.",
     });
     renderTab(<ProbesTab />, ctx(), CATALOG);
     await screen.findByRole("region", { name: "Probe devices" });
@@ -255,7 +344,9 @@ describe("ProbesTab", () => {
 
     await waitFor(() => {
       expect(
-        screen.getByText("Stop the grill before changing probe configuration."),
+        screen.getByText(
+          "The pit probe, its inputs and their devices cannot be changed while the grill is running.",
+        ),
       ).toBeInTheDocument();
     });
     // The store is untouched on every rejection path, so there is no drift to

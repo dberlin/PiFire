@@ -59,7 +59,7 @@ from common.web_contracts.wizard import (
     WizardFinishRequest,
     WizardState,
 )
-from probes.thermoworks_cloud import discover as _thermoworks_discover_impl
+from probes.thermoworks_account import discover as _thermoworks_discover_impl
 
 from . import api_wizard_bp
 

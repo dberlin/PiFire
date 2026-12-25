@@ -63,9 +63,11 @@ it("shows discovered probe names and saves stable ports without renaming custom 
   pm.probe_devices.push({
     device: "Signals",
     module: "thermoworks_cloud",
-    module_filename: "thermoworks_cloud",
-    ports: ["TWC0", "TWC1", "TWC2", "TWC3"],
-    config: { num_probes: 3, channel_labels: { TWC0: "Pink", TWC2: "Purple" } },
+    module_filename: "thermoworks_account",
+    ports: ["TWC_pink_01", "TWC_purple_00"],
+    config: {
+      channel_labels: { TWC_pink_01: "Pink — Sensor 1", TWC_purple_00: "Purple — Internal" },
+    },
   });
   pm.probe_info.push({
     name: "Brisket",
@@ -73,35 +75,110 @@ it("shows discovered probe names and saves stable ports without renaming custom 
     enabled: true,
     type: "Food",
     device: "Signals",
-    port: "TWC0",
+    port: "TWC_pink_01",
     profile: {},
   });
   const onChange = rs.fn();
   render(<PortsCard probeMap={pm} profiles={profiles} onChange={onChange} />);
   expect(screen.getByText("Brisket")).toBeInTheDocument();
-  expect(screen.getByText("Pink")).toBeInTheDocument();
-  expect(screen.queryByRole("button", { name: "Add Pink" })).not.toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "Add Purple" }));
-  expect(screen.getByDisplayValue("Purple")).toBeInTheDocument();
-  expect(screen.getByLabelText(/Device & Port/)).toHaveValue("Signals:TWC2");
-  expect(onChange).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(screen.getByText("Pink — Sensor 1")).toBeInTheDocument();
+  expect(screen.getAllByRole("button", { name: /^Add / })).toHaveLength(1);
   fireEvent.click(screen.getByRole("button", { name: "Add Probe" }));
-  expect(screen.getByRole("option", { name: "Signals -> Pink" })).toHaveValue("Signals:TWC0");
-  expect(screen.getByRole("option", { name: "Signals -> Purple" })).toHaveValue("Signals:TWC2");
+  expect(screen.getByRole("option", { name: "Signals -> Pink — Sensor 1" })).toHaveValue(
+    "Signals:TWC_pink_01",
+  );
+  expect(screen.getByRole("option", { name: "Signals -> Purple — Internal" })).toHaveValue(
+    "Signals:TWC_purple_00",
+  );
   expect(screen.queryByText(/TWC/)).not.toBeInTheDocument();
   fireEvent.change(screen.getByLabelText(/Device & Port/), {
-    target: { value: "Signals:TWC2" },
+    target: { value: "Signals:TWC_purple_00" },
   });
-  expect(screen.getByDisplayValue("Purple")).toBeInTheDocument();
+  expect(screen.getByDisplayValue("Purple — Internal")).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Add" }));
   expect(onChange).toHaveBeenCalledWith(
     expect.objectContaining({
       probe_info: expect.arrayContaining([
-        expect.objectContaining({ name: "Purple", port: "TWC2" }),
+        expect.objectContaining({ name: "Purple — Internal", port: "TWC_purple_00", type: "Food" }),
       ]),
     }),
   );
+});
+
+it("keeps an unavailable cloud mapping editable but never offers it for new probes", () => {
+  const pm: ProbeMap = {
+    probe_devices: [
+      {
+        device: "Account",
+        module: "thermoworks_cloud",
+        module_filename: "thermoworks_account",
+        ports: ["TWC_xyz_01"],
+        config: { channel_labels: { TWC_xyz_01: "Pink — Sensor 1" } },
+      },
+    ],
+    probe_info: [{ ...onePrimary()[0], device: "Account", port: "TWC_missing_00" }],
+  };
+  const onChange = rs.fn();
+  render(<PortsCard probeMap={pm} profiles={profiles} onChange={onChange} />);
+  expect(screen.getByText(/unavailable/i)).toBeInTheDocument();
+  expect(screen.queryByText(/TWC|NaN/)).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Add Probe" }));
+  expect(screen.queryByRole("option", { name: /unavailable/i })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+  const port = screen.getByLabelText(/Device & Port/);
+  expect(port).toHaveValue("Account:TWC_missing_00");
+  expect(screen.getByRole("option", { name: /unavailable/i })).toBeInTheDocument();
+  fireEvent.change(port, { target: { value: "Account:TWC_xyz_01" } });
+  expect(screen.getByLabelText(/Probe Name/)).toHaveValue("Grill");
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(onChange).toHaveBeenCalledWith({
+    ...pm,
+    probe_info: [{ ...pm.probe_info[0], port: "TWC_xyz_01" }],
+  });
+});
+
+it("rejects an add if the selected channel disappears during a rescan", () => {
+  const pm = pmWith(onePrimary());
+  const account = {
+    device: "Account",
+    module: "thermoworks_cloud",
+    module_filename: "thermoworks_account",
+  };
+  pm.probe_devices.push({
+    ...account,
+    ports: ["TWC_orig_01"],
+    config: { channel_labels: { TWC_orig_01: "Pink — Sensor 1" } },
+  });
+  const onChange = rs.fn();
+  const { rerender } = render(<PortsCard probeMap={pm} profiles={profiles} onChange={onChange} />);
+  fireEvent.click(screen.getByRole("button", { name: "Add Probe" }));
+  fireEvent.change(screen.getByLabelText(/Device & Port/), {
+    target: { value: "Account:TWC_orig_01" },
+  });
+  expect(screen.getByLabelText(/Probe Name/)).toHaveValue("Pink — Sensor 1");
+  const refreshed = pmWith(onePrimary());
+  refreshed.probe_devices.push({
+    ...account,
+    ports: ["TWC_new_01"],
+    config: { channel_labels: { TWC_new_01: "Pink — Sensor 1" } },
+  });
+  rerender(<PortsCard probeMap={refreshed} profiles={profiles} onChange={onChange} />);
+  fireEvent.click(screen.getByRole("button", { name: "Add" }));
+  expect(screen.getByRole("alert")).toHaveTextContent(/no longer available/i);
+  expect(onChange).not.toHaveBeenCalled();
+});
+
+it("closes an open pit edit if the grill starts", () => {
+  const onChange = rs.fn();
+  const props = { probeMap: pmWith(onePrimary()), profiles, onChange };
+  const { rerender } = render(<PortsCard {...props} />);
+  fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+  expect(screen.getByRole("dialog", { name: "edit probe" })).toBeInTheDocument();
+  rerender(<PortsCard {...props} lockedLabels={new Set(["Grill"])} />);
+  expect(screen.queryByRole("dialog", { name: "edit probe" })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Edit" })).toBeDisabled();
+  expect(onChange).not.toHaveBeenCalled();
 });
 
 it("deleting a probe asks first instead of deleting on the click", () => {

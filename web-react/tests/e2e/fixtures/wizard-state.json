@@ -4894,32 +4894,24 @@
         "apt_dependencies": [],
         "command_list": [],
         "default": false,
-        "description": "Read temperatures from ThermoWorks Cloud. Enter an API key and click Test Connection to find your devices and named probes.",
+        "description": "PiFire automatically discovers every device and channel in your ThermoWorks Cloud account. You choose which probes to add or update.",
         "device_specific": {
           "config": [
             {
               "default": "",
-              "description": "Create a key in ThermoWorks Cloud → Settings → Account Settings → Integrations. Then click Test Connection and select your device.",
+              "description": "Create a key in ThermoWorks Cloud → Settings → Account Settings → Integrations. Paste it here to discover all channels.",
               "friendly_name": "API Key",
               "hidden": false,
               "label": "api_key",
               "type": "string"
             },
             {
-              "default": "",
-              "description": "The serial number of the ThermoWorks device this entry reads from. This should be discovered by clicking Test Connection.",
-              "friendly_name": "Device Serial",
+              "default": null,
+              "description": "Names of the channels discovered across your ThermoWorks Cloud account.",
+              "friendly_name": "Channel Names",
               "hidden": true,
-              "label": "device_serial",
+              "label": "channel_labels",
               "type": "string"
-            },
-            {
-              "default": 0,
-              "description": "The number of channels this ThermoWorks device has. This should be discovered by clicking Test Connection.",
-              "friendly_name": "Number of Probes",
-              "hidden": true,
-              "label": "num_probes",
-              "type": "int"
             },
             {
               "default": 30,
@@ -4933,13 +4925,13 @@
               "type": "int"
             }
           ],
-          "ports": ["TWC0", "TWC1", "TWC2", "TWC3", "TWC4", "TWC5", "TWC6", "TWC7"],
+          "ports": [],
           "type": "network"
         },
-        "filename": "thermoworks_cloud",
+        "filename": "thermoworks_account",
         "friendly_name": "ThermoWorks Cloud",
         "image": "default.png",
-        "py_dependencies": ["thermoworks-cloud>=2.0.1"],
+        "py_dependencies": [],
         "settings_dependencies": {
           "units": {
             "description": "Select the temperature units to use for PiFire globally.  (This can be modified in settings later)",

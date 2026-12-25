@@ -109,6 +109,12 @@ def check_notify(
         if item["req"]:
             timer_fired = False
             if item["type"] in ["probe", "probe_limit_low", "probe_limit_high"] and in_data is not None:
+                # A newly mapped probe may still be connecting. Missing is
+                # neither a crossed threshold nor recovery from an alarm.
+                temperature = probe_temp_list.get(item["label"])
+                if temperature is None:
+                    item["eta"] = None
+                    continue
                 # Update the ETA, if requested for any active probe
                 if item["type"] == "probe" and update_eta:
                     num_minutes = 20  # Number of minutes of history to grab
@@ -130,14 +136,14 @@ def check_notify(
                     # Write to control
                     control["notify_data"][index]["eta"] = eta_seconds
                 # If target temperature meets the condition, send notification and clear request/data
-                if _check_condition(item["condition"], probe_temp_list[item["label"]], item["target"]):
+                if _check_condition(item["condition"], temperature, item["target"]):
                     if item["type"] == "probe":
                         send_notifications(
                             "Probe_Temp_Achieved", label=item["label"], target=in_data["notify_targets"][item["label"]]
                         )
                         if (
                             control["mode"] == Mode.RECIPE
-                            and control["recipe"]["step_data"]["trigger_temps"][item["label"]] > 0
+                            and control["recipe"]["step_data"]["trigger_temps"].get(item["label"], 0) > 0
                         ):
                             control["recipe"]["step_data"]["triggered"] = True
                         control["notify_data"][index]["req"] = False

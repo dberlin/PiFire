@@ -6,6 +6,7 @@ import type {
   ProbeModuleData,
   ProbeProfile,
   ProbeType,
+  ThermoworksRow,
   WireValue,
 } from "@pifire/core/contracts/wizard";
 
@@ -43,24 +44,67 @@ interface PortOption {
 export function devicePortOptions(pm: ProbeMap): PortOption[] {
   const opts: PortOption[] = [];
   for (const d of pm.probe_devices) {
-    const labels = d.config.channel_labels;
-    for (const port of d.ports) {
-      const value = `${d.device}:${port}`;
-      if (d.module === "thermoworks_cloud") {
-        const number = Number(port.slice(3)) + 1;
-        if (labels && typeof labels === "object" && !Array.isArray(labels)) {
-          const name = (labels as Config)[port];
-          if (typeof name !== "string") continue;
-          opts.push({ value, label: `${d.device} -> ${name}`, cloudName: name });
-        } else if (number <= Number(d.config.num_probes)) {
-          opts.push({ value, label: `${d.device} -> Channel ${number}` });
+    if (d.module === "thermoworks_cloud") {
+      const labels = d.config.channel_labels;
+      if (labels && typeof labels === "object" && !Array.isArray(labels)) {
+        for (const [port, name] of Object.entries(labels)) {
+          if (typeof name !== "string" || !name) continue;
+          opts.push({
+            value: `${d.device}:${port}`,
+            label: `${d.device} -> ${name}`,
+            cloudName: name,
+          });
         }
-      } else {
-        opts.push({ value, label: `${d.device} -> ${port}` });
       }
+      continue;
+    }
+    for (const port of d.ports) {
+      opts.push({ value: `${d.device}:${port}`, label: `${d.device} -> ${port}` });
     }
   }
   return opts;
+}
+
+function deviceSettings(
+  pm: ProbeMap,
+  module: string,
+  config: Config,
+  ports: string[],
+  originalName?: string,
+): { ok: true; config: Config; ports: string[] } | { ok: false; error: string } {
+  if (module !== "thermoworks_cloud") return { ok: true, config: { ...config }, ports: [...ports] };
+  const key = typeof config.api_key === "string" ? config.api_key.trim() : "";
+  if (!key) return { ok: false, error: "Enter a ThermoWorks Cloud API key before saving." };
+  const duplicate = pm.probe_devices.find(
+    (d) =>
+      d.module === module &&
+      d.device !== originalName &&
+      typeof d.config.api_key === "string" &&
+      d.config.api_key.trim() === key,
+  );
+  if (duplicate)
+    return {
+      ok: false,
+      error: `This API key is already in use. Edit ${duplicate.device} and click Test Connection to refresh its channels.`,
+    };
+  const labels = config.channel_labels;
+  const discovered =
+    labels && typeof labels === "object" && !Array.isArray(labels) ? Object.keys(labels) : [];
+  if (!discovered.length || discovered.some((port) => /^TWC\d+$/.test(port))) {
+    return {
+      ok: false,
+      error: "Click Test Connection to discover your ThermoWorks Cloud channels before saving.",
+    };
+  }
+  const interval = Number(config.poll_interval);
+  if (!Number.isInteger(interval) || interval < 15) {
+    return { ok: false, error: "Enter a polling interval of at least 15 seconds." };
+  }
+  return {
+    ok: true,
+    ports: discovered,
+    config: { api_key: key, channel_labels: labels, poll_interval: interval },
+  };
 }
 
 export function addDevice(
@@ -91,19 +135,32 @@ export function addDevice(
       error: "Device name already exists. Please choose a unique name.",
     };
   }
+  const settings = deviceSettings(
+    pm,
+    input.module,
+    input.config,
+    input.moduleData.device_specific.ports,
+  );
+  if (!settings.ok) return settings;
   const device: ProbeDevice = {
     device: deviceName,
     module: input.module,
     module_filename: input.moduleData.filename ?? input.module,
-    ports: [...input.moduleData.device_specific.ports],
-    config: { ...input.config },
+    ports: settings.ports,
+    config: settings.config,
   };
   return { ok: true, probeMap: { ...pm, probe_devices: [...pm.probe_devices, device] } };
 }
 
 export function editDevice(
   pm: ProbeMap,
-  input: { originalName: string; newName: string; config: Config },
+  input: {
+    originalName: string;
+    newName: string;
+    config: Config;
+    moduleData?: ProbeModuleData;
+    thermoworksRows?: ThermoworksRow[];
+  },
 ): ReducerResult {
   const newName = alnum(input.newName);
   if (input.newName === "")
@@ -125,26 +182,59 @@ export function editDevice(
     };
   }
   const original = pm.probe_devices[idx];
-  // module/module_filename/ports are immutable on edit.
-  const updated: ProbeDevice = {
+  const settings = deviceSettings(
+    pm,
+    original.module,
+    input.config,
+    original.ports,
+    original.device,
+  );
+  if (!settings.ok) return settings;
+
+  const cloud = original.module === "thermoworks_cloud";
+  let probe_info = pm.probe_info;
+  if (cloud || newName !== original.device) {
+    // Legacy port numbers are local to one physical device. Match the old
+    // configuration, never the first result or the order of account channels.
+    const serial = original.config.device_serial;
+    const matches =
+      cloud && serial
+        ? input.thermoworksRows?.filter(
+            (row) => row.serial === serial || row.legacy_serial === serial,
+          )
+        : undefined;
+    const source = matches?.length === 1 ? matches[0] : undefined;
+    for (const [i, probe] of pm.probe_info.entries()) {
+      if (probe.device !== original.device) continue;
+      let port = probe.port;
+      if (cloud && /^TWC\d+$/.test(port)) {
+        const mapped = source?.legacy_ports[port];
+        if (!mapped || !source?.channel_labels[mapped] || !settings.ports.includes(mapped)) {
+          return {
+            ok: false,
+            error: `Cannot match "${probe.name}" to its original ThermoWorks channel. Check the account and click Test Connection again, or remap or remove this probe under Ports before saving.`,
+          };
+        }
+        port = mapped;
+      }
+      // The driver must keep reading assigned ports even when absent from
+      // discovery. Only channel_labels supplies options for new probes.
+      if (cloud && !settings.ports.includes(port)) settings.ports.push(port);
+      if (port === probe.port && newName === original.device) continue;
+      if (probe_info === pm.probe_info) probe_info = [...pm.probe_info];
+      probe_info[i] = { ...probe, device: newName, port };
+    }
+  }
+  const probe_devices = [...pm.probe_devices];
+  probe_devices[idx] = {
+    ...original,
     device: newName,
-    module: original.module,
-    module_filename: original.module_filename,
-    ports: [...original.ports],
-    config: { ...input.config },
+    module_filename: cloud
+      ? (input.moduleData?.filename ?? original.module_filename)
+      : original.module_filename,
+    ports: settings.ports,
+    config: settings.config,
   };
-  const probe_devices = pm.probe_devices.map((d, i) => {
-    if (i === idx) return updated;
-    // FIX 1 (virtual own device key): a virtual device may reference this
-    // device -- but device references live only in probe_info and probes_list,
-    // not on another device's own key, so nothing to rewrite on siblings here.
-    return d;
-  });
-  // FIX 1: cascade the rename to every probe pointing at the old device name.
-  const probe_info =
-    newName === input.originalName
-      ? pm.probe_info
-      : pm.probe_info.map((p) => (p.device === input.originalName ? { ...p, device: newName } : p));
   return { ok: true, probeMap: { probe_devices, probe_info } };
 }
 
@@ -301,7 +391,10 @@ export function editProbe(
   // place, mirroring legacy list.insert/pop index arithmetic.
   const info = [...pm.probe_info];
 
-  if (probe.port.includes("VIRT")) {
+  if (
+    probe.port.includes("VIRT") &&
+    !pm.probe_devices.some((d) => d.device === probe.device && d.module === "thermoworks_cloud")
+  ) {
     // 3a: this probe IS a virtual device's output entry. Ensure its config
     // entry sorts after every one of that device's input probes.
     const owning = probe_devices.find((d) => isVirtualDevice(d) && d.device === probe.device);

@@ -238,11 +238,11 @@ class BtScanRow(WireModel):
 
 
 class ThermoworksRow(WireModel):
-    label: str
-    type: str
     serial: str
-    num_channels: int = Field(ge=0)
+    legacy_serial: str
+    label: str
     channel_labels: dict[str, str]
+    legacy_ports: dict[str, str]
 
 
 _RowT = TypeVar("_RowT")

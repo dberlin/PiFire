@@ -1,8 +1,7 @@
 """ThermoWorks Cloud API discovery and background temperature polling.
 
-The wizard saves the selected device ID and port labels. TWC0 through TWC7
-always represent physical channels 1 through 8, independent of cloud labels
-and response order. Probe reads never block on the network.
+One account poll retrieves all devices. Port identities are independent of
+display names, device order and channel order. Probe reads never block on I/O.
 """
 
 import asyncio
@@ -23,51 +22,66 @@ _KEY_REQUIRED = "Enter a ThermoWorks Cloud API key in the probe configuration."
 
 
 def _channels(device):
-    """Use channel identity, never array order. RFX channel 0 is computed."""
-    channels = {}
+    # PiFire uses ":" to separate device and port, while device IDs can be
+    # MAC addresses. Encode both parts injectively without reserved characters.
+    device_id = device.device_id or device.serial
+    if not device_id:
+        return
+    prefix = f"TWC_{device_id.encode().hex()}_"
     for channel in device.channels or ():
-        number = channel.number if channel.number is not None else channel.id
-        if number and number.isdecimal() and 1 <= (index := int(number)) <= 8:
-            channels[index] = channel
-    return channels
+        channel_id = channel.id or channel.number
+        if channel_id and channel.units in (None, "C", "F"):
+            yield prefix + channel_id.encode().hex(), channel
 
 
-async def poll_once(client, device_serial, num_probes):
-    for device in await client.get_devices():
-        if (device.device_id or device.serial) == device_serial:
-            channels = _channels(device)
-            return {n: channels.get(n) for n in range(1, num_probes + 1)}
-    raise LookupError("Configured ThermoWorks device not found")
+async def poll_once(client):
+    return {port: channel for device in await client.get_devices() for port, channel in _channels(device)}
 
 
 async def gather_readings(api_key):
-    """A single rate-limited request supplies all devices and their probes."""
+    """Fetch the full account once, including nested channels and RFX channel zero."""
     if not api_key.strip():
         raise ValueError(_KEY_REQUIRED)
     async with ClientSession(timeout=_TIMEOUT) as session:
-        devices = await ThermoworksClient(session, api_key.strip(), _API_URL).get_devices()
+        return await ThermoworksClient(session, api_key.strip(), _API_URL).get_devices()
 
-    readings = []
-    for device in devices:
-        serial = device.device_id or device.serial
-        channels = _channels(device)
-        if not serial or not channels:
-            continue
-        count = max(channels)
-        labels = {f"TWC{n - 1}": (channels[n].label or "").strip() or f"Channel {n}" for n in sorted(channels)}
-        row = {
-            "serial": serial,
-            "label": device.label or device.device_name or serial,
-            "type": device.type or "",
-            "num_channels": count,
-            "channel_labels": labels,
-        }
-        readings.append((row, {n: channels.get(n) for n in range(1, count + 1)}))
-    return readings
+
+def _channel_name(channel):
+    if name := (channel.label or "").strip():
+        return name
+    number = channel.number or channel.id
+    kind = (channel.type or "").strip()
+    if kind.lower() == "computed":
+        return "Internal"
+    if kind.lower() == "rfx meat sensor":
+        return f"Sensor {number}"
+    return kind or f"Channel {number}"
 
 
 async def discover(api_key):
-    return [row for row, _ in await gather_readings(api_key)]
+    rows = []
+    for device in await gather_readings(api_key):
+        serial = device.device_id or device.serial
+        label = (device.label or "").strip() or device.device_name or serial
+        labels = {}
+        legacy_ports = {}
+        for port, channel in _channels(device):
+            labels[port] = f"{label} — {_channel_name(channel)}"
+            # Only old per-device settings used numbered TWC0..TWC7 ports.
+            number = channel.number or channel.id
+            if number.isdecimal() and 1 <= int(number) <= 8:
+                legacy_ports[f"TWC{int(number) - 1}"] = port
+        if labels:
+            rows.append(
+                {
+                    "serial": serial,
+                    "legacy_serial": device.serial or serial,
+                    "label": label,
+                    "channel_labels": labels,
+                    "legacy_ports": legacy_ports,
+                }
+            )
+    return rows
 
 
 _STALE_MULTIPLIER = 3  # a cached channel reading is considered stale (-> None)
@@ -89,20 +103,16 @@ class ThermoworksCloudDevice:
     def __init__(
         self,
         api_key,
-        device_serial,
-        num_probes,
         poll_interval,
         *,
         monotonic: Callable[[], float] = time.monotonic,
     ):
         self.api_key = api_key.strip()
-        self.device_serial = device_serial
-        self.num_probes = num_probes
         self.poll_interval = poll_interval
         self.logger = logging.getLogger("control")
 
         self._monotonic = monotonic
-        self._cache: dict[int, tuple[float | None, float]] = {}
+        self._cache: dict[str, tuple[float | None, float]] = {}
         self._cache_generation = 0
         self._lock = threading.Lock()
         self.status = {"connected": False, "last_error": None, "last_poll_time": None}
@@ -110,9 +120,9 @@ class ThermoworksCloudDevice:
         self._thread = None
         self._stop_event = threading.Event()
 
-    def get_channel_celsius(self, channel_number):
+    def get_channel_celsius(self, port):
         with self._lock:
-            entry = self._cache.get(channel_number)
+            entry = self._cache.get(port)
             if entry is None:
                 return None
             celsius, received_monotonic_s = entry
@@ -170,16 +180,15 @@ class ThermoworksCloudDevice:
                     while not stop_event.is_set():
                         with self._lock:
                             cache_generation = self._cache_generation
-                        channels = await poll_once(client, self.device_serial, self.num_probes)
+                        channels = await poll_once(client)
                         with self._lock:
                             if not stop_event.is_set() and cache_generation == self._cache_generation:
                                 received_monotonic_s = self._monotonic()
                                 now = datetime.now(UTC)
-                                for channel, data in channels.items():
-                                    if data is not None:
-                                        failed = data.probe_failed or data.enabled is False or data.status == "NO PROBE"
-                                        value = None if failed else _channel_to_celsius(data)
-                                        self._cache[channel] = (value, received_monotonic_s)
+                                for port, data in channels.items():
+                                    failed = data.probe_failed or data.enabled is False or data.status == "NO PROBE"
+                                    value = None if failed else _channel_to_celsius(data)
+                                    self._cache[port] = (value, received_monotonic_s)
                                 self.status.update(connected=True, last_error=None, last_poll_time=now.isoformat())
                         await asyncio.sleep(self.poll_interval)
             except Exception as exc:
@@ -189,8 +198,6 @@ class ThermoworksCloudDevice:
                 elif isinstance(exc, RateLimitError):
                     message = "ThermoWorks Cloud rate limit exceeded."
                     delay = max(delay, exc.retry_after or 0)
-                elif isinstance(exc, LookupError):
-                    message = "ThermoWorks device not found. Select it again in probe configuration."
                 else:
                     message = f"Could not read ThermoWorks Cloud ({type(exc).__name__})."
                 self.status.update(connected=False, last_error=message)
@@ -202,14 +209,12 @@ class ReadProbes(ProbeInterface):
     def __init__(self, probe_info, device_info, units):
         config = device_info["config"]
         self.api_key = config.get("api_key", "")
-        self.device_serial = config.get("device_serial", "")
-        self.num_probes = int(config.get("num_probes", 0))
         self.poll_interval = max(15, int(config.get("poll_interval", 30)))
         super().__init__(probe_info, device_info, units)
 
     def _init_device(self):
         self.time_delay = 0
-        self.device = ThermoworksCloudDevice(self.api_key, self.device_serial, self.num_probes, self.poll_interval)
+        self.device = ThermoworksCloudDevice(self.api_key, self.poll_interval)
         self.device.start()
 
     def close(self):
@@ -224,11 +229,7 @@ class ReadProbes(ProbeInterface):
 
     def read_all_ports(self, output_data):
         for port in self.port_map:
-            channel_number = int(port.replace("TWC", "")) + 1
-            if channel_number > self.num_probes:
-                continue  # unused port beyond this device's discovered channel count
-
-            celsius = self.device.get_channel_celsius(channel_number)
+            celsius = self.device.get_channel_celsius(port)
             output_value = celsius if self.units == "C" else self._to_fahrenheit(celsius)
 
             self.output_data["tr"][self.port_map[port]] = 0  # resistance NA

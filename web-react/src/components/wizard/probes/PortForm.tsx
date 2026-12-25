@@ -20,7 +20,7 @@ const FIELD_DESCRIPTIONS: Record<string, string> = {
 
 export interface PortFormProps {
   mode: "add" | "edit";
-  devicePortOptions: { value: string; label: string }[];
+  devicePortOptions: { value: string; label: string; cloudName?: string }[];
   profiles: ProbeProfile[];
   values: { name: string; device_port: string; type: string; profile_id: string; enabled: string };
   onFieldChange: (field: string, value: string) => void;
@@ -39,7 +39,9 @@ export function PortForm({
   onCancel,
   error,
 }: PortFormProps) {
-  const showProfile = values.device_port.includes("ADC"); // §6
+  const showProfile =
+    values.device_port.includes("ADC") &&
+    !devicePortOptions.some((o) => o.value === values.device_port && o.cloudName);
   const showEnabled = !values.type.includes("Aux"); // §6
   return (
     <div className="pf-port-form" role="dialog" aria-label={`${mode} probe`}>

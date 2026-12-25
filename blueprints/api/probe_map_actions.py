@@ -24,10 +24,8 @@ wizard.py is a detached process that must not.
 def module_requires_install(module_data):
     """True when adding this probe module would need the wizard's installer.
 
-    Reads the same three manifest lists wizard.py:319-334 collects. Six of
-    the 18 probe modules declare none of them (max31865, prototype and the
-    four virtual_* reducers) and are therefore safe to add on a running
-    system; the other twelve are not.
+    Check the same three manifest lists as the installer. Dependencies
+    bundled with PiFire do not require an additional wizard install.
     """
     if not isinstance(module_data, dict):
         return True

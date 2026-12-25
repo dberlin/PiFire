@@ -56,12 +56,13 @@ describe("applyProbeMap", () => {
     });
   });
 
-  it("translates system_active into a sentence about the grill", async () => {
+  it("explains that system_active protects the pit probe, not all probes", async () => {
     fetchMock.mockResolvedValue(reply(409, { result: "error", message: "system_active" }));
     const r = await applyProbeMap("", MAP);
     expect(r).toEqual({
       ok: false,
-      message: "Stop the grill before changing probe configuration.",
+      message:
+        "The pit probe, its inputs and their devices cannot be changed while the grill is running.",
     });
   });
 

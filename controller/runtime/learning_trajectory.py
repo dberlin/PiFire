@@ -853,14 +853,10 @@ class LearningTrajectoryRuntime:
             settings_revision=mode.settings_revision,
             recipe_step_id=mode.recipe_step_id,
         )
-        if (
-            self._replay_frames
-            and self._replay_frames[-1].effective_mode == "Smoke"
-            and self._replay_frames[-1].monotonic_end_ms < start_ms
-        ):
-            # Mode exit, Hold setup, and the first pulse are distinct physical
-            # instants. Preserve Smoke durably, but never bridge their missing
-            # delivery interval into scored evidence or an exact replay seed.
+        if self._replay_frames and self._replay_frames[-1].monotonic_end_ms < start_ms:
+            # Both Smoke-to-Hold setup and a missing Hold observation can
+            # leave a physical interval unaccounted for. Late publication of
+            # contiguous frames is not a gap: compare only frame boundaries.
             self._split_at(
                 TrajectoryBreakReason.RECORDER_GAP,
                 start_ms,

@@ -827,6 +827,25 @@ def test_check_notify_forwards_to_influxdb_and_wled_when_configured(monkeypatch)
     wled_mock.assert_called_once()
 
 
+@pytest.mark.parametrize("food", [{}, {"Probe1": None}])
+def test_missing_food_reading_keeps_target_armed_without_firing(monkeypatch, food):
+    item = {"type": "probe", "label": "Probe1", "req": True, "target": 200, "condition": "below", "eta": 45}
+    send = MagicMock()
+    _patch_check_notify_deps(monkeypatch, send_notifications_mock=send)
+    control = N.check_notify(
+        _cn_settings(),
+        _cn_control([item]),
+        in_data={"probe_history": {"food": food}},
+        pelletdb={"current": {}},
+        grill_platform=MagicMock(),
+        now=clock_stamp(),
+        hopper_cooldowns={},
+    )
+    assert control["notify_data"][0]["req"] is True
+    assert control["notify_data"][0]["eta"] is None
+    send.assert_not_called()
+
+
 def test_check_notify_probe_condition_met_sends_and_clears_request(monkeypatch):
     settings = _cn_settings()
     item = {

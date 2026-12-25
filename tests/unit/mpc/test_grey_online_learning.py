@@ -568,6 +568,78 @@ def test_off_path_build_solve_and_timing_failures_reject_only_the_candidate(fail
     assert prepared.candidate_pair is None
 
 
+def test_rejected_intermediate_frame_invalidates_every_pending_horizon(tmp_path) -> None:
+    orchestrator, _, _, _, _ = _prepared_supersession_harness(tmp_path)
+    try:
+        orchestrator.register_causal_forecasts(
+            _frame(0),
+            incumbent_predict=lambda _: -100.0,
+            challenger_predict=lambda origin: origin.frame.temp_c + origin.observation_frames,
+        )
+        result = orchestrator.observe_completed_frame(_frame(1, stale=True), identifiability=0.8)
+        assert not result.history.accepted
+        for sequence in range(2, 31):
+            orchestrator.observe_completed_frame(_frame(sequence), identifiability=0.8)
+        assert orchestrator.completed_horizon_seconds == ()
+        assert orchestrator.evaluate_ready_off_path() is None
+    finally:
+        orchestrator.close()
+
+
+def test_cook_change_keeps_complete_wins_but_not_partial_windows(tmp_path) -> None:
+    orchestrator, _, identity, prepared, _ = _prepared_supersession_harness(tmp_path)
+    try:
+
+        def register(sequence):
+            orchestrator.register_causal_forecasts(
+                _frame(sequence),
+                incumbent_predict=lambda _: -100.0,
+                challenger_predict=lambda origin: origin.frame.temp_c + origin.observation_frames,
+            )
+
+        def rebind(current):
+            orchestrator.rebind_process(
+                current,
+                config=orchestrator.config,
+                incumbent_pair=orchestrator.incumbent_pair,
+            )
+
+        register(0)
+        for sequence in range(1, 31):
+            orchestrator.observe_completed_frame(_frame(sequence), identifiability=0.8)
+        assert orchestrator.evaluate_ready_off_path().consecutive_wins == 1
+        register(30)
+        for sequence in range(31, 36):
+            orchestrator.observe_completed_frame(_frame(sequence), identifiability=0.8)
+        rebind(identity)
+        assert orchestrator.completed_horizon_seconds == (100,)
+        assert orchestrator.pending_origins
+        rebind(replace(identity, cook_id="new-cook", session_id="new-session"))
+        assert orchestrator.prepared is prepared
+        assert orchestrator.completed_horizon_seconds == ()
+        assert orchestrator.pending_origins == ()
+        register(0)
+        for sequence in range(1, 31):
+            orchestrator.observe_completed_frame(_frame(sequence), identifiability=0.8)
+        assert orchestrator.evaluate_ready_off_path().accepted
+    finally:
+        orchestrator.close()
+
+
+@pytest.mark.parametrize(("realized_q", "phase"), [(0.0, "coasting"), (0.4, "heating")])
+def test_phase_is_frozen_from_delivered_heat_before_future_errors_are_known(realized_q, phase) -> None:
+    origin = paired_forecast_origin(
+        _frame(12, realized_q=realized_q, delivered_on_s=realized_q * 20.0),
+        horizon=forecast_horizon_spec(100),
+        candidate_generation=9,
+        incumbent_digest=_INCUMBENT,
+        challenger_digest=_CHALLENGER,
+        incumbent_predict=lambda _: 100.0,
+        challenger_predict=lambda _: 101.0,
+    )
+    assert origin.phase == phase
+
+
 def test_incumbent_and_challenger_share_one_exact_causal_origin_and_probe_frames_are_excluded() -> None:
     seen = []
 

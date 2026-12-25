@@ -161,13 +161,17 @@ def test_draft_removes_only_thermoworks_login_credentials(ds, client):
     from common.persistence.install_state import load_wizard_install_info
 
     legacy = {"email": "old@example.com", "password": "not-a-key"}
-    current = {"api_key": "replacement", "device_serial": "S1", "channel_labels": {"TWC2": "Purple"}}
+    current = {
+        "api_key": "replacement",
+        "poll_interval": 30,
+        "channel_labels": {"TWC_abc_00": "Purple — Internal", "TWC_def_01": "Pink — Sensor 1"},
+    }
     devices = [
         {
-            "device": "Signals",
+            "device": "ThermoWorks Cloud",
             "module": "thermoworks_cloud",
-            "module_filename": "thermoworks_cloud",
-            "ports": ["TWC2"],
+            "module_filename": "thermoworks_account",
+            "ports": list(current["channel_labels"]),
             "config": {**legacy, **current},
         },
         {
@@ -180,9 +184,9 @@ def test_draft_removes_only_thermoworks_login_credentials(ds, client):
     ]
     draft = {"probe_map": {"probe_devices": devices, "probe_info": []}}
     assert client.post("/api/wizard/draft", json=draft).status_code == 200
-    saved = load_wizard_install_info()["probe_map"]["probe_devices"]
-    assert saved[0]["config"] == current
-    assert saved[1] == devices[1]
+    saved = load_wizard_install_info()["probe_map"]
+    assert saved["probe_devices"] == [{**devices[0], "config": current}, devices[1]]
+    assert saved["probe_info"] == []
 
 
 def test_draft_clear_drops_probe_map_and_units(ds, client):
@@ -765,18 +769,27 @@ def test_scan_thermoworks_safe_errors(ds, client, monkeypatch, failure, expected
 def test_scan_thermoworks_returns_rows(ds, client, monkeypatch):
     import blueprints.api_wizard.routes as wr
 
-    row = {
-        "label": "Signals",
-        "type": "signals",
-        "serial": "S1",
-        "num_channels": 3,
-        "channel_labels": {"TWC0": "Pink", "TWC2": "Purple"},
-    }
-    discover = AsyncMock(return_value=[row])
+    rows = [
+        {
+            "serial": "abc",
+            "legacy_serial": "S1",
+            "label": "Purple",
+            "channel_labels": {"TWC_abc_00": "Purple — Internal", "TWC_abc_01": "Purple — Sensor 1"},
+            "legacy_ports": {"TWC0": "TWC_abc_01"},
+        },
+        {
+            "serial": "def",
+            "legacy_serial": "def",
+            "label": "Pink",
+            "channel_labels": {"TWC_def_01": "Pink — Sensor 1", "TWC_def_03": "Pink — Sensor 3"},
+            "legacy_ports": {"TWC0": "TWC_def_01", "TWC2": "TWC_def_03"},
+        },
+    ]
+    discover = AsyncMock(return_value=rows)
     monkeypatch.setattr(wr, "_thermoworks_discover_impl", discover)
     body = client.post("/api/wizard/scan/thermoworks", json={"api_key": " new-key "}).get_json()
     discover.assert_awaited_once_with("new-key")
-    assert body == {"rows": [row], "error": None}
+    assert body == {"rows": rows, "error": None}
 
 
 def test_validate_bus_kinds_clean(ds, client):

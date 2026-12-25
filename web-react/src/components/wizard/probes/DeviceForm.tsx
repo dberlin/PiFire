@@ -1,7 +1,7 @@
-import type { Config, ProbeModuleData, WireValue } from "@pifire/core/contracts/wizard";
+import type { Config, ProbeModuleData } from "@pifire/core/contracts/wizard";
 
 import { moduleImageUrl } from "../../../helpers/wizard/wizardAssets";
-import { DeviceConfigField } from "./DeviceConfigField";
+import { DeviceConfigField, type DeviceConfigFieldProps } from "./DeviceConfigField";
 
 const SOFTWARE_DETECTION_WARNING =
   "WARNING: This amplifier does not have enabled, board-supported thermocouple fault detection. A disconnected or electrically shorted/collapsed probe may read as the cold-junction (ambient) temperature instead of reporting a fault. Software thermocouple fault detection is STRONGLY RECOMMENDED.";
@@ -14,7 +14,7 @@ export interface DeviceFormProps {
   availableProbes: string[];
   baseUrl: string;
   onNameChange: (name: string) => void;
-  onFieldChange: (label: string, value: WireValue) => void;
+  onFieldChange: DeviceConfigFieldProps["onChange"];
   onSubmit: () => void;
   onCancel: () => void;
   error: string | null;

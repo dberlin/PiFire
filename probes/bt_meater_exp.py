@@ -709,40 +709,4 @@ class ReadProbes(ProbeInterface):
         self.device.close()
 
     def read_all_ports(self, output_data):
-        port_values = {}
-
-        probe_values_F = self.device.get_port_values()
-        # ic(probe_values_F) # Debugging only
-        # logger_msg = f'Probe Values (read_all_ports): {probe_values_F}'
-        # self.logger.debug(logger_msg)
-
-        if probe_values_F == None:
-            probe_values_F = []
-            for _ in range(len(self.port_map)):
-                probe_values_F.append(None)
-        if len(probe_values_F) >= len(self.port_map):
-            for index, port in enumerate(self.port_map):
-                """ Read Ports from Device """
-                if probe_values_F[index] is not None:
-                    port_values[port] = (
-                        probe_values_F[index] if self.units == "F" else self._to_celsius(probe_values_F[index])
-                    )
-                    output_value = port_values[port]
-                else:
-                    output_value = None
-
-                """ Output Tr """
-                self.output_data["tr"][self.port_map[port]] = 0  # resistance NA
-
-                """ Store the raw temperature; Kalman filtering is applied centrally in ProbesMain.read_probes() via apply_filters() """
-                if port == self.primary_port:
-                    self.output_data["primary"][self.port_map[port]] = output_value
-                elif port in self.food_ports:
-                    self.output_data["food"][self.port_map[port]] = output_value
-                elif port in self.aux_ports:
-                    self.output_data["aux"][self.port_map[port]] = output_value
-
-                if self.time_delay:
-                    time.sleep(self.time_delay)  # Time delay, if needed for single-shot mode on some ADC's
-
-        return self.output_data
+        return self._read_indexed_ports(self.device.get_port_values(), "F")

@@ -17,6 +17,7 @@ class FakeProbes:
         self._health = {}
         self._health_transitions = []
         self.update_probe_map_calls = []
+        self.request_probe_map_calls = []
         self.read_calls = []
         self.inference_policy_calls = []
         self.last_clock_stamp: ClockStamp | None = None
@@ -92,6 +93,10 @@ class FakeProbes:
 
     def update_probe_profiles(self, x):
         pass
+
+    def request_probe_map(self, probe_map):
+        self.request_probe_map_calls.append(probe_map)
+        return []
 
     def update_probe_map(self, probe_map):
         self.update_probe_map_calls.append(probe_map)

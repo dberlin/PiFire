@@ -960,6 +960,29 @@ def test_delayed_first_hold_frame_reanchors_inside_its_scored_interval() -> None
     assert len(segment.scored_hold_frames) == 1
 
 
+@pytest.mark.parametrize("replay_only", [False, True])
+def test_missing_hold_interval_starts_a_fresh_segment_without_an_explicit_gap_event(replay_only: bool) -> None:
+    runtime, _journal, persistence = _runtime()
+    runtime.mode_entered(_entered("Hold"))
+    runtime.observe_temperature(_sample(25, 109.5))
+    assert runtime.observe_hold_frame(_hold_frame(1), replay_only=replay_only)
+    assert runtime.barrier()
+
+    # The runner dropped the second observation. The third frame itself is
+    # continuous, but its physical interval cannot adjoin the first frame.
+    assert runtime.observe_hold_frame(_hold_frame(3, start_ms=2 * _FRAME_MS, temp_c=113.0))
+    assert runtime.barrier()
+    assert runtime.status().last_break_reason is TrajectoryBreakReason.RECORDER_GAP
+    first, second = _segments(persistence)
+    assert first.segment_id != second.segment_id
+    assert second.pre_roll_frames == ()
+    (scored,) = second.scored_hold_frames
+    assert scored.sequence == 0
+    assert scored.monotonic_start_ms == 2 * _FRAME_MS
+    assert second.hold_entry is not None
+    assert second.hold_entry.chamber_temperature_c == pytest.approx(113.0)
+
+
 def test_post_gap_hold_frame_reanchors_from_its_synchronized_terminal_measurement() -> None:
     runtime, _journal, persistence = _runtime()
     runtime.mode_entered(_entered("Hold"))

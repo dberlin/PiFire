@@ -2,6 +2,7 @@ import type {
   I2CBusValue,
   ProbeConfigField,
   SettingsDependency,
+  ThermoworksRow,
   WireValue,
 } from "@pifire/core/contracts/wizard";
 
@@ -19,7 +20,7 @@ export interface DeviceConfigFieldProps {
   allValues: Record<string, WireValue>;
   availableProbes: string[];
   baseUrl: string;
-  onChange: (label: string, value: WireValue) => void;
+  onChange: (label: string, value: WireValue, thermoworksRows?: ThermoworksRow[]) => void;
 }
 
 export function DeviceConfigField({
@@ -32,18 +33,18 @@ export function DeviceConfigField({
 }: DeviceConfigFieldProps) {
   const set = (value: WireValue) => onChange(field.label, value);
 
-  // device_serial: hidden in the manifest but always shown because it hosts
-  // the Test Connection button (§6 special case).
-  if (field.label === "device_serial") {
+  // Discovery owns this hidden field. Only labels persist; rows identify
+  // old device-specific mappings during this edit.
+  if (field.label === "channel_labels") {
     return (
       <ThermoworksPicker
-        value={String(value ?? "")}
         apiKey={typeof allValues.api_key === "string" ? allValues.api_key : ""}
         baseUrl={baseUrl}
-        onPick={(row) => {
-          onChange("device_serial", row.serial);
-          onChange("num_probes", row.num_channels);
-          onChange("channel_labels", row.channel_labels);
+        onStart={() => set(null)}
+        onDiscover={(rows) => {
+          const labels: Record<string, string> = {};
+          for (const row of rows) Object.assign(labels, row.channel_labels);
+          onChange(field.label, labels, rows);
         }}
       />
     );

@@ -159,9 +159,8 @@ type Title = string;
 type Groups = _ScanGroup[];
 type ApiKey = string;
 type Label3 = string;
-type NumChannels = number;
+type LegacySerial = string;
 type Serial2 = string;
-type Type2 = string;
 type Error3 = string | null;
 type Rows2 = ThermoworksRow[];
 type Detail2 = string;
@@ -574,11 +573,14 @@ export interface ThermoworksRequest {
 export interface ThermoworksRow {
   channel_labels: ChannelLabels;
   label: Label3;
-  num_channels: NumChannels;
+  legacy_ports: LegacyPorts;
+  legacy_serial: LegacySerial;
   serial: Serial2;
-  type: Type2;
 }
 interface ChannelLabels {
+  [k: string]: string;
+}
+interface LegacyPorts {
   [k: string]: string;
 }
 /**

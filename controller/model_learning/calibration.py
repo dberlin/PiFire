@@ -388,6 +388,8 @@ class CalibrationCoordinator:
             return self._with_provenance(
                 self._last or self._terminal("incomplete", None, ("not_started",)), 0, "resume"
             )
+        if runtime.now_s - self._state.stage_started_s >= self._config.stage_timeout_s:
+            return self._with_provenance(self._terminal("stage_timeout", self._actual_stage, ("timeout",)), 0, "resume")
         reasons = self._guard_reasons(runtime)
         if reasons:
             return self._with_provenance(self._terminal("safety_aborted", self._actual_stage, reasons), 0, "resume")

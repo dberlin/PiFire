@@ -10,8 +10,10 @@ from thermoworks_cloud import ApiAuthenticationError, RateLimitError
 from thermoworks_cloud.models import Device, DeviceChannel
 
 from common.clock_domain import RuntimeClockDomain
-from probes import thermoworks_cloud as probe
+from probes import thermoworks_account as probe
 from probes.main import ProbesMain
+
+PORT = "TWC_534e31_31"  # SN1, channel ID 1
 
 
 def _channel(number, value=100.0, units="C", **kwargs):
@@ -51,11 +53,20 @@ def test_named_discovery_and_readings_share_one_api_request(monkeypatch):
                         "label": "Signals",
                         "type": "signals",
                         "channels": [
-                            {"number": 3, "label": "Purple", "units": "F", "value": 212},
-                            {"number": 1, "label": "Pink", "units": "C", "value": 75},
+                            {"id": "3", "number": 3, "label": "Purple", "units": "F", "value": 212},
+                            {"id": "1", "number": 1, "label": "Pink", "units": "C", "value": 75},
                         ],
                     },
-                    {"id": "SN2", "serial": None, "channels": [{"id": "1", "number": None, "label": None}]},
+                    {
+                        "id": "SN2",
+                        "serial": "legacy",
+                        "label": "Pink",
+                        "channels": [
+                            {"id": "0", "number": 0, "type": "computed", "units": "F", "value": 95},
+                            {"id": "1", "number": None, "label": "Sensor 1"},
+                            {"id": "9", "number": 9, "label": "Sensor 9"},
+                        ],
+                    },
                 ]
             }
 
@@ -64,35 +75,52 @@ def test_named_discovery_and_readings_share_one_api_request(monkeypatch):
         return Response()
 
     monkeypatch.setattr(probe.ClientSession, "request", request)
-    readings = asyncio.run(probe.gather_readings(" test-key "))
+    rows = asyncio.run(probe.discover(" test-key "))
     assert requests == [("get", "https://cloud.thermoworks.com/api/v1/devices", "Bearer test-key")]
-    row, channels = readings[0]
-    assert row == {
+    assert rows[0] == {
         "serial": "SN1",
+        "legacy_serial": "SN1",
         "label": "Signals",
-        "type": "signals",
-        "num_channels": 3,
-        "channel_labels": {"TWC0": "Pink", "TWC2": "Purple"},
+        "channel_labels": {PORT: "Signals — Pink", "TWC_534e31_33": "Signals — Purple"},
+        "legacy_ports": {"TWC0": PORT, "TWC2": "TWC_534e31_33"},
     }
-    assert channels[1].value == 75
-    assert channels[2] is None
-    assert channels[3].value == 212
-    assert readings[1][0]["serial"] == "SN2"
-    assert readings[1][0]["channel_labels"] == {"TWC0": "Channel 1"}
+    assert rows[1]["legacy_serial"] == "legacy"
+    assert rows[1]["channel_labels"] == {
+        "TWC_534e32_30": "Pink — Internal",
+        "TWC_534e32_31": "Pink — Sensor 1",
+        "TWC_534e32_39": "Pink — Sensor 9",
+    }
+    assert rows[1]["legacy_ports"] == {"TWC0": "TWC_534e32_31"}
 
 
-def test_poll_once_matches_device_and_channel_not_response_order():
+def test_one_poll_keeps_channels_separate_across_reordering_and_renames():
     class FakeClient:
-        async def get_devices(self):
-            return [
-                Device(device_id="other", channels=[_channel(1, 999)]),
-                Device(device_id="SN1", channels=[_channel(3, 55), _channel(1, 90)]),
+        def __init__(self):
+            self.calls = 0
+            self.devices = [
+                Device(device_id="A:B", label="Pink", channels=[_channel(1, 999, id="1")]),
+                Device(device_id="SN1", label="Purple", channels=[_channel(0, 55, id="avg"), _channel(1, 90, id="1")]),
             ]
 
-    result = asyncio.run(probe.poll_once(FakeClient(), "SN1", 3))
-    assert result[1].value == 90
-    assert result[2] is None
-    assert result[3].value == 55
+        async def get_devices(self):
+            self.calls += 1
+            return self.devices
+
+    client = FakeClient()
+    readings = asyncio.run(probe.poll_once(client))
+    assert client.calls == 1
+    assert {k: v.value for k, v in readings.items()} == {
+        PORT: 90,
+        "TWC_534e31_617667": 55,
+        "TWC_413a42_31": 999,
+    }
+    client.devices.reverse()
+    client.devices[0].channels.reverse()
+    client.devices[0].channels[0].number = "5"
+    client.devices[0].label = "Green"
+    client.devices[0].channels[0].value = 88
+    assert asyncio.run(probe.poll_once(client))[PORT].value == 88
+    assert client.calls == 2
 
 
 def test_channel_to_celsius_converts_fahrenheit():
@@ -147,8 +175,6 @@ def cloud_poll(monkeypatch):
     monkeypatch.setattr(probe.asyncio, "sleep", finish_poll)
     device = probe.ThermoworksCloudDevice(
         api_key="test-key",
-        device_serial="SN1",
-        num_probes=1,
         poll_interval=10,
         monotonic=clock.monotonic,
     )
@@ -167,9 +193,8 @@ def cloud_poll(monkeypatch):
     reader.logger = logging.getLogger("control")
     reader.device_info = {"device": "cloud"}
     reader.units = "C"
-    reader.num_probes = 1
-    reader.port_map = {"TWC0": "Grill"}
-    reader.primary_port = "TWC0"
+    reader.port_map = {PORT: "Grill"}
+    reader.primary_port = PORT
     reader.food_ports = []
     reader.aux_ports = []
     reader.output_data = {"primary": {"Grill": None}, "food": {}, "aux": {}, "tr": {}}
@@ -238,16 +263,16 @@ def test_cloud_retries_and_resumes_readings(cloud_poll, monkeypatch, error, back
 
 def test_cloud_cache_uses_receipt_monotonic_boundary(cloud_poll):
     device, clock = cloud_poll.device, cloud_poll.clock
-    assert device.get_channel_celsius(1) is None
+    assert device.get_channel_celsius(PORT) is None
     cloud_poll.poll()
-    assert device.get_channel_celsius(1) == 100.0
+    assert device.get_channel_celsius(PORT) == 100.0
     assert device.status["last_poll_time"] == "2026-09-08T00:00:00+00:00"
     clock.monotonic_s = 130.0
-    assert device.get_channel_celsius(1) == 100.0
+    assert device.get_channel_celsius(PORT) == 100.0
     clock.monotonic_s = 130.001
-    assert device.get_channel_celsius(1) is None
+    assert device.get_channel_celsius(PORT) is None
     clock.monotonic_s = 99.999
-    assert device.get_channel_celsius(1) is None
+    assert device.get_channel_celsius(PORT) is None
 
 
 def test_cloud_outage_does_not_revive_cache_on_wall_rollback(cloud_poll):
@@ -255,10 +280,10 @@ def test_cloud_outage_does_not_revive_cache_on_wall_rollback(cloud_poll):
     cloud_poll.clock.monotonic_s = 120.0
     cloud_poll.client.response = RuntimeError("network unavailable")
     cloud_poll.poll()
-    assert cloud_poll.device.get_channel_celsius(1) == 100.0
+    assert cloud_poll.device.get_channel_celsius(PORT) == 100.0
     cloud_poll.clock.monotonic_s = 130.001
     cloud_poll.clock.wall -= timedelta(seconds=3600)
-    assert cloud_poll.device.get_channel_celsius(1) is None
+    assert cloud_poll.device.get_channel_celsius(PORT) is None
     assert cloud_poll.reader.read_all_ports({})["primary"]["Grill"] is None
 
 
@@ -266,10 +291,10 @@ def test_cloud_wall_forward_step_does_not_expire_fresh_receipt(cloud_poll):
     cloud_poll.poll()
     cloud_poll.clock.wall += timedelta(seconds=3600)
     cloud_poll.clock.monotonic_s = 130.0
-    assert cloud_poll.device.get_channel_celsius(1) == 100.0
+    assert cloud_poll.device.get_channel_celsius(PORT) == 100.0
     assert cloud_poll.reader.read_all_ports({})["primary"]["Grill"] == 100.0
     cloud_poll.clock.monotonic_s = 130.001
-    assert cloud_poll.device.get_channel_celsius(1) is None
+    assert cloud_poll.device.get_channel_celsius(PORT) is None
 
 
 def test_missing_channel_does_not_renew_receipt(cloud_poll):
@@ -277,29 +302,29 @@ def test_missing_channel_does_not_renew_receipt(cloud_poll):
     cloud_poll.clock.monotonic_s = 120.0
     cloud_poll.client.response = None
     cloud_poll.poll()
-    assert cloud_poll.device.get_channel_celsius(1) == 100.0
+    assert cloud_poll.device.get_channel_celsius(PORT) == 100.0
     cloud_poll.clock.monotonic_s = 130.001
-    assert cloud_poll.device.get_channel_celsius(1) is None
+    assert cloud_poll.device.get_channel_celsius(PORT) is None
 
 
 def test_successful_none_temperature_replaces_prior_value(cloud_poll):
     cloud_poll.poll()
     cloud_poll.client.response = types.SimpleNamespace(value=None, units="C")
     cloud_poll.poll()
-    assert cloud_poll.device.get_channel_celsius(1) is None
+    assert cloud_poll.device.get_channel_celsius(PORT) is None
 
 
 def test_stop_and_restart_require_new_cloud_receipt(cloud_poll, monkeypatch):
     cloud_poll.poll()
     cloud_poll.device.stop()
-    assert cloud_poll.device.get_channel_celsius(1) is None
+    assert cloud_poll.device.get_channel_celsius(PORT) is None
     monkeypatch.setattr(cloud_poll.device, "_run_loop", lambda stop_event: None)
     cloud_poll.device.start()
-    assert cloud_poll.device.get_channel_celsius(1) is None
+    assert cloud_poll.device.get_channel_celsius(PORT) is None
     cloud_poll.poll()
-    assert cloud_poll.device.get_channel_celsius(1) == 100.0
+    assert cloud_poll.device.get_channel_celsius(PORT) == 100.0
     cloud_poll.device.start()
-    assert cloud_poll.device.get_channel_celsius(1) is None
+    assert cloud_poll.device.get_channel_celsius(PORT) is None
     cloud_poll.device.stop()
 
 
@@ -309,10 +334,10 @@ def test_clock_invalidation_discards_cached_and_inflight_receipts(cloud_poll):
     assert cloud_poll.reader.read_all_ports({})["primary"]["Grill"] is None
     cloud_poll.client.before_response = cloud_poll.reader.invalidate_clock_domain
     cloud_poll.poll()
-    assert cloud_poll.device.get_channel_celsius(1) is None
+    assert cloud_poll.device.get_channel_celsius(PORT) is None
     cloud_poll.client.before_response = None
     cloud_poll.poll()
-    assert cloud_poll.device.get_channel_celsius(1) == 100.0
+    assert cloud_poll.device.get_channel_celsius(PORT) == 100.0
 
 
 def test_idle_acquisition_gap_preserves_fresh_cloud_receipt_but_resets_old_filter(cloud_poll):
@@ -328,7 +353,7 @@ def test_idle_acquisition_gap_preserves_fresh_cloud_receipt_but_resets_old_filte
     cloud_poll.poll()
     cloud_poll.clock.monotonic_s = 200.0
     assert cloud_poll.main.read_probes()["primary"]["Grill"] == 500.0
-    assert cloud_poll.device.get_channel_celsius(1) == 500.0
+    assert cloud_poll.device.get_channel_celsius(PORT) == 500.0
     cloud_poll.clock.monotonic_s = 229.001
     assert cloud_poll.main.read_probes()["primary"]["Grill"] is None
 
@@ -354,7 +379,7 @@ def test_probe_discontinuity_fences_inflight_cloud_response_and_resets_filter(cl
 
     cloud_poll.client.before_response = cross_boundary
     cloud_poll.poll()
-    assert cloud_poll.device.get_channel_celsius(1) is None
+    assert cloud_poll.device.get_channel_celsius(PORT) is None
     cloud_poll.client.before_response = None
     cloud_poll.client.response = types.SimpleNamespace(value=500.0, units="C")
     cloud_poll.poll()
@@ -369,7 +394,7 @@ def test_lifecycle_change_rejects_inflight_response(cloud_poll, monkeypatch, act
     monkeypatch.setattr(cloud_poll.device, "_run_loop", lambda stop_event: None)
     cloud_poll.client.before_response = getattr(cloud_poll.device, action)
     cloud_poll.poll()
-    assert cloud_poll.device.get_channel_celsius(1) is None
+    assert cloud_poll.device.get_channel_celsius(PORT) is None
     cloud_poll.device.stop()
 
 
@@ -380,9 +405,9 @@ def test_receipt_age_starts_when_response_arrives(cloud_poll):
     cloud_poll.client.before_response = delay_response
     cloud_poll.poll()
     cloud_poll.clock.monotonic_s = 150.0
-    assert cloud_poll.device.get_channel_celsius(1) == 100.0
+    assert cloud_poll.device.get_channel_celsius(PORT) == 100.0
     cloud_poll.clock.monotonic_s = 150.001
-    assert cloud_poll.device.get_channel_celsius(1) is None
+    assert cloud_poll.device.get_channel_celsius(PORT) is None
 
 
 def test_initial_status_is_disconnected(cloud_poll):
@@ -400,15 +425,15 @@ def test_disconnected_channel_replaces_prior_value(cloud_poll, flags):
     cloud_poll.poll()
     cloud_poll.client.response = types.SimpleNamespace(value=100, units="C", **flags)
     cloud_poll.poll()
-    assert cloud_poll.device.get_channel_celsius(1) is None
+    assert cloud_poll.device.get_channel_celsius(PORT) is None
 
 
 def test_missing_api_key_does_not_attempt_password_login():
-    device = probe.ThermoworksCloudDevice("", "SN1", 1, 30)
+    device = probe.ThermoworksCloudDevice("", 30)
     device.start()
     assert not device.status["connected"]
     assert "API key" in device.status["last_error"]
-    assert device.get_channel_celsius(1) is None
+    assert device.get_channel_celsius(PORT) is None
 
 
 def test_start_spawns_thread_and_populates_cache(cloud_poll, monkeypatch):
@@ -420,80 +445,39 @@ def test_start_spawns_thread_and_populates_cache(cloud_poll, monkeypatch):
     monkeypatch.setattr(probe.asyncio, "sleep", wait_until_stopped)
     device.start()
     try:
-        assert _wait_for(lambda: device.get_channel_celsius(1)) == pytest.approx(100.0)
+        assert _wait_for(lambda: device.get_channel_celsius(PORT)) == pytest.approx(100.0)
     finally:
         device.stop()
 
 
-def test_init_device_wires_config_into_thermoworks_cloud_device(monkeypatch):
-
-    captured = {}
-
-    class FakeDevice:
-        def __init__(self, api_key, device_serial, num_probes, poll_interval):
-            captured["args"] = (api_key, device_serial, num_probes, poll_interval)
-
-        def start(self):
-            captured["started"] = True
-
-    monkeypatch.setattr(probe, "ThermoworksCloudDevice", FakeDevice)
-
-    read_probes = probe.ReadProbes.__new__(probe.ReadProbes)
-    device_info = {
-        "config": {
-            "api_key": "example-key",
-            "device_serial": "SN1",
-            "num_probes": "4",
-            "poll_interval": "45",
-        }
+def test_account_driver_maps_only_selected_ports_across_devices(monkeypatch):
+    responses = {PORT: 35.0, "TWC_534e32_31": 77.0, "TWC_534e32_30": 99.0}
+    monkeypatch.setattr(probe.ThermoworksCloudDevice, "start", lambda self: None)
+    monkeypatch.setattr(probe.ThermoworksCloudDevice, "get_channel_celsius", lambda self, port: responses.get(port))
+    device = {
+        "device": "Cloud",
+        "module": "thermoworks_cloud",
+        "module_filename": "thermoworks_account",
+        "config": {"api_key": "example-key", "poll_interval": "45"},
+        "ports": [*responses, "TWC_534e33_31"],
     }
-    read_probes.api_key = device_info["config"]["api_key"]
-    read_probes.device_serial = device_info["config"]["device_serial"]
-    read_probes.num_probes = int(device_info["config"]["num_probes"])
-    read_probes.poll_interval = int(device_info["config"]["poll_interval"])
-
-    read_probes._init_device()
-
-    assert captured["args"] == ("example-key", "SN1", 4, 45)
-    assert captured["started"] is True
-
-
-def test_read_all_ports_maps_port_name_to_channel_and_respects_num_probes(monkeypatch):
-
-    class FakeDevice:
-        def __init__(self):
-            self.readings = {1: 35.0, 3: 77.0}  # TWC0 -> channel 1, TWC2 -> channel 3
-
-        def get_channel_celsius(self, channel_number):
-            return self.readings.get(channel_number)
-
-    read_probes = probe.ReadProbes.__new__(probe.ReadProbes)
-    read_probes.units = "F"
-    read_probes.num_probes = 3
-    read_probes.device = FakeDevice()
-    # Deliberately skip TWC1 to prove channel# comes from the port name, not
-    # from enumerate() position.
-    read_probes.port_map = {"TWC0": "Grill", "TWC2": "Food1", "TWC7": "Extra"}
-    read_probes.primary_port = "TWC0"
-    read_probes.food_ports = ["TWC2", "TWC7"]
-    read_probes.aux_ports = []
-    read_probes.output_data = {
-        "primary": {"Grill": -999},
-        "food": {"Food1": -999, "Extra": -999},
-        "aux": {},
-        "tr": {"Grill": -999, "Food1": -999, "Extra": -999},
-    }
-
-    result = read_probes.read_all_ports(read_probes.output_data)
-
-    assert result["primary"]["Grill"] == read_probes._to_fahrenheit(35.0)
-    assert result["food"]["Food1"] == read_probes._to_fahrenheit(77.0)
-    assert result["tr"]["Grill"] == 0
-    assert result["tr"]["Food1"] == 0
-    # TWC7 -> channel 8, which is beyond num_probes=3, so it's skipped
-    # entirely and its pre-existing sentinel value is untouched.
-    assert result["food"]["Extra"] == -999
-    assert result["tr"]["Extra"] == -999
+    info = [
+        {"device": "Cloud", "port": port, "label": label, "name": label, "type": kind, "profile": {}, "enabled": True}
+        for port, label, kind in [
+            (PORT, "Grill", "Primary"),
+            ("TWC_534e32_31", "Pink", "Food"),
+            ("TWC_534e33_31", "Offline", "Aux"),
+        ]
+    ]
+    main = ProbesMain({"probe_devices": [device], "probe_info": info}, "F")
+    (reader,) = main.probe_device_list
+    assert reader.device.poll_interval == 45
+    assert reader.device.api_key == "example-key"
+    result = reader.read_all_ports({})
+    assert result["primary"] == {"Grill": reader._to_fahrenheit(35.0)}
+    assert result["food"] == {"Pink": reader._to_fahrenheit(77.0)}
+    assert result["aux"] == {"Offline": None}
+    assert result["tr"] == {"Grill": 0, "Pink": 0, "Offline": 0}
 
 
 def test_close_stops_the_background_poll_thread(monkeypatch):
@@ -516,8 +500,6 @@ def test_close_stops_the_background_poll_thread(monkeypatch):
 
     read_probes = probe.ReadProbes.__new__(probe.ReadProbes)
     read_probes.api_key = "example-key"
-    read_probes.device_serial = "SN1"
-    read_probes.num_probes = 1
     read_probes.poll_interval = 30
     read_probes._init_device()
 

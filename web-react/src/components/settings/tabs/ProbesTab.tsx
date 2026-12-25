@@ -79,6 +79,44 @@ function blockedModules(
   return [...blocked].sort();
 }
 
+// Start from the live pit, not the draft: a draft can predate the cook, and
+// deleting a device also deletes its probes and rewrites virtual inputs.
+function pitProtection(live: ProbeMap, working: ProbeMap) {
+  const labels = new Set<string>();
+  const devices = new Set<string>();
+  const primary = live.probe_info.filter((probe) => probe.type === "Primary");
+  let changed =
+    primary.length !== 1 ||
+    !primary[0].enabled ||
+    working.probe_info.filter((probe) => probe.type === "Primary").length !== 1;
+  for (const probe of primary) labels.add(probe.label);
+
+  // Set iteration also visits newly added inputs of nested virtual devices.
+  for (const label of labels) {
+    const probe = live.probe_info.find((p) => p.label === label);
+    const device = live.probe_devices.find((d) => d.device === probe?.device);
+    if (!probe || !device) {
+      changed = true;
+      continue;
+    }
+    const nextProbe = working.probe_info.find((p) => p.label === label);
+    if (probe !== nextProbe && JSON.stringify(probe) !== JSON.stringify(nextProbe)) changed = true;
+
+    if (devices.has(device.device)) continue;
+    devices.add(device.device);
+    const nextDevice = working.probe_devices.find((d) => d.device === device.device);
+    if (device !== nextDevice && JSON.stringify(device) !== JSON.stringify(nextDevice))
+      changed = true;
+    const inputs = device.config.probes_list;
+    if (Array.isArray(inputs)) {
+      for (const input of inputs) {
+        if (typeof input === "string") labels.add(input);
+      }
+    }
+  }
+  return { labels, devices, changed };
+}
+
 export function ProbesTab() {
   const {
     settings,
@@ -126,9 +164,12 @@ export function ProbesTab() {
   const policyDirty = working.policy !== live.policy;
   const dirty = probeMapDirty || policyDirty;
   const blocked = blockedModules(working.probeMap, live.probeMap, catalog.requires_install);
-  const running = mode !== "Stop";
+  const pit = mode !== "Stop" ? pitProtection(live.probeMap, working.probeMap) : null;
   const canSave =
-    dirty && (!probeMapDirty || (!running && blocked.length === 0)) && !saving && !savingSettings;
+    dirty &&
+    (!probeMapDirty || (!pit?.changed && blocked.length === 0)) &&
+    !saving &&
+    !savingSettings;
 
   const onSave = async () => {
     setSaving(true);
@@ -164,9 +205,15 @@ export function ProbesTab() {
   return (
     <div className="pf-probes-surface">
       <Section title="Probes">
-        {running && (
+        {pit && (
+          <p className="pf-settings-hint">
+            The pit probe, its inputs and their devices are locked during {mode}. Other probe
+            changes take effect when you save.
+          </p>
+        )}
+        {probeMapDirty && pit?.changed && (
           <p role="alert">
-            The grill is running ({mode}). Stop it before changing probe configuration.
+            These changes affect the running pit probe. Discard them to edit other probes.
           </p>
         )}
         {blocked.length > 0 && (
@@ -199,12 +246,14 @@ export function ProbesTab() {
         <div className="pf-probes-split">
           <DevicesCard
             probeMap={working.probeMap}
+            lockedDevices={pit?.devices}
             modules={catalog.modules}
             baseUrl={BASE_URL}
             onChange={(probeMap) => setWorking((draft) => ({ ...draft, probeMap }))}
           />
           <PortsCard
             probeMap={working.probeMap}
+            lockedLabels={pit?.labels}
             profiles={readLiveProfiles(settings)}
             onChange={(probeMap) => setWorking((draft) => ({ ...draft, probeMap }))}
           />

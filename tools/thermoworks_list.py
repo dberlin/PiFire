@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from aiohttp import ClientError  # noqa: E402
 from thermoworks_cloud import ApiAuthenticationError, RateLimitError  # noqa: E402
 
-from probes.thermoworks_cloud import _channel_to_celsius, gather_readings  # noqa: E402
+from probes.thermoworks_account import _channel_to_celsius, gather_readings  # noqa: E402
 
 _KEY_HELP = (
     "Set THERMOWORKS_API_KEY in the environment or configure an API key on a ThermoWorks Cloud probe device in PiFire."
@@ -85,33 +85,38 @@ def print_text(readings, units):
         print("No ThermoWorks Cloud devices found on this account.")
         return
     print(f"ThermoWorks Cloud \N{EM DASH} {len(readings)} device(s)\n")
-    for device, channels in readings:
-        print(f"{device['label'] or '(unnamed)'} ({device['type']})  serial={device['serial']}")
-        for number in sorted(channels):
-            channel = channels[number]
+    for device in readings:
+        print(f"{device.label or '(unnamed)'} ({device.type})  serial={device.serial or device.device_id}")
+        for channel in device.channels or ():
+            number = channel.number or channel.id
             print(f"  {number}  {channel_label(channel, number):<18} {format_temp(channel, units)}")
         print()
 
 
 def build_json(readings):
     payload = []
-    for device, channels in readings:
+    for device in readings:
         entries = []
-        for number in sorted(channels):
-            channel = channels[number]
+        for channel in device.channels or ():
+            number = channel.number or channel.id
             entries.append(
                 {
-                    "number": number,
+                    "number": int(number) if number and number.isdecimal() else number,
                     "label": channel_label(channel, number),
-                    "type": getattr(channel, "type", None),
-                    "status": getattr(channel, "status", None),
-                    "value": getattr(channel, "value", None),
-                    "units": getattr(channel, "units", None),
-                    "celsius": _channel_to_celsius(channel) if channel is not None else None,
+                    "type": channel.type,
+                    "status": channel.status,
+                    "value": channel.value,
+                    "units": channel.units,
+                    "celsius": _channel_to_celsius(channel),
                 }
             )
         payload.append(
-            {"serial": device["serial"], "label": device["label"], "type": device["type"], "channels": entries}
+            {
+                "serial": device.serial or device.device_id,
+                "label": device.label,
+                "type": device.type,
+                "channels": entries,
+            }
         )
     return payload
 

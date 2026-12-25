@@ -720,6 +720,20 @@ def test_tick_probe_map_update_rebuilds_devices_and_clears_flag(monkeypatch):
     assert store.read_control()["probe_map_update"] is False
 
 
+def test_active_mode_dispatch_requests_food_update_without_rebuilding_pit(monkeypatch):
+    _neutralize_externals(monkeypatch)
+    settings = base_settings()
+    control_data = base_control(mode="Hold")
+    control_data.update(updated=False, probe_map_update=True)
+    c, ctx, store, _grill, _dist, _notifier = make_controller(settings, control_data, base_pellet_db())
+    _spy_dispatch(c)
+    c.setup()
+    c.tick()
+    assert ctx.devices.probe_complex.request_probe_map_calls == [settings["probe_settings"]["probe_map"]]
+    assert not ctx.devices.probe_complex.update_probe_map_calls
+    assert store.read_control()["probe_map_update"] is False
+
+
 def test_tick_tolerates_a_control_blob_without_the_new_flag(monkeypatch):
     """An install upgraded in place has a control blob written before this key
     existed. probe_profile_update indexes control[...] directly and would
