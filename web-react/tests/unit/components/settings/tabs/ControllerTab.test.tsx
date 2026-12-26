@@ -124,7 +124,8 @@ const controllerMeta: ControllerCatalog = {
         {
           option_name: "enable_fan_input",
           option_friendly_name: "MPC Controls Fan",
-          option_description: "If enabled, the MPC commands fan duty (PWM/DC-fan builds only).",
+          option_description:
+            "MPC and Adaptive Hybrid use this fan curve when selected (PWM/DC-fan builds only). [Default=false]",
           option_type: "bool",
           option_default: false,
           option_min: null,
