@@ -41,6 +41,7 @@ from controller.model_learning.activation_runtime import ActivationRuntime
 from controller.model_learning.contracts import ActivationPolicy, CandidateOrigin
 from controller.model_learning.grey_runtime import GreyLearningRuntime
 from controller.mpc import Controller as MpcController
+from controller.mpc_coast import MpcCoastGovernor
 from controller.mpc_config import DEFAULT_MPC_CONFIG, MpcConfig
 from controller.mpc_core import MpcCore
 from controller.mpc_factory import MpcPairFactory, OwnedMpcPair
@@ -541,6 +542,10 @@ def _bare_mpc_pair_owner(
     )
     incumbent.authorize_output()
     core = MpcController.__new__(MpcController)
+    core._coast = MpcCoastGovernor(
+        None, ambient_c=incumbent.core.config["T_amb"], period_s=incumbent.core.config["control_period"], coast_fan=None
+    )
+    incumbent.core.bind_coast(core._coast)
     incumbent.core._last_combustion_load = 0.35
     core._closed = False
     core.set_point = 0.0

@@ -12,7 +12,8 @@ from controller.model_learning.activation import (
 from controller.model_learning.activation_runtime import ActivationRuntime
 from controller.model_learning.contracts import ActivationPolicy, CandidateOrigin
 from controller.model_learning.grey_runtime import GreyLearningRuntime
-from controller.mpc_config import MpcConfig
+from controller.mpc_coast import MpcCoastGovernor
+from controller.mpc_config import DEFAULT_MPC_CONFIG, MpcConfig
 from controller.mpc_factory import MpcPairFactory, OwnedMpcPair
 from controller.mpc_model import EstimatorSeed
 from controller.runtime.model_fitting import CandidatePair
@@ -31,6 +32,7 @@ from tests.unit.mpc._solver_fixtures import (
 from tests.unit.runtime._persistence_helpers import _pair_phase_state
 
 _CONFIG = {
+    "T_amb": DEFAULT_MPC_CONFIG["T_amb"],
     "control_period": 2.0,
     "n_horizon": 5,
     "enable_online_adaptation": False,
@@ -46,10 +48,15 @@ class _Calibration:
         raise AssertionError("calibration must not advance during construction")
 
 
+class _Core(SimpleNamespace):
+    def bind_coast(self, governor: MpcCoastGovernor) -> None:
+        self.coast = governor
+
+
 class _Pair:
     def __init__(self, events):
         self._events = events
-        self.core = SimpleNamespace(config=dict(_CONFIG), u_max=0.8)
+        self.core = _Core(config=dict(_CONFIG), u_max=0.8)
 
     def close(self):
         self._events.append("pair-close")
@@ -208,6 +215,10 @@ def _activation_composition() -> _ActivationComposition:
     grey.sync_activation_generation(exact=True)
     controller = object.__new__(mpc_module.Controller)
     controller.cfg = incumbent.core.config
+    controller._coast = MpcCoastGovernor(
+        None, ambient_c=controller.cfg["T_amb"], period_s=controller.cfg["control_period"], coast_fan=None
+    )
+    incumbent.core.bind_coast(controller._coast)
     controller.set_point = 0.0
     controller._activation_runtime = runtime
     controller._grey_learning_runtime = grey
@@ -699,10 +710,11 @@ def test_successful_authorization_synchronizes_generation_and_public_configurati
     controller = object.__new__(mpc_module.Controller)
     active_config = {"control_period": 3.0}
     controller.cfg = {"control_period": 2.0}
+    controller._coast = MpcCoastGovernor(None, ambient_c=_CONFIG["T_amb"], period_s=2.0, coast_fan=None)
     controller.set_point = 0.0
     controller._activation_runtime = SimpleNamespace(
         active_pair=SimpleNamespace(
-            core=SimpleNamespace(
+            core=_Core(
                 config=active_config,
                 set_target=lambda _target: None,
                 estimator_seed_status=None,
