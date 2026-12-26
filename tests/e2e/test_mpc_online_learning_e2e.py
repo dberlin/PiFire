@@ -1196,16 +1196,20 @@ def test_passive_online_learning_rejects_absolute_rmse_failure_and_restart_remai
     assert rejected_assessment is not None
     assert rejection_sequence is not None
 
-    expected_absolute_blockers = tuple(
-        f"absolute-rmse-{horizon_seconds}" for horizon_seconds in MPC_FORECAST_HORIZON_SECONDS
-    )
     assert rejected_round.accepted is False
     assert rejected_round.evaluation_round == 1
     assert rejected_round.required_horizon_seconds == MPC_FORECAST_HORIZON_SECONDS
     assert rejected_round.completed_horizon_seconds == MPC_FORECAST_HORIZON_SECONDS
     assert rejected_assessment.decision_id == rejected_round.decision_id
     if low_pulse:
-        assert rejected_assessment.rejection_reasons == expected_absolute_blockers
+        # Measured delay history brings the low-pulse 100 s forecast within
+        # tolerance, but every longer horizon must still block activation.
+        assert rejected_assessment.rejection_reasons == (
+            "absolute-rmse-200",
+            "absolute-rmse-300",
+            "absolute-rmse-400",
+            "absolute-rmse-600",
+        )
     else:
         assert rejected_assessment.rejection_reasons == (
             "absolute-rmse-300",
@@ -1267,7 +1271,7 @@ def test_passive_online_learning_rejects_absolute_rmse_failure_and_restart_remai
         incumbent_rmse_c = sqrt(
             sum(forecast.incumbent_error_c**2 for forecast in horizon_forecasts) / len(horizon_forecasts)
         )
-        if low_pulse or horizon_seconds >= 300:
+        if horizon_seconds >= (200 if low_pulse else 300):
             assert challenger_rmse_c > forecast_horizon_spec(horizon_seconds).maximum_rmse_c
         else:
             assert challenger_rmse_c <= forecast_horizon_spec(horizon_seconds).maximum_rmse_c
