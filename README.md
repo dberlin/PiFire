@@ -4,7 +4,7 @@
 
 This is a large fork of PiFire, adding support for lots of new things, including:
 
-- MPC based smoker control that has no overshoot and much tighter control of the smoker
+- MPC smoker control that anticipates heat from pellets already fed to reduce overshoot
 - Automatic online learning for MPC and PID-SP so they automatically adapt to your grill as you cook
 - a QT quick based UI with nice GPU based animations and higher resolution/cleaner display
 - a react based Web UI that mirrors the QT quick UI on the web

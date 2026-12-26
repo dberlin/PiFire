@@ -12,8 +12,8 @@ executable controller uses the production `PulseScheduler` with its actual
 observed delivery to that instant, resets/discards pulse credit, and keeps the
 auger off until the inhibit clears. `cycle_config` can still alter controller
 settings and duty authority, but never selects or retimes the scheduler. The
-feedback is actually delivered interval duty, reported only at completed
-producing control boundaries.
+default feedback is delivered interval duty. MPC experiments can instead
+request only terminal physical frames, with the mean PWM over each frame.
 """
 
 import argparse
@@ -171,14 +171,25 @@ def _report(core, ratio, source_name, t, requested=None):
     setter = getattr(core, "set_output", None)
     if setter is None:
         return
-    setter(AppliedOutput(ratio=ratio, source=OutputSource(source_name), timestamp=float(t), requested=requested))
+    source = OutputSource(source_name)
+    setter(
+        AppliedOutput(
+            ratio=ratio,
+            source=source,
+            timestamp=float(t),
+            requested=requested,
+            verified_auger_duty=ratio if source is OutputSource.CONTROLLER else None,
+        )
+    )
 
 
-def _report_hybrid_frame(core, frame, fan_fraction):
+def _report_complete_frame(core, frame, fan_fraction):
     """Match Hold's terminal physical feedback, not an intra-frame solve interval."""
+    duty = frame.delivered_on_s / (frame.ended_at_s - frame.nominal_start_s)
     core.set_output(
         AppliedOutput(
-            ratio=frame.delivered_on_s / (frame.ended_at_s - frame.nominal_start_s),
+            ratio=duty,
+            verified_auger_duty=duty,
             source=OutputSource.CONTROLLER,
             timestamp=frame.ended_at_s,
             requested=frame.latched_request,
@@ -333,6 +344,7 @@ def run_scenario(
     output_transform=None,
     trace_sink=None,
     summarize=None,
+    mpc_frame_feedback: bool = False,
 ):
     """Drive one controller/plant scenario with the configuration shipping now.
 
@@ -347,6 +359,8 @@ def run_scenario(
     ``plant`` may also be a fresh simulator instance initialized by the
     caller with this seed. ``summarize(row, error_f, duties)`` can reduce the
     one-second probe errors and delivery without sampling a noisy plant again.
+    ``mpc_frame_feedback`` replaces MPC's solve-interval reports with
+    completed pulse frames; the estimator never receives both for one interval.
 
     PID-family controllers and the scheduler share explicit simulated monotonic
     time. Frame wall provenance is sampled independently from the same clock;
@@ -358,6 +372,7 @@ def run_scenario(
     clock = ManualClock(wall_start=1_700_000_000.0, monotonic_start=-float(AUGER_TIMING.frame_s))
     mod = importlib.import_module(f"controller.{controller}")
     hybrid = controller == "adaptive_hybrid"
+    mpc_frames = controller == "mpc" and mpc_frame_feedback
     clock_options = {"clock": clock} if controller in {"pid", "pid_sp", "adaptive_hybrid"} else {}
     core = mod.Controller(dict(core_config), "F", dict(cycle_data), **clock_options)
     if core_setup is not None:
@@ -502,6 +517,8 @@ def run_scenario(
                     delivered_request_s += frame.latched_request * window_s
                     delivered_actual_s += frame.delivered_on_s
                     delivered_window_s += window_s
+                    if mpc_frames:
+                        _report_complete_frame(core, frame, min(1.0, fan_integral / window_s))
             if trace_sink is not None and latest_result is not None and t > feedback_start:
                 delivered = decision.delivered_on_s - feedback_delivered
                 trace_sink.applied(
@@ -545,8 +562,8 @@ def run_scenario(
                 # The solve at this boundary belongs to the next interval.
                 mean_fan = min(1.0, fan_integral / (frame.ended_at_s - frame.nominal_start_s))
                 fan_integral = 0.0
-                if hybrid and frame.complete:
-                    _report_hybrid_frame(core, frame, mean_fan)
+                if (hybrid or mpc_frames) and frame.complete:
+                    _report_complete_frame(core, frame, mean_fan)
                 observation_sequence += 1
                 _observe_frame(
                     core,
@@ -564,16 +581,11 @@ def run_scenario(
             if decision.completed_frames:
                 frame_wall_start_ms = wall_now_ms
             actual_auger_on = decision.command_on
-            if solved and t > feedback_start:
+            if solved and t > feedback_start and (not mpc_frames or trace_sink is not None):
                 delivered = decision.delivered_on_s - feedback_delivered
                 realized = delivered / (t - feedback_start)
-                _report(
-                    core,
-                    realized,
-                    "controller",
-                    t,
-                    requested=feedback_requested,
-                )
+                if not mpc_frames:
+                    _report(core, realized, "controller", t, requested=feedback_requested)
                 if trace_sink is not None and latest_result is not None:
                     trace_sink.applied(
                         interval_start_s=feedback_start,
@@ -611,8 +623,8 @@ def run_scenario(
             delivered_request_s += frame.latched_request * window_s
             delivered_actual_s += frame.delivered_on_s
             delivered_window_s += window_s
-            if hybrid:
-                _report_hybrid_frame(core, frame, min(1.0, fan_integral / window_s))
+            if hybrid or mpc_frames:
+                _report_complete_frame(core, frame, min(1.0, fan_integral / window_s))
 
     temps = np.asarray(temps)
     duties = np.asarray(duties)

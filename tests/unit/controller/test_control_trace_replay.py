@@ -22,6 +22,7 @@ from common.control_trace import (
     ModelEventPayload,
     ModelEventType,
     ModelObservationPayload,
+    MpcCoastReference,
     MpcFailureState,
     MpcUpdatePayload,
     PidSpUpdatePayload,
@@ -954,6 +955,29 @@ def test_validate_records_rejects_a_framed_record_owned_by_another_session_contr
     report = validate_records([records[0], records[1], mismatched_frame, records[3]])
 
     assert ReplayIssueCode.CONTROLLER_MISMATCH in [issue.code for issue in report.issues]
+
+
+@pytest.mark.parametrize(
+    ("unit", "setpoint", "reference_c", "valid"),
+    [
+        ("F", 212.0, 100.0, True),
+        ("F", 212.0, 100.01, False),
+        ("C", 120.0, 119.0, True),
+        ("C", 120.0, 120.01, False),
+        ("K", 350.0, 100.0, False),
+    ],
+)
+def test_mpc_replay_bounds_native_coast_reference_by_update_not_initial_target(unit, setpoint, reference_c, valid):
+    records = _mpc_framed_records()
+    session = replace(_mpc_session(), temperature_unit=unit)
+    records[0] = _record(0, ControllerType.MPC, TraceEventKind.SESSION, session)
+    update = replace(_mpc_update(), setpoint=setpoint, coast_reference=MpcCoastReference(reference_c=reference_c))
+    records[1] = _record(2_000, ControllerType.MPC, TraceEventKind.CONTROL_UPDATE, update)
+
+    report = validate_records(records)
+    assert report.valid is valid
+    if not valid:
+        assert [issue.code for issue in report.issues] == [ReplayIssueCode.MPC_COAST_REFERENCE_MISMATCH]
 
 
 def test_replay_accepts_exactly_one_same_revision_mpc_stale_observation():

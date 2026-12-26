@@ -68,6 +68,7 @@ class ReplayIssueCode(StrEnum):
     CONTROLLER_MISMATCH = "controller_mismatch"
     RECORDER_GAP = "recorder_gap"
     NON_MONOTONE_REVISION = "non_monotone_revision"
+    MPC_COAST_REFERENCE_MISMATCH = "mpc_coast_reference_mismatch"
     MISSING_UPDATE = "missing_update"
     MISSING_ALLOCATION = "missing_allocation"
     DUPLICATE_ALLOCATION = "duplicate_allocation"
@@ -207,6 +208,14 @@ def validate_records(records: Sequence[ControlTraceRecord]) -> ReplayReport:
                 payload, lid_active, manual_active, safety_active, add, index
             )
         elif isinstance(payload, UpdatePayload):
+            if isinstance(payload, MpcUpdatePayload) and not payload.coast_reference_within_setpoint(
+                session.temperature_unit
+            ):
+                add(
+                    ReplayIssueCode.MPC_COAST_REFERENCE_MISMATCH,
+                    "MPC coast reference is inconsistent with the recorded setpoint",
+                    index,
+                )
             prior_update = updates.get(payload.result_revision)
             if payload.result_revision < last_revision or (
                 payload.result_revision == last_revision

@@ -112,7 +112,8 @@ class FakeControllerRunner:
         receipt._complete(durable=True)
         return receipt
 
-    def submit(self, temp):
+    def submit(self, temp, *, acquired_at_s: float | None = None):
+        self.acquired_at_s = acquired_at_s
         self.submitted_temps.append(temp)
 
     def reconfigure(self, settings, control, logger=None):

@@ -96,6 +96,7 @@ class TraceSessionIdentity:
     cook_id: str
     controller: ControllerType
     runner_generation: int
+    temperature_unit: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -346,6 +347,7 @@ class ControlTraceSession:
             cook_id=context.cook_id,
             controller=context.controller,
             runner_generation=context.runner_generation,
+            temperature_unit=payload.temperature_unit,
         )
         self._identity = identity
         if not self.record(TraceEventKind.SESSION, payload, timestamp_ms):
@@ -739,6 +741,7 @@ class ControlTraceSession:
                 disturbance_estimate=diagnostics.disturbance_estimate,
                 model_revision=diagnostics.model_revision,
                 model_provenance=diagnostics.model_provenance,
+                coast_reference=diagnostics.coast_reference,
                 raw_policy_firing_load=diagnostics.raw_policy_firing_load,
                 equilibrium_feed_forward=diagnostics.equilibrium_feed_forward,
                 residual_move=diagnostics.residual_move,
@@ -763,6 +766,11 @@ class ControlTraceSession:
                 consecutive_deadline_miss_count=result.consecutive_deadline_miss_count,
                 stale_state=result.stale_state,
             )
+            if self._identity is not None and not payload.coast_reference_within_setpoint(
+                self._identity.temperature_unit
+            ):
+                self._warn_once("MPC coast reference is inconsistent with the recorded setpoint")
+                return False
         else:
             return False
         return self._publish_update(context, payload)

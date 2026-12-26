@@ -10,6 +10,7 @@ import pytest
 from common.controller_model_state import CheckpointSaveOutcome, ControllerModelStore
 from common.learning_trajectory import canonical_trajectory_digest
 from common.persistence.learning_trajectory import FitRun, LearningTrajectoryRepository
+from controller.applied_output import AppliedOutput, FrameFeedbackDisposition, OutputSource
 from controller.hybrid_control import CookProfile
 from controller.model_learning import hybrid_runtime
 from controller.model_learning.contracts import CandidateOrigin, FitRequest
@@ -17,8 +18,10 @@ from controller.model_learning.hybrid_fitting import HybridFitResult, hybrid_mod
 from controller.model_learning.hybrid_runtime import (
     HybridLearner,
     diagnostic_learning_report,
+    load_mpc_coast_profile,
     validated_hybrid_authority,
 )
+from controller.mpc_coast import MpcCoastGovernor
 from controller.runtime.model_persistence import DurableCheckpointReceipt, ModelPersistenceWorker
 from tests.unit.common._learning_trajectory_contract_fixtures import _digest
 from tests.unit.controller._hybrid_corpus import _COLD, _cook
@@ -79,6 +82,50 @@ def test_next_cook_restores_fan_sensitivity_but_not_last_fan_setting(worker: Mod
     assert second.profile == learner.profile
     checkpoint["profile"]["fan_loss"] = 0.2
     assert not second.restore(checkpoint)
+
+
+def test_mpc_only_inherits_qualified_dynamics_from_this_installation_and_partition(worker):
+    plant = CookProfile(dead_s=80, burn_s=60, heat_c_s=0.45, cool_s=1400, fan_loss=0.55)
+    cook = _cook("1", generation=0, controller="mpc", plant=plant, fan_duties=(0.4, 0.7, 1.0))
+    LearningTrajectoryRepository().import_finalized_segments((cook,))
+    partition = cook.fit_partition_digest
+    assert load_mpc_coast_profile(lambda: partition) is None
+    learner = _learner(worker, partition)
+    learner.bind_learning_identity("trace-1", "cook-1", learner.generation)
+    assert learner.schedule_corpus_fit(_ONLINE)
+    learner.close()
+    restored = load_mpc_coast_profile(lambda: partition)
+    assert restored is not None and restored.profile == learner.profile
+    assert restored.profile.dead_s == plant.dead_s
+    assert restored.profile.fan_loss == pytest.approx(plant.fan_loss, abs=0.05)
+    assert restored.profile.burn_s == pytest.approx(plant.burn_s, abs=10)
+    assert restored.role_generation == 1 and restored.revision == 1
+    checkpoint = ControllerModelStore().load_strict("adaptive_hybrid")
+    assert isinstance(checkpoint, dict) and restored.digest == checkpoint["model_digest"]
+
+    # Independently observed pulses in a later cook use the committed model,
+    # without importing the training cook's fire state or requested PWM.
+    governor = MpcCoastGovernor(restored, ambient_c=20, period_s=5, coast_fan=0.4)
+    for t in range(0, 45, 5):
+        if t and t % 20 == 0:
+            governor.observe(
+                AppliedOutput(
+                    0.4,
+                    OutputSource.CONTROLLER,
+                    float(t),
+                    feedback_disposition=FrameFeedbackDisposition.COMPLETE,
+                    sample_complete=True,
+                    verified_auger_duty=0.4,
+                    actual_fan_duty=0.7,
+                )
+            )
+        reference = governor.reference(86 + t * 0.1, 160)
+    assert reference < 160
+    authority = governor.evidence(reference)
+    assert (authority.digest, authority.role_generation, authority.revision) == (restored.digest, 1, 1)
+    assert load_mpc_coast_profile(lambda: _digest("another-plant")) is None
+    assert load_mpc_coast_profile(lambda: partition, installation=lambda: b"another-device") is None
+    assert load_mpc_coast_profile(lambda: None) is None
 
 
 def test_next_cook_uses_only_durable_validated_dynamics(worker: ModelPersistenceWorker) -> None:

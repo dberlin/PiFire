@@ -685,7 +685,7 @@ class _OrderedSeedRunner(FakeControllerRunner):
         self.events.append("runner:target")
         super().set_target(setpoint)
 
-    def submit(self, temp: float) -> None:
+    def submit(self, temp: float, *, acquired_at_s: float | None = None) -> None:
         self.events.append("runner:submit")
         super().submit(temp)
 

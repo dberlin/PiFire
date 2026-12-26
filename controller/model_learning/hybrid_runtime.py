@@ -37,9 +37,12 @@ from controller.model_learning.hybrid_fitting import (
     validation_decision,
 )
 from controller.model_learning.installation_identity import (
+    InstallationIdentityProvider,
     InstallationIdentityUnavailable,
     installation_identity_digest,
+    os_installation_identity,
 )
+from controller.mpc_coast import QualifiedCoastProfile
 from controller.runtime.model_persistence import ModelPersistenceWorker
 
 _NAME = "adaptive_hybrid"
@@ -195,6 +198,26 @@ def _decode(snapshot: object) -> _Checkpoint:
     if checksum != canonical_trajectory_digest(checkpoint.model_dump(mode="json")):
         raise ValueError("hybrid checkpoint digest mismatch")
     return checkpoint
+
+
+def load_mpc_coast_profile(
+    partition: Callable[[], str | None], *, installation: InstallationIdentityProvider = os_installation_identity
+) -> QualifiedCoastProfile | None:
+    """Read only qualified, committed fire dynamics, never Hybrid's operating state."""
+    raw = ControllerModelStore().load_strict(_NAME)
+    if raw is None:
+        return None
+    checkpoint = _decode(raw)
+    if (
+        checkpoint.profile is None
+        or checkpoint.snapshot() != raw
+        or checkpoint.installation_digest != installation_identity_digest(installation)
+        or checkpoint.partition_digest != partition()
+    ):
+        return None
+    return QualifiedCoastProfile(
+        checkpoint.profile.profile(), checkpoint.model_digest, checkpoint.role_generation, checkpoint.revision
+    )
 
 
 def validated_hybrid_authority(snapshot: Mapping[str, object]) -> tuple[int, str, int] | None:

@@ -18,6 +18,7 @@ from common.control_trace import (
     FramedPulseFramePayload,
     InhibitReason,
     ModelObservationPayload,
+    MpcCoastReference,
     MpcFailureState,
     MpcUpdatePayload,
     ResultStaleState,
@@ -249,6 +250,21 @@ def test_calibration_replay_requires_one_same_result_allocation() -> None:
         calibration_samples((_session(), observation))
     with pytest.raises(TraceSelectionError, match="ambiguous-allocation"):
         calibration_samples((_session(), allocation, allocation, observation))
+
+
+def test_exact_observation_rejects_a_coast_reference_above_the_recorded_target() -> None:
+    update = _update(unit="F")
+    assert isinstance(update.payload, MpcUpdatePayload)
+    payload = replace(update.payload, coast_reference=MpcCoastReference(reference_c=120.1))
+    observation = _observation()
+    records = (
+        _session("F"),
+        update.model_copy(update={"payload": payload}),
+        _allocation_record(observation),
+        observation,
+    )
+    with pytest.raises(TraceSelectionError, match="coast"):
+        learning_observations(records)
 
 
 def test_exact_observation_is_canonical_over_fallback_records() -> None:

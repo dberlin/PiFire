@@ -273,6 +273,7 @@ class HoldMode(ControlMode):
     _estimator_seed_pre_roll_frames: int = 0
     _estimator_seed_required_frames: int = 0
     _first_solve_temperature: float | None = None
+    _coast_air_interrupted: bool = False
     _initial_seed_output_pending: bool = False
     _seed_output_start_time: float | None = None
     _manual_seed_output_start_time: float | None = None
@@ -740,6 +741,7 @@ class HoldMode(ControlMode):
         )
         self._controller_wants_fan = self._runner is not None and self._runner.commands_fan()
         self._refresh_fan_authority()
+        self._coast_air_interrupted = False
         if self._controller_wants_fan and not self.state.controller.controls_fan:
             self.ctx.event_log.error(
                 f"Controller '{self.settings['controller']['selected']}' is configured to command "
@@ -759,6 +761,8 @@ class HoldMode(ControlMode):
         if self._hybrid_config is not None and owns_fan != (self._hybrid_config["coast_fan"] is not None):
             # Retire the old forecast and its pulse at the normal generation boundary.
             self.control["controller_update"] = True
+        if controller.controls_fan != owns_fan:
+            self._coast_air_interrupted = True
         if controller.controls_fan and not owns_fan:
             # Do not carry the retired controller duty through a profile interval.
             self.state.fan.update_time = -inf
@@ -957,15 +961,14 @@ class HoldMode(ControlMode):
 
     def _resolve_fit_partition_digest(self) -> str | None:
         """Resolve and retain the current segment's compatible corpus partition."""
-        if self._controller_name == ControllerType.ADAPTIVE_HYBRID.value:
+        # Reconfiguration constructs the incoming core before it retires the old one.
+        selected = self.settings["controller"]["selected"]
+        if selected in (ControllerType.ADAPTIVE_HYBRID.value, ControllerType.MPC.value):
             from common.probe_map import pit_inputs
 
             # Restore happens before a new cook has produced a segment. Never
             # infer the current hardware from an older segment in the same cook.
-            if (
-                self.settings["controller"]["selected"] != self._controller_name
-                or pit_inputs(self.settings["probe_settings"]["probe_map"]) is None
-            ):
+            if pit_inputs(self.settings["probe_settings"]["probe_map"]) is None:
                 return None
             return self._trajectory_mode_event(*self._trajectory_clock_pair()).fit_partition_digest
         repository = getattr(self, "_trajectory_repository", None)
@@ -2167,7 +2170,10 @@ class HoldMode(ControlMode):
             context.ptemp if self._first_solve_temperature is None else self._first_solve_temperature
         )
         self._first_solve_temperature = None
-        runner.submit(submitted_temperature)
+        runner.submit(
+            submitted_temperature,
+            acquired_at_s=None if self._coast_air_interrupted else context.acquired_at_s,
+        )
         learning = cast(HoldLearningRuntime, self._hold_learning)
         learning.reconcile_outcomes(self.ctx.clock.wall_time())
         runtime = cast(FramedPulseRuntime, self._framed_pulse)
@@ -2608,6 +2614,8 @@ class HoldMode(ControlMode):
         return deadline > 0 and deadline >= now
 
     def _track_manual_fan(self, active: bool, now: float) -> None:
+        if active:
+            self._coast_air_interrupted = True
         windows = self._manual_fan_windows
         was_active = bool(windows and windows[-1][1] is None)
         if not active and not was_active:

@@ -820,6 +820,25 @@ def test_reset_cancels_active_calibration_and_missing_revision_gap_is_deduplicat
     assert duplicate.duplicate is True
 
 
+@pytest.mark.parametrize(
+    ("readback", "stop_ms", "verified"), [(True, 6000, 0.3), (False, 6000, None), (True, 5000, None)]
+)
+def test_only_independent_matching_auger_delivery_can_inform_the_coast_forecast(readback, stop_ms, verified):
+    now_ms = [0]
+    journal = ActuationDeliveryJournal(monotonic_clock=lambda: now_ms[0], wall_clock=lambda: now_ms[0])
+    grill = DeliveredGrillPlatform(FakeGrillPlatform(), journal=journal, readback_authoritative=readback)
+    grill.auger_on()
+    runtime, controller = _runtime(delivery_journal=journal)
+    _latch_controller_frame(runtime, controller)
+    now_ms[0] = stop_ms
+    grill.auger_off()
+    runtime.advance(6.0, False, sample=_sample())
+    applied = runtime.advance(20.0, False, sample=_sample()).completions[0].applied
+    assert applied is not None
+    assert applied.ratio == 0.3
+    assert applied.verified_auger_duty == verified
+
+
 def test_frame_integrates_programmed_fan_changes_instead_of_latching_request() -> None:
     now_ms = [0]
     journal = ActuationDeliveryJournal(monotonic_clock=lambda: now_ms[0], wall_clock=lambda: now_ms[0])

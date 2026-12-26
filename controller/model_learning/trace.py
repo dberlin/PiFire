@@ -123,8 +123,13 @@ def _validate_session(
         raise TraceSelectionError("selected records do not describe exactly one MPC trace session")
     if not isinstance(records[0].payload, SessionPayload):
         raise TraceSelectionError("selected trace session must be first in insertion order")
-    if any(record.cook_id != records[0].cook_id for record in records):
-        raise TraceSelectionError("selected control trace mixes cook identities")
+    for record in records:
+        if record.cook_id != records[0].cook_id:
+            raise TraceSelectionError("selected control trace mixes cook identities")
+        if isinstance(record.payload, MpcUpdatePayload) and not record.payload.coast_reference_within_setpoint(
+            sessions[0].temperature_unit
+        ):
+            raise TraceSelectionError("MPC coast reference is inconsistent with the recorded setpoint")
     _to_c(sessions[0].ambient_temperature, sessions[0].temperature_unit)
     _to_c(sessions[0].setpoint, sessions[0].temperature_unit)
     return sessions[0]

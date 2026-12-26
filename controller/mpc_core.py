@@ -24,6 +24,7 @@ from controller.model_learning.calibration import CalibrationDecision, Calibrati
 from controller.model_promotion import FeasibilityReport, feasibility_report
 from controller.mpc_allocator import AllocationResult, allocate, normalized_load_from_auger_duty
 from controller.mpc_calibration import TemperatureForecast
+from controller.mpc_coast import MpcCoastGovernor
 from controller.mpc_config import (
     MODEL_PARAMETER_KEYS,
     JsonValue,
@@ -323,6 +324,7 @@ class MpcCore:
         )
         self._closed = False
         self._set_point_c = 0.0
+        self._coast: MpcCoastGovernor | None = None
         self._applied_combustion_load = 0.0
         self._last_combustion_load = 0.0
         self._last_raw_combustion_load: float | None = 0.0
@@ -516,6 +518,14 @@ class MpcCore:
     def estimator_seed(self) -> EstimatorSeed | None:
         return self._trajectory_seed
 
+    def bind_coast(self, governor: MpcCoastGovernor) -> None:
+        """Only the active loop owns physical burn history, never a dry solve or shadow."""
+        self._coast = governor
+
+    def retire_coast(self) -> None:
+        if self._coast is not None:
+            self._coast.retire()
+
     def set_target(self, set_point: float) -> None:
         self._set_point_c = to_celsius(set_point, self.units)
 
@@ -524,6 +534,8 @@ class MpcCore:
             applied.ratio,
             u_max=self.u_max,
         )
+        if self._coast is not None:
+            self._coast.observe(applied)
 
     def _equilibrium_load(self, target: float, disturbance: float, identified: bool) -> float:
         if not identified:
@@ -600,6 +612,7 @@ class MpcCore:
         residual_move: float | None = None
         raw_firing_load: float | None = None
         estimate_valid = False
+        reference = self._set_point_c
         try:
             if self._seed_anchor_pending:
                 x_hat = self._validated_estimate(self._x_hat, n_delay)
@@ -621,9 +634,13 @@ class MpcCore:
             )
             self._last_feasibility = feasibility
             equilibrium = self._equilibrium_load(self._set_point_c, disturbance, identified)
+            # Only shape the tracking objective. Equilibrium, feasibility, forecasts
+            # and the operator's setpoint stay in the original physical coordinates.
+            if self._coast is not None:
+                reference = self._coast.reference(measured_c, reference)
             solve = self._solver.solve(
                 x_hat,
-                setpoint_c=self._set_point_c,
+                setpoint_c=reference,
                 q_previous=applied_load,
                 equilibrium_q=equilibrium,
             )
@@ -632,6 +649,7 @@ class MpcCore:
             residual_move = combustion_load - equilibrium
         except Exception as error:
             failure_state = MpcFailureState.POLICY_EXCEPTION
+            self.retire_coast()
             failure_error = error
             if isinstance(error, SolverError):
                 self._native_failure_diagnostics = error.diagnostics
@@ -721,6 +739,13 @@ class MpcCore:
             bounded_firing_load=combustion_load,
             applied_combustion_load=applied_load,
             policy_kind="acados-grey",
+            coast_reference=(
+                self._coast.evidence(reference)
+                if self._coast is not None
+                and reference != self._set_point_c
+                and failure_state is MpcFailureState.SUCCESS
+                else None
+            ),
             failure_state=failure_state,
             consecutive_policy_failures=self._consecutive_policy_failures,
             solve_start_monotonic=solve_start,

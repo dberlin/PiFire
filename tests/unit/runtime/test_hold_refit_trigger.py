@@ -347,6 +347,8 @@ def test_mpc_start_command_authorizes_collection_without_scheduling_a_fit():
     controller._calibration = SimpleNamespace(
         request=commands.append,
     )
+    retired = []
+    controller._coast = SimpleNamespace(retire=lambda: retired.append(True))
     controller._grey_learning_runtime = SimpleNamespace(
         request_corpus_fit=lambda _origin: pytest.fail(
             "calibration start must not schedule before collection completes"
@@ -357,6 +359,7 @@ def test_mpc_start_command_authorizes_collection_without_scheduling_a_fit():
     MpcController.request_calibration(controller, command)
 
     assert commands == [command]
+    assert retired == [True]
 
 
 def _calibration_decision(

@@ -52,7 +52,7 @@ from controller.base import (
 from controller.model_learning.contracts import CandidateOrigin
 from controller.mpc_allocator import AllocationResult
 from controller.runtime.clock import CallableClock, Clock, RealClock
-from controller.runtime.logic.fan import hybrid_controller_config
+from controller.runtime.logic.fan import controller_coast_fan, hybrid_controller_config
 from controller.runtime.model_lifecycle import ModelLifecycleRunner
 from controller.runtime.model_persistence import (
     DurableActivationReceipt,
@@ -698,9 +698,13 @@ def _capture_completed_result(
     *,
     monotonic_clock: Callable[[], float],
     wall_clock: Callable[[], float],
+    acquired_at_s: float | None = None,
 ) -> ControllerUpdateResult:
     core = _adapt_controller_core(core)
     solve_start = monotonic_clock()
+    prepare_coast = getattr(core, "prepare_coast_sample", None)
+    if prepare_coast is not None:
+        prepare_coast(acquired_at_s, solve_start)
     raw = core.update(temp)
     solve_end = monotonic_clock()
     captured = core.capture_status()
@@ -764,7 +768,7 @@ class ControllerRunner(ABC, ModelLifecycleRunner):
     @abstractmethod
     def cancel_calibration(self, reason: str) -> None: ...
     @abstractmethod
-    def submit(self, temp): ...
+    def submit(self, temp, *, acquired_at_s: float | None = None): ...
     @abstractmethod
     def bind_evidence_context(self, generation: int, session_id: str, cook_id: str | None) -> None: ...
     @abstractmethod
@@ -906,6 +910,7 @@ class SyncControllerRunner(ControllerRunner):
         self._mpc_learning_core: _MpcLearningCore | None = _mpc_learning_core_for(core)
         self._frame_learning_core: _FrameLearningCore | None = _frame_learning_core_for(core)
         self._temp = None
+        self._acquired_at_s = None
         self._revision = 0
         self._latest_result = None
         self._observation_buffer = ObservationOutcomeBuffer(_MAX_PENDING_OBSERVATIONS)
@@ -980,8 +985,9 @@ class SyncControllerRunner(ControllerRunner):
     ) -> DurableActivationReceipt | None:
         return None if self._activation_core is None else self._activation_core.submit_activation_confidence(record)
 
-    def submit(self, temp):
+    def submit(self, temp, *, acquired_at_s: float | None = None):
         self._temp = temp
+        self._acquired_at_s = acquired_at_s
 
     def latest(self) -> ControllerUpdateResult:
         self._revision += 1
@@ -989,6 +995,7 @@ class SyncControllerRunner(ControllerRunner):
             self._core,
             self._temp,
             self._revision,
+            acquired_at_s=self._acquired_at_s,
             monotonic_clock=self._monotonic_clock,
             wall_clock=self._wall_clock,
         )
@@ -1258,6 +1265,7 @@ class ThreadedControllerRunner(ControllerRunner):
             self._mpc_learning_core: _MpcLearningCore | None = _mpc_learning_core_for(core)
             self._frame_learning_core: _FrameLearningCore | None = _frame_learning_core_for(core)
         self._temp = None
+        self._acquired_at_s = None
         self._output = ControllerUpdateResult(
             cycle_ratio=0.0,
             fan=None,
@@ -1538,6 +1546,7 @@ class ThreadedControllerRunner(ControllerRunner):
         self._output = ControllerUpdateResult(cycle_ratio=0.0, fan=None, input_temperature=0.0)
         self._initial_status = _safe_initial_status(core)
         self._temp = None
+        self._acquired_at_s = None
         self._seed_pending_for_solve = False
 
     def _loop(self):
@@ -1685,6 +1694,7 @@ class ThreadedControllerRunner(ControllerRunner):
                         pending_observations = []
                         handoff_batch = False
                         update_temp = _UNSET if self._seed_pending_for_solve else self._temp
+                    acquired_at_s = self._acquired_at_s
                 if pending_observations:
                     if frame_learning_core is None:
                         for sequence, _, _ in pending_observations:
@@ -1793,6 +1803,7 @@ class ThreadedControllerRunner(ControllerRunner):
                     self._core,
                     update_temp,
                     self._revision + 1,
+                    acquired_at_s=acquired_at_s,
                     monotonic_clock=self._monotonic_clock,
                     wall_clock=self._wall_clock,
                 )
@@ -1904,9 +1915,10 @@ class ThreadedControllerRunner(ControllerRunner):
         activation_core = self._activation_core
         return None if activation_core is None else activation_core.submit_activation_confidence(record)
 
-    def submit(self, temp):
+    def submit(self, temp, *, acquired_at_s: float | None = None):
         with self._lock:
             self._temp = temp
+            self._acquired_at_s = acquired_at_s
             wake_first_solve = self._output.revision == 0
         if wake_first_solve:
             self._work_event.set()
@@ -2470,6 +2482,11 @@ def _build_core(
             if controller_type == "adaptive_hybrid"
             else configs[controller_type]
         )
+        if controller_type == "mpc" and config.get("enable_fan_input") and config.get("enable_online_adaptation"):
+            from controller.mpc_config import DEFAULT_MPC_CONFIG
+
+            minimum = config.get("fan_min_pct", DEFAULT_MPC_CONFIG["fan_min_pct"])
+            controller_kwargs["coast_fan"] = controller_coast_fan(settings, control, minimum)
         core = module.Controller(
             config,
             settings["globals"]["units"],

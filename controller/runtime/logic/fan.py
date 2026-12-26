@@ -8,6 +8,13 @@ from controller.mpc_config import JsonValue, normalize_config
 _SHARED_FAN_FIELDS = ("enable_fan_input", "fan_min_pct", "fan_max_pct")
 
 
+def controller_coast_fan(settings, control, minimum: float) -> float | None:
+    """Minimum physical PWM at zero feed, or no authority over coast airflow."""
+    if not controller_fan_authority(settings, control):
+        return None
+    return clamp_duty(minimum, settings["pwm"]) / 100
+
+
 def hybrid_controller_config(settings, control) -> dict[str, JsonValue]:
     """Resolve fan commands and the physically attainable zero-fuel airflow separately."""
     configs = settings["controller"]["config"]
@@ -15,9 +22,7 @@ def hybrid_controller_config(settings, control) -> dict[str, JsonValue]:
     fan = normalize_config({key: mpc[key] for key in _SHARED_FAN_FIELDS if key in mpc})
     if not 0 <= fan["fan_min_pct"] <= fan["fan_max_pct"] <= 100:
         raise ValueError("Hybrid fan bounds must be ordered percentages")
-    coast_fan = None
-    if fan["enable_fan_input"] and controller_fan_authority(settings, control):
-        coast_fan = clamp_duty(fan["fan_min_pct"], settings["pwm"]) / 100
+    coast_fan = controller_coast_fan(settings, control, fan["fan_min_pct"]) if fan["enable_fan_input"] else None
     return {
         **configs["adaptive_hybrid"],
         "coast_fan": coast_fan,

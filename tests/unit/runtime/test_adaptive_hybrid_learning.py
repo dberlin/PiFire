@@ -236,6 +236,16 @@ def test_hybrid_history_clear_mid_pulse_keeps_feedback_but_never_scores_the_prev
     assert (replay := validate_records(records)).valid, replay.issues
 
 
+@pytest.mark.parametrize("retiring", ["mpc", "adaptive_hybrid", "pid", "pid_sp"])
+def test_mpc_resolves_current_physical_partition_before_first_segment(hold_cycle, retiring):
+    mode = hold_cycle(None, controller="mpc", bind_learning_inputs=False)
+    mode._controller_name = retiring
+    original = mode._trajectory_mode_event(0, 0).fit_partition_digest
+    assert mode._resolve_fit_partition_digest() == original
+    mode.settings["cycle_data"]["u_max"] = 0.31
+    assert mode._resolve_fit_partition_digest() not in (None, original)
+
+
 @pytest.mark.parametrize("source", ["pid", "pid_sp", "mpc", "adaptive_hybrid"])
 def test_policy_selection_does_not_change_physical_corpus_identity(hold_cycle, source):
     mode = hold_cycle(None, controller=source, bind_learning_inputs=False)

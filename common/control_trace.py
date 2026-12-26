@@ -384,6 +384,29 @@ class PidSpUpdatePayload(_ControlUpdatePayload):
 
 
 @dataclass(frozen=True, slots=True, config=_DATACLASS_CONFIG)
+class MpcCoastReference:
+    """Native tracking target and, only for a qualified approach, the committed fire dynamics."""
+
+    reference_c: FiniteFloat
+    digest: Annotated[Digest | None, Field(exclude_if=lambda value: value is None)] = None
+    role_generation: Annotated[PositiveInt | None, Field(exclude_if=lambda value: value is None)] = None
+    revision: Annotated[PositiveInt | None, Field(exclude_if=lambda value: value is None)] = None
+
+    @model_validator(mode="after")
+    def validate_authority(self) -> MpcCoastReference:
+        if self.digest is None and self.role_generation is None and self.revision is None:
+            return self
+        if (
+            self.digest is None
+            or self.role_generation is None
+            or self.revision is None
+            or self.role_generation > self.revision
+        ):
+            raise ValueError("qualified MPC coast dynamics require a complete committed identity")
+        return self
+
+
+@dataclass(frozen=True, slots=True, config=_DATACLASS_CONFIG)
 class MpcUpdatePayload(_ControlUpdatePayload):
     state_names: tuple[NonBlankString, ...]
     state_values: tuple[FiniteFloat, ...]
@@ -407,6 +430,18 @@ class MpcUpdatePayload(_ControlUpdatePayload):
     consecutive_deadline_miss_count: NonNegativeInt
     stale_state: ResultStaleState
     payload_type: Literal["mpc_update"] = "mpc_update"
+    # Omit absent evidence so that ungoverned and historical row digests do not change.
+    coast_reference: Annotated[MpcCoastReference | None, Field(exclude_if=lambda value: value is None)] = None
+
+    def coast_reference_within_setpoint(self, temperature_unit: str) -> bool:
+        """The operator's update setpoint uses session units, not the native solver's Celsius."""
+        if self.coast_reference is None:
+            return True
+        unit = temperature_unit.upper()
+        if unit not in ("C", "F"):
+            return False
+        target_c = (self.setpoint - 32.0) * 5.0 / 9.0 if unit == "F" else self.setpoint
+        return math.isfinite(target_c) and self.coast_reference.reference_c <= target_c
 
     @model_validator(mode="after")
     def validate_state_solve_interval_and_actuation_mode(self) -> MpcUpdatePayload:
@@ -421,6 +456,8 @@ class MpcUpdatePayload(_ControlUpdatePayload):
             raise ValueError("successful MPC diagnostics require raw policy components")
         if self.failure_state is not MpcFailureState.SUCCESS and any(value is not None for value in raw_components):
             raise ValueError("failed MPC diagnostics must omit unknown raw policy components")
+        if self.failure_state is not MpcFailureState.SUCCESS and self.coast_reference is not None:
+            raise ValueError("failed MPC diagnostics cannot claim a coast reference")
         return self
 
 
@@ -1369,8 +1406,11 @@ class ControlTraceRecord(BaseModel):
             raise ValueError("controller does not match PID diagnostics")
         if isinstance(self.payload, PidSpUpdatePayload) and self.controller is not ControllerType.PID_SP:
             raise ValueError("controller does not match PID-SP diagnostics")
-        if isinstance(self.payload, MpcUpdatePayload) and self.controller is not ControllerType.MPC:
-            raise ValueError("controller does not match MPC diagnostics")
+        if isinstance(self.payload, MpcUpdatePayload):
+            if self.controller is not ControllerType.MPC:
+                raise ValueError("controller does not match MPC diagnostics")
+            if self.schema_version < 10 and self.payload.coast_reference is not None:
+                raise ValueError("MPC coast evidence requires trace schema version 10 or later")
         if isinstance(self.payload, AllocationPayload) and self.controller not in (
             ControllerType.MPC,
             ControllerType.PID_SP,

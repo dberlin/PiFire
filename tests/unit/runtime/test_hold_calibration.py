@@ -101,7 +101,7 @@ class _OrderedCalibrationRunner(FakeControllerRunner):
         self.events.append("calibration-command")
         super().request_calibration(command)
 
-    def submit(self, temp):
+    def submit(self, temp, *, acquired_at_s: float | None = None):
         self.events.append("temperature-submit")
         super().submit(temp)
 

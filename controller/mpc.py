@@ -32,12 +32,14 @@ from controller.model_learning.grey_runtime import (
     GreyLearningProcessOwner,
     GreyLearningRuntime,
 )
+from controller.model_learning.hybrid_runtime import load_mpc_coast_profile
 from controller.model_learning.installation_identity import (
     InstallationIdentityProvider,
     os_installation_identity,
 )
 from controller.mpc_allocator import AllocationResult
 from controller.mpc_calibration import MpcCalibrationRuntime
+from controller.mpc_coast import MpcCoastGovernor
 from controller.mpc_config import (
     MpcConfig,
     finite_float,
@@ -70,6 +72,7 @@ class Controller(ControllerBase):
         activation_persistence: ModelPersistenceWorker | None = None,
         trajectory_repository: LearningTrajectoryRepository | None = None,
         fit_partition_digest: Callable[[], str | None] | None = None,
+        coast_fan: float | None = None,
         grey_learning_process: GreyLearningProcessOwner | None = None,
         logger=None,
         installation_identity_provider: InstallationIdentityProvider = os_installation_identity,
@@ -84,6 +87,18 @@ class Controller(ControllerBase):
         self._trace_baseline_allocation: AllocationResult | None = None
         self._trace_allocation: AllocationResult | None = None
         self._closed = False
+
+        # Freeze the last qualifying cross-cook fit before the first solve.
+        # No database access or fitting belongs in the controller's tick.
+        profile = None
+        if cfg["enable_online_adaptation"] and fit_partition_digest is not None:
+            try:
+                profile = load_mpc_coast_profile(fit_partition_digest, installation=installation_identity_provider)
+            except Exception as error:
+                self._logger.warning(f"MPC coast profile unavailable, using startup defaults: {error}")
+        self._coast = MpcCoastGovernor(
+            profile, ambient_c=cfg["T_amb"], period_s=cfg["control_period"], coast_fan=coast_fan
+        )
 
         horizon_steps = cfg["n_horizon"]
         if isinstance(horizon_steps, bool) or not isinstance(horizon_steps, int):
@@ -214,7 +229,9 @@ class Controller(ControllerBase):
         return copy.deepcopy(self.active_control_pair.core.snapshot_parameters())
 
     def _sync_learning_configuration(self) -> None:
-        self.cfg = self.active_control_pair.core.config
+        core = self.active_control_pair.core
+        self.cfg = core.config
+        core.bind_coast(self._coast)
 
     def _synchronize_active_core(self) -> None:
         self._sync_learning_configuration()
@@ -535,12 +552,17 @@ class Controller(ControllerBase):
 
     def request_calibration(self, command: CalibrationCommand) -> None:
         self._calibration.request(command)
+        if command.action == "start":
+            self._coast.retire()
 
     def cancel_calibration(self, reason: str) -> None:
         self._calibration.cancel(reason)
 
     def register_calibration_result(self, result: CompletedCalibrationResult) -> None:
         self._calibration.register_result(result)
+
+    def prepare_coast_sample(self, acquired_at_s: float | None, solve_start: float) -> None:
+        self._coast.prepare_sample(acquired_at_s, solve_start)
 
     def set_output(self, applied: AppliedOutput) -> None:
         self.active_control_pair.core.set_output(applied)

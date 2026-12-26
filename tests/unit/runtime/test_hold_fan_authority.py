@@ -314,6 +314,36 @@ def test_ownership_is_granted_when_the_command_can_reach_the_fan(hold_cycle):
     assert hold.state.controller.controls_fan is True
 
 
+@pytest.mark.parametrize("takeover", ["pwm_control", "fan", "pwm"])
+def test_mpc_stops_using_startup_air_forecast_after_ownership_change(hold_cycle, takeover):
+    runner = FakeControllerRunner(period=5, commands_fan=True, actuation_mode=ActuationMode.FRAMED_PULSE)
+    hold = hold_cycle(runner, controller="mpc", dc_fan=True)
+    _grant(hold, dc_fan=True, pwm_control=True)
+    hold.setup()
+
+    def submit_probe():
+        hold.ctx.clock.advance(2.0)
+        now = hold.ctx.clock.monotonic()
+        hold.on_tick(now, 180.0, hold.grill.get_output_status(), acquired_at_s=now - 0.2)
+        return now - 0.2
+
+    try:
+        measured = submit_probe()
+        assert runner.acquired_at_s == measured
+        if takeover == "pwm_control":
+            hold.control["pwm_control"] = False
+        else:
+            hold.state.manual_override[takeover] = hold.ctx.clock.monotonic() + 3
+        submit_probe()
+        assert runner.acquired_at_s is None
+        hold.control["pwm_control"] = True
+        submit_probe()
+        assert runner.acquired_at_s is None
+        assert runner.submitted_temps[-1] == 180.0
+    finally:
+        hold.teardown(180.0, acquired_at_s=None)
+
+
 def test_ownership_is_refused_when_pwm_control_is_off(hold_cycle):
     runner = FakeControllerRunner(period=0.01, commands_fan=True, actuation_mode=ActuationMode.FRAMED_PULSE)
     hold = hold_cycle(runner, controller="mpc", dc_fan=True)

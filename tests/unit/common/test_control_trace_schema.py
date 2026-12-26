@@ -36,6 +36,7 @@ from common.control_trace import (
     ModelEventPayload,
     ModelEventType,
     ModelObservationPayload,
+    MpcCoastReference,
     MpcFailureState,
     MpcUpdatePayload,
     PidSpUpdatePayload,
@@ -526,6 +527,112 @@ def _payload_cases():
     ]
 
 
+def test_historical_mpc_row_retains_original_evidence_and_rejects_backfilled_coast():
+    historical = {
+        "payload_type": "mpc_update",
+        "monotonic_ms": 20_000,
+        "wall_ms": 23_000,
+        "result_revision": 1,
+        "result_age_ms": 0,
+        "control_period_seconds": 2.0,
+        "observed_dt_seconds": 2.0,
+        "setpoint": 225.0,
+        "measured_temperature": 220.0,
+        "raw_output": 0.5,
+        "requested_output": 0.5,
+        "actuation_mode": "framed_pulse",
+        "prior_requested_auger_duty": 0.4,
+        "prior_realized_auger_duty": 0.4,
+        "requested_fan_duty": None,
+        "applied_fan_duty": None,
+        "output_source": "controller",
+        "inhibit_reason": "none",
+        "learning": None,
+        "state_names": ["T_c"],
+        "state_values": [104.4],
+        "disturbance_estimate": 0.0,
+        "model_revision": 4,
+        "model_provenance": "restored",
+        "raw_policy_firing_load": 0.5,
+        "equilibrium_feed_forward": 0.4,
+        "residual_move": 0.1,
+        "bounded_firing_load": 0.5,
+        "policy_kind": "acados-grey",
+        "failure_state": "success",
+        "solve_start_ms": 19_999,
+        "solve_end_ms": 20_000,
+        "deadline_miss_count": 0,
+        "stale": False,
+        "recovered": False,
+        "predicted_feasible": None,
+        "predicted_steady_load": None,
+        "solve_duration_ms": 1,
+        "consecutive_deadline_miss_count": 0,
+        "stale_state": "fresh",
+    }
+    row = ControlTraceDbRow(23_000, "session-1", "cook-1", "mpc", "control_update", 9, json.dumps(historical))
+    record = ControlTraceRecord.from_db_row(row)
+    assert isinstance(record.payload, MpcUpdatePayload)
+    assert record.payload.coast_reference is None
+    assert json.loads(record.to_db_row().payload) == historical
+    injected = {**historical, "coast_reference": {"reference_c": 98.0}}
+    with pytest.raises(ValidationError, match="coast"):
+        ControlTraceRecord.from_db_row(replace(row, payload=json.dumps(injected)))
+
+
+@pytest.mark.parametrize(
+    "coast",
+    [
+        {"reference_c": 99.25},
+        {"reference_c": 99.25, "digest": "a" * 64, "role_generation": 2, "revision": 5},
+    ],
+)
+def test_mpc_coast_evidence_round_trips_separately_from_grey_authority(coast):
+    record = ControlTraceRecord(
+        ts_ms=20,
+        session_id="session-1",
+        controller=ControllerType.MPC,
+        event_kind=TraceEventKind.CONTROL_UPDATE,
+        payload=_mpc_update_payload(),
+    )
+    row = record.to_db_row()
+    original = json.loads(row.payload)
+    assert "coast_reference" not in original
+    assert ControlTraceRecord.from_db_row(row).model_dump(mode="json")["payload"] == original
+
+    governed = {**original, "coast_reference": coast}
+    restored = ControlTraceRecord.from_db_row(replace(row, payload=json.dumps(governed)))
+    assert restored.model_dump(mode="json")["payload"] == governed
+    assert json.loads(restored.to_db_row().payload) == governed
+    assert isinstance(restored.payload, MpcUpdatePayload)
+    assert restored.payload.coast_reference is not None
+    assert restored.payload.coast_reference.reference_c == 99.25
+    assert restored.payload.model_revision == 7
+    assert restored.payload.model_provenance == "restored"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"reference_c": nan},
+        {"reference_c": inf},
+        {"reference_c": True},
+        {"digest": None},
+        {"digest": "A" * 64},
+        {"role_generation": None},
+        {"role_generation": 0},
+        {"role_generation": True},
+        {"role_generation": 6},
+        {"revision": None},
+        {"revision": 0},
+    ],
+)
+def test_mpc_coast_rejects_invalid_reference_or_unqualified_identity(change):
+    coast = MpcCoastReference(reference_c=98.0, digest="a" * 64, role_generation=2, revision=5)
+    with pytest.raises(ValidationError):
+        replace(coast, **change)
+
+
 def test_mpc_failure_payload_records_only_the_held_bounded_command():
     payload = _mpc_update_payload()
     failure = replace(
@@ -537,6 +644,8 @@ def test_mpc_failure_payload_records_only_the_held_bounded_command():
         failure_state=MpcFailureState.POLICY_EXCEPTION,
     )
     assert failure.bounded_firing_load == pytest.approx(0.42)
+    with pytest.raises(ValidationError, match="coast"):
+        replace(failure, coast_reference=MpcCoastReference(reference_c=98.0))
 
 
 @pytest.mark.parametrize(

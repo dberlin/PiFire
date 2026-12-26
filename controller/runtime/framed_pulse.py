@@ -15,6 +15,7 @@ from common.control_trace import (
     AmbientUncertainty,
     InhibitReason,
 )
+from common.learning_trajectory import FrameDeliveryCertainty
 from controller.applied_output import AppliedOutput, FrameFeedbackDisposition, OutputSource
 from controller.model_learning.contracts import FrameObservation
 from controller.mpc_allocator import AllocationResult, normalized_load_from_auger_duty
@@ -686,9 +687,18 @@ class FramedPulseRuntime:
         duration_ms = end_ms - start_ms
         delivered_ms = round(frame.delivered_on_s * 1_000)
         frame_key = None if duration_ms <= 0 else (start_ms, end_ms)
-        applied_fan_duty = (
-            None if self._delivery_journal is None else self._delivery_journal.mean_fan_duty(start_ms, end_ms)
-        )
+        applied_fan_duty = None
+        verified_auger_duty = None
+        if self._delivery_journal is not None and duration_ms > 0:
+            delivered = self._delivery_journal.integrate(start_ms, end_ms)
+            if delivered.fan_certainty is FrameDeliveryCertainty.EXACT:
+                applied_fan_duty = 100_000.0 * delivered.fan_duty_integral_seconds / duration_ms
+            if (
+                frame.complete
+                and delivered.auger_certainty is FrameDeliveryCertainty.EXACT
+                and round(delivered.auger_on_seconds * 1_000) == delivered_ms
+            ):
+                verified_auger_duty = delivered_ms / duration_ms
         duplicate = frame_key is not None and frame_key == self._last_observation_key
         wall_start_ms = self._frame_wall_start_ms
         wall_end_ms = self._wall_clock_ms()
@@ -772,6 +782,7 @@ class FramedPulseRuntime:
                     disposition is FrameFeedbackDisposition.COMPLETE and feedback_source is OutputSource.CONTROLLER
                 ),
                 actual_fan_duty=self._fan_fraction(applied_fan_duty),
+                verified_auger_duty=verified_auger_duty,
             )
             controller = self._configured()[1]
             feedback_start = controller.pulse_feedback_start_s

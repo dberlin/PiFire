@@ -116,8 +116,25 @@ installation, pit sensor or incompatible feed mapping starts a separate history.
 Adaptive Hybrid estimates the fire afresh each cook. At the end of Hold it
 checks learned heat response and fuel delay against temperatures it did not
 train on, including the rise after fuel cuts. Only qualified dynamics carry
-over. It needs confirmed auger delivery, full fan and a fresh pit sample;
-short or steady cooks may not provide enough information.
+over. It needs confirmed auger delivery, independent fan readback and a fresh
+pit sample; short or steady cooks may not provide enough information.
+
+MPC also accounts for pellets still in transit and burning during the first
+approach to temperature. With online adaptation enabled, it can use the same
+qualified fuel delay, burn time, heat transfer and airflow response on the next
+cook. Otherwise it starts with conservative estimates. The fire itself is never
+carried over. A hot restart needs a sustained rise before braking; subsequent
+setpoint changes do not restart the cold approach.
+
+During a steady hold, MPC can correct persistent high readings by lowering
+its internal target by up to 5°F after two minutes of stable readings. It never
+raises the requested target. A large temperature excursion or setpoint change
+clears this correction. The correction and startup brake require fresh probe
+samples and independent confirmation of the auger pulses. Unconfirmed fuel,
+manual fan control, changes in PWM ownership or calibration return control to
+unadjusted MPC. Overshoot is still possible. The control trace records any
+lowered tracking target separately from the requested temperature and identifies
+the qualified fire model when one influenced the decision.
 
 MPC's online adaptation and end-of-cook identification settings still apply
 when another controller is selected. A background fit can prepare a challenger

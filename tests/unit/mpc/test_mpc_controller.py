@@ -16,7 +16,7 @@ from common.learning_trajectory import (
 )
 from common.model_evidence import ForecastOriginEvidence
 from controller.acados import SolverDiagnostics, SolverError
-from controller.applied_output import AppliedOutput, OutputSource
+from controller.applied_output import AppliedOutput, FrameFeedbackDisposition, OutputSource
 from controller.base import ControllerLearningDiagnostics, MpcFailureState
 from controller.model_learning.contracts import (
     CandidateOrigin,
@@ -192,6 +192,50 @@ def test_success_estimates_from_realized_load_and_uses_first_valid_native_comman
     assert trace.policy_kind == "acados-grey"
     assert trace.failure_state is MpcFailureState.SUCCESS
     assert trace.applied_combustion_load == 0.5
+
+
+def test_coast_reduces_only_native_reference_and_disengages_on_takeover(monkeypatch):
+    controller, estimator, solver = _make(monkeypatch, config={**CONFIG, "control_period": 5.0})
+    try:
+        for tick in range(13):
+            if tick and tick % 4 == 0:
+                controller.set_output(
+                    AppliedOutput(
+                        0.8,
+                        OutputSource.CONTROLLER,
+                        float(tick * 5),
+                        feedback_disposition=FrameFeedbackDisposition.COMPLETE,
+                        sample_complete=True,
+                        actual_fan_duty=0.9,
+                        verified_auger_duty=0.8,
+                    )
+                )
+            controller.update(55.0 + tick * 2.0)
+        assert solver.calls[-1][1] < 110.0
+        reference = controller.trace_diagnostics().coast_reference
+        assert reference.reference_c == solver.calls[-1][1]
+        assert reference.digest is None
+        assert controller.get_status()["set_point_c"] == 110.0
+        assert estimator.calls[-1] == pytest.approx((0.8 / CYCLE["u_max"], 79.0))
+        controller.set_output(AppliedOutput(0.0, OutputSource.LID_OPEN, 61.0))
+        controller.update(81.0)
+        assert solver.calls[-1][1:3] == (110.0, 0.0)
+        assert controller.trace_diagnostics().coast_reference is None
+    finally:
+        controller.close()
+
+
+def test_coast_does_not_rearm_on_a_setpoint_step(monkeypatch):
+    controller, _, solver = _make(monkeypatch, config={**CONFIG, "control_period": 5.0})
+    try:
+        controller.update(109.0)
+        controller.set_target(250.0)
+        for tick in range(1, 25):
+            controller.set_output(AppliedOutput(0.8, OutputSource.CONTROLLER, float(tick * 5)))
+            controller.update(109.0 + tick * 3)
+        assert all(call[1] == 250.0 for call in solver.calls[1:])
+    finally:
+        controller.close()
 
 
 def test_native_roundoff_at_command_bounds_is_clipped_not_rejected(monkeypatch):

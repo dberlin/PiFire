@@ -304,7 +304,7 @@ class _OrderedTickRunner(FakeControllerRunner):
         self.events.append("safety-ceiling")
         super().set_safety_ceiling_c(ceiling_c)
 
-    def submit(self, temp):
+    def submit(self, temp, *, acquired_at_s: float | None = None):
         self.events.append("temperature-submit")
         super().submit(temp)
 

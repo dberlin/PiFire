@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, cast
 
-from common.control_trace import ActuationMode, ControllerBranch, MpcFailureState, ResultStaleState
+from common.control_trace import ActuationMode, ControllerBranch, MpcCoastReference, MpcFailureState, ResultStaleState
 from common.persistence.protocols import JsonValue
 from controller.mpc_allocator import AllocationResult
 from controller.runtime.clock import Clock, RealClock
@@ -146,6 +146,7 @@ class MpcTraceDiagnostics:
     recovered: bool = False
     feasibility: FeasibilityReport | None = None
     model_lifecycle: Mapping[str, object] | None = None
+    coast_reference: MpcCoastReference | None = None
 
 
 type ControllerTraceDiagnostics = PidTraceDiagnostics | PidSpTraceDiagnostics | MpcTraceDiagnostics

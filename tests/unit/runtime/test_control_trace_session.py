@@ -16,6 +16,7 @@ from common.control_trace import (
     InhibitReason,
     ModelEventPayload,
     ModelEventType,
+    MpcCoastReference,
     MpcFailureState,
     MpcUpdatePayload,
     PidSpUpdatePayload,
@@ -668,6 +669,35 @@ def test_record_update_aligns_result_owned_learning_snapshot_with_session_record
     assert update.payload.result_revision == 7
     assert update.payload.learning is not None
     assert (update.payload.learning.schema_version, update.payload.learning.state) == (1, expected_state)
+
+
+def test_mpc_stale_observation_keeps_original_coast_authority_and_grey_identity() -> None:
+    recorder = _Recorder()
+    session = _open(recorder)
+    coast = MpcCoastReference(reference_c=215.0, digest="a" * 64, role_generation=2, revision=5)
+    fresh = _mpc_result()
+    assert isinstance(fresh.diagnostics, MpcTraceDiagnostics)
+    fresh = replace(fresh, diagnostics=replace(fresh.diagnostics, coast_reference=coast))
+    assert session.record_update(_update_context(fresh))
+    stale = replace(_mpc_result(stale_state=ResultStaleState.STALE), result_age_seconds=4.0)
+    assert session.record_update(_update_context(stale, timestamp_ms=6_000))
+
+    updates = [record.payload for record in recorder.records if isinstance(record.payload, MpcUpdatePayload)]
+    assert [update.coast_reference for update in updates] == [coast, coast]
+    assert [(update.model_revision, update.model_provenance) for update in updates] == [(7, "configured")] * 2
+
+
+def test_mpc_trace_rejects_reference_above_fahrenheit_update_target() -> None:
+    recorder = _Recorder()
+    warnings: list[str] = []
+    session = ControlTraceSession(recorder, warning=warnings.append)
+    assert session.ensure_open(replace(_context(), temperature_unit="F"), timestamp_ms=1_000)
+    fresh = _mpc_result()
+    assert isinstance(fresh.diagnostics, MpcTraceDiagnostics)
+    diagnostics = replace(fresh.diagnostics, coast_reference=MpcCoastReference(reference_c=110.0))
+    assert not session.record_update(_update_context(replace(fresh, diagnostics=diagnostics)))
+    assert warnings and "coast" in warnings[0]
+    assert [record.event_kind for record in recorder.records] == [TraceEventKind.SESSION]
 
 
 def test_stale_mpc_duplicate_preserves_the_recorded_learning_snapshot() -> None:
