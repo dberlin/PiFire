@@ -58,8 +58,14 @@ test("Monitor applies food probe edits while locking the pit and its device", as
   page,
   request,
 }) => {
-  await request.post("/api/set/mode/monitor");
   try {
+    // Acknowledging the mode request precedes the control tick that applies it.
+    // The settings loader snapshots mode on navigation, not on every tick.
+    const requested = await request.post("/api/set/mode/monitor");
+    expect(requested.ok()).toBeTruthy();
+    await expect
+      .poll(async () => (await (await request.get("/api/get/mode")).json()).data.mode)
+      .toBe("Monitor");
     await page.goto("/settings/probes");
     await expect(page.getByText(/pit probe.*locked during Monitor/i)).toBeVisible({
       timeout: 15000,
