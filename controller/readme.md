@@ -126,10 +126,17 @@ cook. Otherwise it starts with conservative estimates. The fire itself is never
 carried over. A hot restart needs a sustained rise before braking; subsequent
 setpoint changes do not restart the cold approach.
 
-During a steady hold, MPC can correct persistent high readings by lowering
-its internal target by up to 5°F after two minutes of stable readings. It never
-raises the requested target. A large temperature excursion or setpoint change
-clears this correction. The correction and startup brake require fresh probe
+After the first approach, MPC uses the last minute of pit temperatures to
+anticipate another minute of heating. This keeps a brief pause near the
+target from triggering a fresh burst of fuel. The projected rise can lower
+the internal target by up to 30°F. This brake releases when the pit is at
+least 5°F below target or the trend predicts no excess heat. Starting near
+the target or changing it clears the old trend.
+
+Separately, MPC can correct persistent high readings by up to 5°F after
+two minutes of stable readings. It uses the larger correction, never adds
+them together, and never raises the requested target. A large temperature
+excursion or setpoint change clears the steady correction. Both require fresh probe
 samples and independent confirmation of the auger pulses. Unconfirmed fuel,
 manual fan control, changes in PWM ownership or calibration return control to
 unadjusted MPC. Overshoot is still possible. The control trace records any

@@ -14,6 +14,8 @@ from controller.hybrid_control import COAST_HORIZON_S, CookProfile
 _FRAME_S = MPC_OBSERVATION_FRAME_S
 _BAND_C = 5 / 1.8
 _APPROACH_C = 20 / 1.8
+_TREND_S = 3 * _FRAME_S
+_MAX_TREND_TRIM_C = 30 / 1.8
 
 
 def _finite(value: float) -> bool:
@@ -227,13 +229,24 @@ class MpcCoastGovernor:
         _, _, high = _coast_interval(current, fire, 0, COAST_HORIZON_S, rate, loss, model.heat_c_s)
         return max(peak, high) - above
 
-    def _begin_plateau(self, target_c: float) -> None:
+    def _begin_plateau(self, target_c: float, *, after_approach: bool = False) -> None:
         self._target = target_c
         self._bias_c = 0.0
-        self._probe.clear()
+        if not after_approach:
+            self._probe.clear()
         self._transit.clear()
         self._air.clear()
         self._plateau = deque()
+
+    def _trend_trim(self, now: float, measured_c: float, error: float) -> float:
+        # A brief flat spot can end the startup estimate while heat is still
+        # arriving. Project one minute ahead using the actual sample interval.
+        start_s, start_c = self._probe[0]
+        projected_error = error + (measured_c - start_c) * _TREND_S / (now - start_s)
+        # Limit the correction to four times the projected excess. Fade the
+        # ceiling to zero across the cool half of the band so a dip can recover.
+        ceiling = _MAX_TREND_TRIM_C * min(1.0, 1.0 + error / _BAND_C)
+        return max(0.0, min(4 * projected_error, ceiling))
 
     def _plateau_reference(self, error: float, target_c: float, now: float, dt: float) -> float:
         # Integrate only sustained bias, not a lid dip, setpoint ramp or probe spike.
@@ -294,21 +307,28 @@ class MpcCoastGovernor:
         if target_c != self._target:
             self._begin_plateau(target_c)
             return target_c
+        # Only a real approach carries a trend into Hold. A near-target entry
+        # or setpoint change starts with no previous ramp to extrapolate.
+        if self._plateau is None or self._probe:
+            self._probe.append((now, measured_c))
+            while len(self._probe) > 1 and self._probe[1][0] <= now - _TREND_S:
+                self._probe.popleft()
         if self._plateau is not None:
-            return self._plateau_reference(-gap, target_c, now, dt)
-        self._probe.append((now, measured_c))
-        while len(self._probe) > 1 and self._probe[1][0] <= now - self._window_s:
-            self._probe.popleft()
-        start_s, start = self._probe[0]
-        if len(self._probe) < 3 or now - start_s < self._window_s or self._last_timestamp is None:
+            reference = self._plateau_reference(-gap, target_c, now, dt)
+            if not self._probe:
+                return reference
+            return min(reference, target_c - self._trend_trim(now, measured_c, -gap))
+        cutoff = now - self._window_s
+        if len(self._probe) < 3 or not self._probe[0][0] <= cutoff < self._probe[-2][0] or self._last_timestamp is None:
             return target_c
+        start_s, start = next(sample for sample in reversed(self._probe) if sample[0] <= cutoff)
         midpoint = (now + start_s) / 2
         middle_s, middle = min(self._probe, key=lambda sample: abs(sample[0] - midpoint))
         slope = min((measured_c - middle) / (now - middle_s), (middle - start) / (middle_s - start_s))
         approach_limit = COAST_HORIZON_S if self._warm else 2 * COAST_HORIZON_S
         if (gap <= _BAND_C and slope <= 0) or self._elapsed_s >= approach_limit:
-            self._begin_plateau(target_c)
-            return target_c
+            self._begin_plateau(target_c, after_approach=True)
+            return target_c - self._trend_trim(now, measured_c, -gap)
         above = measured_c - self._model.ambient_c
         inferred = min(1.0, (slope + self._measured_loss() * above) / self._model.heat_c_s)
         if self._warm:

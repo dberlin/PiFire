@@ -105,8 +105,36 @@ def test_start_margin_retains_combustion_and_brakes_harder_inside_reserve() -> N
     governor.observe(_frame(60, 0))
     assert governor.reference(67, 70) < 70
     assert governor.reference(68, 70) < 70
-    assert governor.reference(68, 70) == 70  # the second slope is now flat, in band
+    # A flat second half alone doesn't cancel the longer rise at handoff.
+    assert governor.reference(68, 70) < 70
     assert governor.reference(63, 70) == 70
+
+
+@pytest.mark.parametrize("target_f", [225.0, 375.0])
+def test_approach_handoff_brakes_a_rising_pit_until_the_projected_excess_clears(target_f):
+    governor = _governor()
+    target = (target_f - 32) / 1.8
+
+    def solve(t, offset_f):
+        if t and not t % 20:
+            governor.observe(_frame(t, 0.4))
+        governor.prepare_sample(_ORIGIN + t, _ORIGIN + t + 0.1)
+        return (target - governor.reference(target + offset_f / 1.8, target)) * 1.8
+
+    # A 20s pause across the setpoint used to drop the brake even while the
+    # last minute still showed a rise. The next solve then reloaded the fire.
+    for t in range(0, 85, 5):
+        trim = solve(t, min(0.5, (t - 60) * 0.4 + 0.5))
+    assert 0 < trim <= 30.0 + 1e-9
+    assert 0 < solve(85, 12) <= 30.0 + 1e-9
+    for t in range(90, 150, 5):
+        trim = solve(t, 12 - (t - 85) * 0.15)
+    assert trim == 0  # still above target but falling back without further braking
+    assert solve(150, -8) == 0
+    assert solve(155, -5) == pytest.approx(0)
+    assert solve(160, 8) > 0
+    governor.observe(AppliedOutput(0, OutputSource.MANUAL_OVERRIDE, _ORIGIN + 161))
+    assert solve(165, 6) == 0
 
 
 @pytest.mark.parametrize("prior_controller", [False, True])
