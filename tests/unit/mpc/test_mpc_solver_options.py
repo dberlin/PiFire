@@ -94,6 +94,16 @@ def test_equilibrium_still_tracks_the_target_without_a_temperature_cost(move_wei
     assert native.residual_weight == pytest.approx((390.0 / 410.0) ** 2 * 25.0**2 / 12.0)
 
 
+def test_neutral_calibration_metadata_keeps_older_learning_identity():
+    assert normalize_config(_config(fit_forecast_mse_c2=0.0)) == normalize_config(_config())
+
+
+@pytest.mark.parametrize("invalid", [-1.0, float("inf"), float("nan"), True, "0.5"])
+def test_pasted_prediction_error_must_be_nonnegative_and_finite(invalid):
+    with pytest.raises((TypeError, ValueError), match="fit_forecast_mse_c2"):
+        mpc_core_module.MpcCore.native_configuration(normalize_config(_config(fit_forecast_mse_c2=invalid)))
+
+
 def test_fresh_default_model_has_no_residual_regularization(monkeypatch):
     _Solver.created.clear()
     monkeypatch.setattr(mpc_core_module, "AcadosGreyBoxMPC", _Solver)

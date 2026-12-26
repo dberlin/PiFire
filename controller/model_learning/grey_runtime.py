@@ -58,9 +58,11 @@ from common.persistence.model_challenger import (
     ModelChallengerConflictError,
     ModelChallengerState,
     abort_model_challenger_activation,
+    challenger_supersession_evidence,
     compare_and_swap_model_challenger,
     complete_model_challenger_round,
     create_model_challenger,
+    matching_challenger_supersession,
     prepare_model_challenger_activation,
     qualify_model_challenger,
     read_model_challenger,
@@ -100,6 +102,7 @@ from controller.mpc_config import (
     DEFAULT_MPC_CONFIG,
     JsonValue,
     MpcConfig,
+    learned_residual_weight,
     warn_about_model,
 )
 from controller.mpc_core import MpcCore, MpcEstimator
@@ -464,6 +467,7 @@ class GreyLearningRuntime:
         self._corpus_fit_failure: tuple[str, str] | None = None
         self._terminal_fit_tickets: dict[str, CandidateOrigin] = {}
         self._fit_retry_watermark: _FitRetryWatermark | None = None
+        self._refit_baseline: tuple[str, tuple[FitCorpusSlice, ...]] | None = None
         self._challenger_state: ModelChallengerState | None = None
         self._restore_revalidation_candidate_digest: str | None = None
         self._checkpoint_origin: CandidateOrigin | None = None
@@ -850,7 +854,6 @@ class GreyLearningRuntime:
         with self._learning_lock:
             learning = self._learning
             preparing = self._learning_preparing
-            restore_revalidation = self._restore_revalidation_candidate_digest is not None
         if learning is None or self._corpus_fit_failure is not None:
             return None
         operator_frame = (
@@ -883,7 +886,7 @@ class GreyLearningRuntime:
             evaluation = self._learning_pending_evaluation
             confidence_accepted = self._learning_pending_confidence_accepted
             confidence_already_persisted = self._clear_pending_evaluation()
-        if result.history.accepted and not operator_frame and not restore_revalidation:
+        if result.history.accepted and not operator_frame:
             self.request_corpus_fit(CandidateOrigin.PASSIVE_ONLINE)
         forecasts = tuple(self._completed_forecast_evidence(value) for value in result.completed_forecasts)
         reasons = tuple(result.history.reasons)
@@ -1017,6 +1020,12 @@ class GreyLearningRuntime:
         )
         learning = self._process_owner.learning if self._process_owner is not None else self._learning
         pending_request = getattr(learning, "pending_request", None)
+        if (
+            origin is CandidateOrigin.PASSIVE_ONLINE
+            and isinstance(pending_request, FitRequest)
+            and pending_request.origin is CandidateOrigin.OPERATOR_CALIBRATION
+        ):
+            return None
         pending_fit_request = (
             pending_request if isinstance(pending_request, FitRequest) and pending_request.origin is origin else None
         )
@@ -1033,6 +1042,10 @@ class GreyLearningRuntime:
         pending_requires_followup = (
             join_pending and pending_fit_request is not None and not pending_matches_current_corpus
         )
+        # Stop may use a smaller final increment than an automatic in-cook
+        # refit, but still needs new scored evidence and a ready full corpus.
+        if origin is CandidateOrigin.PASSIVE_ONLINE and join_pending:
+            replace_owned_prepared = True
         with self._learning_lock:
             for index, intent in enumerate(self._corpus_fit_intents):
                 if intent.origin is origin:
@@ -1048,22 +1061,28 @@ class GreyLearningRuntime:
                 return pending_fit_request.request_id
             if origin is CandidateOrigin.PASSIVE_ONLINE:
                 challenger = self._challenger_state
+                if process_fit_pending and not pending_requires_followup:
+                    return None
+                if self._learning_pending_origin is CandidateOrigin.OPERATOR_CALIBRATION:
+                    return None
+                if not replace_owned_prepared and self._learning_pending_origin is origin:
+                    return None
                 if (
-                    process_fit_pending
-                    and not pending_requires_followup
-                    or not replace_owned_prepared
+                    challenger is not None
+                    and challenger.phase != "retired"
                     and (
-                        self._learning_pending_origin is origin
-                        and not pending_requires_followup
-                        or challenger is not None
-                        and challenger.phase != "retired"
+                        challenger.phase != "evaluating"
+                        or challenger.origin is not origin
+                        or challenger.consecutive_wins
+                        or not replace_owned_prepared
+                        and not challenger.evaluation_round
                     )
                 ):
                     return None
             intent = _CorpusFitIntent(
                 secrets.token_hex(32),
                 origin,
-                replace_owned_prepared=(replace_owned_prepared or pending_requires_followup),
+                replace_owned_prepared=replace_owned_prepared,
             )
             self._corpus_fit_intents.append(intent)
             self._learning_pending_origin = origin
@@ -1203,12 +1222,12 @@ class GreyLearningRuntime:
         terminal_rejection_reason: str | None = None
         prepared = learning.prepared
         if prepared is not None and prepared.accepted:
-            if not intent.replace_owned_prepared:
-                terminal_rejection_reason = "superseded-by-prepared-candidate"
-            elif prepared.candidate.request.origin is CandidateOrigin.OPERATOR_CALIBRATION:
+            if prepared.candidate.request.origin is CandidateOrigin.OPERATOR_CALIBRATION:
                 terminal_rejection_reason = "superseded-by-prepared-operator-calibration-candidate"
-            else:
+            elif origin is CandidateOrigin.PASSIVE_ONLINE or intent.replace_owned_prepared:
                 prepared_to_replace = prepared
+            else:
+                terminal_rejection_reason = "superseded-by-prepared-candidate"
         try:
             partition = partition_resolver()
             if partition is None:
@@ -1296,7 +1315,59 @@ class GreyLearningRuntime:
             )
             return None
 
-        if origin is CandidateOrigin.PASSIVE_ONLINE and not intent.replace_owned_prepared:
+        if origin is CandidateOrigin.PASSIVE_ONLINE and terminal_rejection_reason is None:
+            if prepared_to_replace is not None:
+                state = self._challenger_state or read_model_challenger()
+                prior = prepared_to_replace.candidate.request
+                if (
+                    state is None
+                    or state.phase != "evaluating"
+                    or state.fit_lineage.request_id != prior.request_id
+                    or state.consecutive_wins
+                    or not intent.replace_owned_prepared
+                    and not state.evaluation_round
+                ):
+                    self._terminalize_not_ready_corpus_fit(intent, origin, "challenger is not replaceable")
+                    return None
+                # Finalizing a segment changes its metadata, not its scoreable
+                # prefix. Retention may evict old segments as new ones arrive.
+                if not intent.replace_owned_prepared:
+                    # The first full forecast window already supplied the loss.
+                    # Don't count that same excitation toward replacing the fit.
+                    baseline = self._refit_baseline
+                    if baseline is None or baseline[0] != prior.request_id:
+                        self._refit_baseline = prior.request_id, snapshot.identity.slices
+                        self._terminalize_not_ready_corpus_fit(intent, origin, "awaiting fresh scored evidence")
+                        return None
+                    through = baseline[1]
+                elif retry_watermark is not None:
+                    through = retry_watermark.through_slices
+                elif (
+                    self._restore_revalidation_candidate_digest is not None
+                    and self._is_checkpoint_revalidation_corpus(state)
+                ):
+                    # This checkpoint has no trajectory prefix to compare.
+                    # Count only evidence from the current session as fresh.
+                    through = tuple(
+                        item
+                        for item, segment in zip(snapshot.identity.slices, snapshot.segments, strict=True)
+                        if segment.cook_id != identity.cook_id or identity.session_id not in segment.trace_session_ids
+                    )
+                else:
+                    through = prior.fit_corpus.slices
+                after_scored = {item.segment_id: item.scored_count for item in through}
+                if not any(
+                    item.scored_count > after_scored.get(item.segment_id, 0) for item in snapshot.identity.slices
+                ):
+                    self._terminalize_not_ready_corpus_fit(intent, origin, "no new scored evidence")
+                    return None
+                if not intent.replace_owned_prepared:
+                    fresh = persistent_corpus_trigger(
+                        snapshot, config=learning.trigger_config, after_scored=after_scored
+                    )
+                    if not fresh.ready:
+                        self._terminalize_not_ready_corpus_fit(intent, origin, ", ".join(fresh.blockers))
+                        return None
             trigger = persistent_corpus_trigger(
                 snapshot,
                 config=learning.trigger_config,
@@ -1381,6 +1452,8 @@ class GreyLearningRuntime:
                         self._fit_retry_watermark = None
             if superseded:
                 self._clear_superseded_prepared_candidate(prepared_to_replace)
+            elif prepared_to_replace is not None and origin is CandidateOrigin.PASSIVE_ONLINE:
+                self._refit_baseline = prepared_to_replace.candidate.request.request_id, snapshot.identity.slices
         except Exception as error:
             try:
                 repository.complete_fit(
@@ -1553,6 +1626,8 @@ class GreyLearningRuntime:
         self,
         learning: GreyLearningOrchestrator,
         preparation: CandidatePreparation,
+        *,
+        supersedes: CandidatePreparation | None = None,
     ) -> ModelChallengerState:
         request = preparation.candidate.request
         fit_corpus = request.fit_corpus
@@ -1635,18 +1710,37 @@ class GreyLearningRuntime:
             updated_ms=now_ms,
             retired_ms=now_ms if manifest_blocked else None,
         )
-        if current is not None and current.phase != "retired":
-            retired_current = retire_model_challenger(
-                expected_revision=current.revision,
-                reason=(
-                    "superseded-by-new-cumulative-fit"
-                    if _uses_current_evaluation_contract(current)
-                    else "evaluation-contract-changed"
-                ),
-                retired_ms=now_ms,
+        if supersedes is not None:
+            if (
+                current is None
+                or current.phase != "evaluating"
+                or current.consecutive_wins
+                or self._durable_fit_request(current) != supersedes.candidate.request
+                or current.candidate.model_digest != supersedes.candidate_digest
+                or not learning._can_supersede_prepared_candidate(supersedes)
+            ):
+                raise ModelChallengerConflictError("passive replacement lost its evaluating challenger")
+            supersession = challenger_supersession_evidence(
+                current, state, session_id=self._learning_session_id, cook_id=self._learning_cook_id
             )
-            self._trace_durable_challenger(retired_current)
-        durable = create_model_challenger(state)
+            durable = create_model_challenger(state, expected=current, supersession=supersession)
+            if self._append_trace is not None:
+                self._trace_grey_lifecycle(supersession, GreyCandidateAssessmentPayload(**asdict(supersession.payload)))
+            self._clear_superseded_prepared_candidate(supersedes)
+            self._restore_revalidation_candidate_digest = None
+        else:
+            if current is not None and current.phase != "retired":
+                retired_current = retire_model_challenger(
+                    expected_revision=current.revision,
+                    reason=(
+                        "superseded-by-new-cumulative-fit"
+                        if _uses_current_evaluation_contract(current)
+                        else "evaluation-contract-changed"
+                    ),
+                    retired_ms=now_ms,
+                )
+                self._trace_durable_challenger(retired_current)
+            durable = create_model_challenger(state)
         with self._learning_lock:
             self._challenger_state = durable
         self._trace_durable_challenger(durable)
@@ -1890,13 +1984,11 @@ class GreyLearningRuntime:
 
         repository = self._trajectory_repository
         records = read_model_evidence(
+            evidence_id=state.last_evidence_id,
             kind=EvidenceKind.CHALLENGER_ROUND,
             database_path=getattr(repository, "_database_path", None),
         )
-        evidence = next(
-            (record for record in reversed(records) if record.evidence_id == state.last_evidence_id),
-            None,
-        )
+        evidence = records[0] if records else None
         if evidence is None or not isinstance(evidence.payload, ChallengerRoundEvidence):
             raise RuntimeError("durable challenger round evidence is absent")
         payload = evidence.payload
@@ -2638,6 +2730,8 @@ class GreyLearningRuntime:
             if delivery is not None and learning_is_current:
                 self._learning_pending_origin = None
 
+        supersedes = getattr(delivery, "supersedes", None)
+        staged_replacement = delivered_preparation if supersedes is not None else None
         terminal_request = None
         outcome = None
         stale_reasons = ()
@@ -2658,6 +2752,8 @@ class GreyLearningRuntime:
                 )
 
             if not self._complete_corpus_fit(delivery):
+                if staged_replacement is not None:
+                    self._close_restored_candidate(staged_replacement)
                 if isinstance(terminal_request, FitRequest):
                     self._persist_fit_transition(
                         terminal_request,
@@ -2683,14 +2779,21 @@ class GreyLearningRuntime:
                         model_digest=candidate_digest,
                     )
                 else:
-                    self._persist_fit_transition(
-                        terminal_request,
-                        status="succeeded",
-                        model_digest=candidate_digest,
-                    )
+                    try:
+                        self._persist_fit_transition(
+                            terminal_request,
+                            status="succeeded",
+                            model_digest=candidate_digest,
+                        )
+                    except Exception:
+                        if staged_replacement is not None:
+                            self._close_restored_candidate(staged_replacement)
+                        raise
                 self._record_terminal_fit_ticket(terminal_request)
 
         if not learning_is_current:
+            if staged_replacement is not None:
+                self._close_restored_candidate(staged_replacement)
             return delivery, None
 
         if delivered_preparation is not None and delivered_preparation.accepted:
@@ -2731,13 +2834,21 @@ class GreyLearningRuntime:
 
         if delivery is not None and delivered_preparation is not None and delivered_preparation.accepted:
             try:
-                durable = self._persist_durable_challenger(
-                    learning,
-                    delivered_preparation,
-                )
+                if supersedes is None:
+                    durable = self._persist_durable_challenger(learning, delivered_preparation)
+                else:
+                    with self._learning_evaluation_lock:
+                        durable = self._persist_durable_challenger(
+                            learning, delivered_preparation, supersedes=supersedes
+                        )
+                        learning._adopt_preparation(delivered_preparation)
+                        self._shadow = None
             except Exception as error:
-                learning._release_prepared()
-                learning._reset_prepared_evaluation()
+                if supersedes is not None:
+                    self._close_restored_candidate(delivered_preparation)
+                else:
+                    learning._release_prepared()
+                    learning._reset_prepared_evaluation()
                 self._fail_corpus_learning(
                     "challenger-persistence-failed",
                     error,
@@ -3284,12 +3395,23 @@ class GreyLearningRuntime:
         match replayed:
             case GreyFitError():
                 raise ValueError(f"durable challenger fit replay failed ({replayed.code.value}: {replayed.detail})")
-        # Older fits inherited the incumbent's objective. Accept only that
-        # exact alternative, never a weight taken from an unchecked payload.
-        if grey_config_digest(replayed.config) != state.candidate.model_digest:
-            inherited = replace(replayed.config, residual_weight=incumbent_pair.controller.config.residual_weight)
-            if grey_config_digest(inherited) == state.candidate.model_digest:
-                replayed = replace(replayed, config=inherited)
+        # Historical fits either inherited the incumbent's objective or
+        # priced timing from physics alone. Recompute both, never trust a
+        # stored weight in place of replaying the exact candidate digest.
+        config = replayed.config
+        if grey_config_digest(config) != state.candidate.model_digest:
+            original_weight = learned_residual_weight(
+                capacity=config.C_c,
+                heat_gain=config.K_Q,
+                delay_s=config.theta,
+                horizon_steps=config.horizon_steps,
+                temperature_weight=config.temperature_weight,
+            )
+            for weight in (original_weight, incumbent_pair.controller.config.residual_weight):
+                historical = replace(config, residual_weight=weight)
+                if grey_config_digest(historical) == state.candidate.model_digest:
+                    replayed = replace(replayed, config=historical)
+                    break
         replayed_descriptor = self._pair_factory.descriptor(
             self._pair_factory.native(
                 replayed.config,
@@ -3624,6 +3746,20 @@ class GreyLearningRuntime:
         )
         return True
 
+    @staticmethod
+    def _checkpoint_references_challenger(
+        authority: Mapping[str, object] | None, durable: ModelChallengerState
+    ) -> bool:
+        if authority is None or durable.phase == "retired":
+            return False
+        if authority["challenger_id"] == durable.challenger_id:
+            return authority["revision"] == durable.revision
+        try:
+            return matching_challenger_supersession(durable, authority) is not None
+        except ValueError:
+            # An unreadable assessment cannot establish a replacement.
+            return False
+
     def restore_model(self, snapshot):
         version = snapshot.get("version") if isinstance(snapshot, dict) else None
         self._adopt_persisted_revision(snapshot)
@@ -3689,9 +3825,8 @@ class GreyLearningRuntime:
                     durable = read_model_challenger()
                     if (
                         durable is not None
-                        and authority["challenger_id"] == durable.challenger_id
-                        and authority["revision"] == durable.revision
                         and durable.incumbent == restored_descriptor
+                        and self._checkpoint_references_challenger(authority, durable)
                     ):
                         self._retire_durable_challenger("configured-incumbent-changed", state=durable)
                 return False
@@ -3810,13 +3945,7 @@ class GreyLearningRuntime:
             durable = read_model_challenger()
         except ValueError:
             durable = None
-        authority_matches = (
-            durable is not None
-            and authority is not None
-            and durable.phase != "retired"
-            and authority["challenger_id"] == durable.challenger_id
-            and authority["revision"] == durable.revision
-        )
+        authority_matches = durable is not None and self._checkpoint_references_challenger(authority, durable)
         self_contained_revalidation = (
             authority_matches and durable is not None and self._is_self_contained_restore_revalidation(durable)
         )

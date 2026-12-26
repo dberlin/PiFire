@@ -342,6 +342,9 @@ def test_append_only_identity_insertion_order_and_batch_atomicity(ds):
 
     committed = read_model_evidence(session_id="session-a")
     assert committed == [later, first]
+    assert read_model_evidence(evidence_id=first.evidence_id) == [first]
+    assert read_model_evidence(evidence_id=first.evidence_id, kind=EvidenceKind.CHALLENGER_ROUND) == []
+    assert read_model_evidence(evidence_id="missing") == []
     would_be_partial = _forecast("forecast-before-duplicate", 300, sequence=3)
     with pytest.raises(sqlite3.IntegrityError):
         append_model_evidence([would_be_partial, later])

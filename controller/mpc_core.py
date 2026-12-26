@@ -366,7 +366,16 @@ class MpcCore:
         weight = 0.0
         if identified:
             weight = learned_residual_weight(
-                capacity=capacity, heat_gain=gain, delay_s=delay, horizon_steps=horizon, temperature_weight=tracking
+                capacity=capacity,
+                heat_gain=gain,
+                delay_s=delay,
+                horizon_steps=horizon,
+                temperature_weight=tracking,
+                forecast_mse_c2=(
+                    _float_setting(config, "fit_forecast_mse_c2")
+                    if config.get("fit_forecast_mse_c2") is not None
+                    else None
+                ),
             )
         return GreyBoxMPCConfig(
             C_c=capacity,

@@ -28,7 +28,7 @@ from common.model_evidence import (
     SchemaInvalidationEvidence,
     SessionSummaryEvidence,
 )
-from common.mpc_learning import MPC_EVALUATION_RETRY_ROUNDS, MPC_FORECAST_HORIZON_SECONDS, MPC_OBSERVATION_FRAME_S
+from common.mpc_learning import MPC_FORECAST_HORIZON_SECONDS, MPC_OBSERVATION_FRAME_S
 from common.web_contracts.learning import ModelEvidenceReport
 
 from .contracts import (
@@ -269,7 +269,7 @@ def _publishing_challenger(
     control result. Never carry this inference past another observed frame,
     across cooks, or into recovery, qualification or activation.
     """
-    from common.persistence.model_challenger import ModelChallengerState
+    from common.persistence.model_challenger import ModelChallengerState, matching_challenger_supersession
 
     status = observation.status
     if (
@@ -306,7 +306,6 @@ def _publishing_challenger(
         or checkpoint.get("active_pair") != state.incumbent.to_dict()
         or live.get("checkpoint_digest") != state.incumbent.model_digest
         or live.get("role_generation") != state.incumbent.role_generation
-        or live.get("candidate_digest") not in (None, state.candidate.model_digest)
         or live.get("candidate_generation") not in (None, state.candidate.candidate_generation)
         or live.get("origin") not in (None, state.origin.value)
         or live.get("status") not in ("evaluating", "collecting", "fitting")
@@ -327,10 +326,21 @@ def _publishing_challenger(
     ):
         return False
     payload = transition.payload
+    live_digest = live.get("candidate_digest")
     if isinstance(payload, FitLifecycleEvidence):
+        if reference is not None:
+            supersession = matching_challenger_supersession(state, reference, records)
+            if (
+                supersession is None
+                or supersession.session_id != transition.session_id
+                or supersession.cook_id != transition.cook_id
+                or live_digest not in (None, supersession.model_digest, state.candidate.model_digest)
+            ):
+                return False
+        elif live_digest not in (None, state.candidate.model_digest):
+            return False
         return (
-            reference is None
-            and state.phase == "evaluating"
+            state.phase == "evaluating"
             and state.revision == state.evaluation_round == state.evaluation_epoch == 0
             and state.last_decision_id is None
             and summary.timestamp_ms <= transition.timestamp_ms <= state.created_ms == state.updated_ms
@@ -341,15 +351,14 @@ def _publishing_challenger(
             and payload.origin == state.origin.value
             and payload.policy == state.policy.value
         )
-    if not isinstance(payload, ChallengerRoundEvidence):
+    if not isinstance(payload, ChallengerRoundEvidence) or live_digest not in (None, state.candidate.model_digest):
         return False
     if payload.accepted:
         progress_matches = state.phase == "evaluating" and state.consecutive_wins > 0
     else:
-        # Earlier releases also retired a challenger on its first loss.
+        # Historical writers retired a challenger on its first loss or after bounded retries.
         progress_matches = state.consecutive_wins == 0 and (
-            (state.phase == "evaluating" and payload.evaluation_round <= MPC_EVALUATION_RETRY_ROUNDS)
-            or (state.phase == "retired" and state.retirement_reason == "evaluation-lost")
+            state.phase == "evaluating" or (state.phase == "retired" and state.retirement_reason == "evaluation-lost")
         )
     return (
         progress_matches
@@ -417,7 +426,19 @@ def build_learning_report(
             and _observation is not None
             and _publishing_challenger(challenger_state, checkpoint_map, current_records, live, _observation)
         ):
-            if challenger and challenger_reference is None and live.get("status") == "fitting":
+            if challenger and challenger_reference is not None and challenger["revision"] == 0:
+                # The previous control result still describes the superseded evaluator.
+                live.update(
+                    status="evaluating",
+                    fit_status="succeeded",
+                    candidate_digest=challenger["candidate_digest"],
+                    parameter_deltas=None,
+                    checks={},
+                    completed_horizon_seconds=(),
+                    pending_origins=(),
+                    resumed_from_previous_cook=False,
+                )
+            elif challenger and challenger_reference is None and live.get("status") == "fitting":
                 live.update(status="evaluating", fit_status="succeeded")
             elif not challenger and live.get("status") == "evaluating":
                 # The rejected candidate is retired, even if the last control

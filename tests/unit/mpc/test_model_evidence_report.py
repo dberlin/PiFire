@@ -13,7 +13,7 @@ from common.control_trace import (
     AmbientSource,
 )
 from common.controller_model_state import ControllerModelStore
-from common.learning_trajectory import ModelFitLineage
+from common.learning_trajectory import ModelFitLineage, trajectory_json_value
 from common.model_evidence import (
     MODEL_EVIDENCE_SCHEMA_VERSION,
     ActivationLifecycleEvidence,
@@ -26,12 +26,13 @@ from common.model_evidence import (
     SchemaInvalidationEvidence,
     SessionSummaryEvidence,
 )
-from common.mpc_learning import MPC_EVALUATION_RETRY_ROUNDS, MPC_FORECAST_HORIZON_SECONDS, MPC_OBSERVATION_FRAME_S
+from common.mpc_learning import MPC_FORECAST_HORIZON_SECONDS, MPC_OBSERVATION_FRAME_S
 from common.persistence.control import write_control_snapshot
 from common.persistence.control_trace import read_control_trace_session
 from common.persistence.model_challenger import (
     ModelChallengerState,
     abort_model_challenger_activation,
+    challenger_supersession_evidence,
     complete_model_challenger_round,
     create_model_challenger,
     read_model_challenger,
@@ -65,6 +66,7 @@ from controller.mpc_snapshot import new_grey_learning_snapshot
 from controller.runtime.model_fitting import grey_config_digest
 from tests.unit.common._model_challenger_helpers import (
     _corpus,
+    _descriptor,
 )
 from tests.unit.common._model_challenger_helpers import (
     _state as _stored_challenger,
@@ -1097,15 +1099,25 @@ def test_missing_and_incompatible_authority_are_explicit_terminal_states() -> No
     assert incompatible["errors"] == ["checkpoint-schema-invalid"]
 
 
-@pytest.mark.parametrize("transition", ("fit", "win", "loss", "retirement"))
-def test_live_hold_reports_only_ledger_proven_unpublished_transitions(ds, monkeypatch, transition) -> None:
+@pytest.mark.parametrize(
+    ("transition", "prior_round"),
+    (
+        ("fit", 0),
+        ("replacement", 100),
+        ("win", 0),
+        ("loss", 0),
+        ("loss", 100),
+        ("legacy-retirement", 0),
+        ("legacy-retirement", 30),
+    ),
+)
+def test_live_hold_reports_only_ledger_proven_unpublished_transitions(ds, monkeypatch, transition, prior_round) -> None:
     controller = Controller(dict(DEFAULT_MPC_CONFIG), "C", {"u_min": 0.1, "u_max": 0.9})
     try:
         incumbent = controller.active_control_pair.descriptor
         checkpoint = controller.get_model_snapshot()
     finally:
         controller.close()
-    prior_round = MPC_EVALUATION_RETRY_ROUNDS if transition == "retirement" else 0
     state = create_model_challenger(
         _stored_challenger(
             phase="evaluating",
@@ -1139,6 +1151,10 @@ def test_live_hold_reports_only_ledger_proven_unpublished_transitions(ds, monkey
     }
     if transition == "fit":
         status["learning"].update(status="fitting", fit_status="running", candidate_digest=None)
+    if transition == "replacement":
+        status["learning"].update(
+            status="fitting", fit_status="running", completed_horizon_seconds=[100], resumed_from_previous_cook=True
+        )
     write_status(status)
     monkeypatch.setattr(time, "time", lambda: 2.0)
     context = {
@@ -1157,6 +1173,21 @@ def test_live_hold_reports_only_ledger_proven_unpublished_transitions(ds, monkey
             accepted_observations=1, rejected_observations=0, completed_origins=0, rejection_reasons=()
         ),
     )
+    previous = state
+    if transition == "replacement":
+        candidate = _descriptor("replacement", theta=70, candidate_generation=previous.candidate.candidate_generation)
+        fresh = _stored_challenger(phase="evaluating", incumbent=incumbent, candidate=candidate)
+        preparation = trajectory_json_value(fresh.fit_preparation)
+        assert isinstance(preparation, dict)
+        preparation["request_id"] = "new-fit"
+        state = replace(
+            fresh,
+            challenger_id="new-challenger",
+            fit_lineage=replace(fresh.fit_lineage, request_id="new-fit"),
+            fit_preparation=preparation,
+            created_ms=1_500,
+            updated_ms=1_500,
+        )
     fit = ModelEvidenceRecord(
         **context,
         evidence_id="fit",
@@ -1177,29 +1208,46 @@ def test_live_hold_reports_only_ledger_proven_unpublished_transitions(ds, monkey
     if transition == "fit":
         assert backend_learning_report()[0].as_dict()["errors"] == ["challenger-reference-mismatch"]
     append_model_evidence((fit,))
-    if transition != "fit":
-        state = complete_model_challenger_round(
-            expected_revision=state.revision,
-            evidence=ModelEvidenceRecord(
-                **context,
-                evidence_id="round",
-                kind=EvidenceKind.CHALLENGER_ROUND,
-                timestamp_ms=1_500,
-                model_digest=state.candidate.model_digest,
-                provenance_digest=incumbent.model_digest,
-                payload=ChallengerRoundEvidence(
-                    challenger_id=state.challenger_id,
-                    evaluation_epoch=0,
-                    evaluation_round=prior_round + 1,
-                    decision_id="decision",
-                    accepted=transition == "win",
-                    incumbent_digest=incumbent.model_digest,
-                    candidate_digest=state.candidate.model_digest,
-                    required_horizon_seconds=_REQUIRED_HORIZON_SECONDS,
-                    completed_horizon_seconds=_REQUIRED_HORIZON_SECONDS,
-                ),
+    if transition == "replacement":
+        supersession = challenger_supersession_evidence(previous, state, session_id="hold-session", cook_id="hold-cook")
+        create_model_challenger(state, expected=previous, supersession=supersession)
+    elif transition != "fit":
+        evidence = ModelEvidenceRecord(
+            **context,
+            evidence_id="round",
+            kind=EvidenceKind.CHALLENGER_ROUND,
+            timestamp_ms=1_500,
+            model_digest=state.candidate.model_digest,
+            provenance_digest=incumbent.model_digest,
+            payload=ChallengerRoundEvidence(
+                challenger_id=state.challenger_id,
+                evaluation_epoch=0,
+                evaluation_round=prior_round + 1,
+                decision_id="decision",
+                accepted=transition == "win",
+                incumbent_digest=incumbent.model_digest,
+                candidate_digest=state.candidate.model_digest,
+                required_horizon_seconds=_REQUIRED_HORIZON_SECONDS,
+                completed_horizon_seconds=_REQUIRED_HORIZON_SECONDS,
             ),
         )
+        if transition == "legacy-retirement":
+            from common import datastore
+
+            # Older writers retired the challenger in the same revision as the loss.
+            append_model_evidence((evidence,))
+            datastore.execute_write(
+                """UPDATE model_challenger_state
+                   SET revision=revision+1, phase='retired', updated_ms=1500,
+                       state_json=json_set(state_json,
+                           '$.revision', revision+1, '$.phase', 'retired', '$.updated_ms', 1500,
+                           '$.evaluation_round', revision+1, '$.last_decision_id', 'decision',
+                           '$.last_evidence_id', 'round', '$.retirement_reason', 'evaluation-lost',
+                           '$.retired_ms', 1500)
+                   WHERE singleton=1"""
+            )
+        else:
+            state = complete_model_challenger_round(expected_revision=state.revision, evidence=evidence)
 
     if transition == "loss":
         assessment = _candidate_assessment(state, "decision", rejection="absolute-rmse-600")
@@ -1207,18 +1255,26 @@ def test_live_hold_reports_only_ledger_proven_unpublished_transitions(ds, monkey
 
     report = backend_learning_report()[0].as_dict()
     assert report["errors"] == []
-    if transition == "retirement":
+    if transition == "legacy-retirement":
         assert report["status"] == "collecting"
         assert report["candidate"] is None
-        assert report["identities"]["candidate_digest"] is None
+        assert _section(report, "identities")["candidate_digest"] is None
     else:
+        candidate = _section(report, "candidate")
+        evaluation = _section(report, "evaluation")
         assert report["status"] == "evaluating"
-        assert report["fit"]["status"] == "succeeded"
-        assert report["candidate"]["challenger_id"] == state.challenger_id
-        assert report["evaluation"]["round"] == state.evaluation_round
+        assert _section(report, "fit")["status"] == "succeeded"
+        assert candidate["challenger_id"] == state.challenger_id
+        assert evaluation["round"] == state.evaluation_round
+        if transition == "replacement":
+            assert report["blockers"] == []
+            assert candidate["assessment"] is None
+            assert _section(report, "identities")["candidate_digest"] == state.candidate.model_digest
+            assert evaluation["completed_horizon_seconds"] == []
+            assert not evaluation["resumed_from_previous_cook"]
         if transition == "loss":
-            assert report["evaluation"]["wins"] == 0
-            assert report["candidate"]["assessment"]["decision_id"] == "decision"
+            assert evaluation["wins"] == 0
+            assert _section(candidate, "assessment")["decision_id"] == "decision"
             assert report["blockers"] == ["absolute-rmse-600"]
     assert store.load_strict("mpc") == checkpoint
     write_control_snapshot({**control, "cook_id": "another-cook"}, origin="test")
@@ -1230,13 +1286,27 @@ def test_live_hold_reports_only_ledger_proven_unpublished_transitions(ds, monkey
     monkeypatch.setattr(time, "time", lambda: 2.0 + MPC_OBSERVATION_FRAME_S)
     assert backend_learning_report()[0].as_dict()["errors"] == ["challenger-reference-mismatch"]
     monkeypatch.setattr(time, "time", lambda: 2.0)
-    checkpoint.update(revision=2, challenger_authority={"challenger_id": "foreign", "revision": 0})
+    checkpoint.update(
+        revision=2,
+        challenger_authority=(
+            {"challenger_id": previous.challenger_id, "revision": previous.revision - 1}
+            if transition == "replacement"
+            else {"challenger_id": "foreign", "revision": 0}
+        ),
+    )
     assert store.save("mpc", checkpoint)
     assert backend_learning_report()[0].as_dict()["errors"] == ["challenger-reference-mismatch"]
+    if transition == "replacement":
+        status["learning"].update(
+            status="evaluating", fit_status="succeeded", candidate_digest=state.candidate.model_digest
+        )
+        write_status(status)
     checkpoint.update(
         revision=3,
         challenger_authority=(
-            None if transition == "retirement" else {"challenger_id": state.challenger_id, "revision": state.revision}
+            None
+            if transition == "legacy-retirement"
+            else {"challenger_id": state.challenger_id, "revision": state.revision}
         ),
     )
     assert store.save("mpc", checkpoint)

@@ -45,7 +45,9 @@ _MAX_DUTY = 0.9
 def _configs(overrides: object) -> dict:
     from controller.mpc_config import MODEL_PARAMETER_KEYS, normalize_config
 
-    if not isinstance(overrides, dict) or overrides.keys() - MODEL_PARAMETER_KEYS - _FAN.keys():
+    if not isinstance(overrides, dict) or overrides.keys() - MODEL_PARAMETER_KEYS - _FAN.keys() - {
+        "fit_forecast_mse_c2"
+    }:
         raise ValueError("--overrides must be a JSON object containing only MPC model and fan fields")
     mpc = normalize_config({**_FAN, **overrides, "enable_identification": False, "enable_online_adaptation": False})
     if mpc["n_delay"] != 8 or any(mpc[key] != value for key, value in _FAN.items()):

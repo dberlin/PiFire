@@ -26,6 +26,7 @@ def test_mpc_entry_exposes_only_retained_acados_grey_box_options():
         "theta",
         "K_Q",
         "sigma",
+        "fit_forecast_mse_c2",
         "estimator",
         "fan_min_pct",
         "fan_max_pct",
@@ -88,6 +89,7 @@ def test_default_controller_config_exposes_only_retained_acados_mpc_values():
         "theta",
         "K_Q",
         "sigma",
+        "fit_forecast_mse_c2",
         "estimator",
         "fan_min_pct",
         "fan_max_pct",
@@ -104,6 +106,7 @@ def test_default_controller_config_exposes_only_retained_acados_mpc_values():
     assert cfg["K_Q"] == 350.0
     assert cfg["estimator"] == "ekf"
     assert cfg["sigma"] > 0.0
+    assert cfg["fit_forecast_mse_c2"] == 0.0
     assert cfg["enable_fan_input"] is False
     assert cfg["enable_identification"] is True
     assert cfg["enable_online_adaptation"] is False

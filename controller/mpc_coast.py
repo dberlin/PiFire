@@ -12,6 +12,7 @@ from controller.applied_output import AppliedOutput, FrameFeedbackDisposition, O
 from controller.hybrid_control import COAST_HORIZON_S, CookProfile
 
 _FRAME_S = MPC_OBSERVATION_FRAME_S
+_PLATEAU_WINDOW_S = 120
 _BAND_C = 5 / 1.8
 _APPROACH_C = 20 / 1.8
 _TREND_S = 3 * _FRAME_S
@@ -258,19 +259,23 @@ class MpcCoastGovernor:
             self._bias_c = 0.0
         else:
             history.append((now, error))
-            while len(history) > 1 and history[1][0] <= now - 120:
+            start = now - _PLATEAU_WINDOW_S
+            while len(history) > 1 and history[1][0] <= start:
                 history.popleft()
-            if history[0][0] <= now - 120:
+            if history[0][0] <= start:
                 low = high = error
                 integral = 0.0
-                start = now - 120
                 for stamp, value in history:
                     low, high = min(value, low), max(value, high)
                     if stamp > start:
                         integral += (stamp - start) * value
                         start = stamp
                 if high - low < _BAND_C:
-                    self._bias_c = min(_BAND_C, max(0.0, self._bias_c + integral / 120 * dt / 300))
+                    self._bias_c = min(_BAND_C, max(0.0, self._bias_c + integral / _PLATEAU_WINDOW_S * dt / 300))
+            # A previous model's high-side correction can outlast the heat.
+            # Release it on current cold readings even while the window is mixed.
+            if error < 0 and self._bias_c > 0:
+                self._bias_c = max(0.0, self._bias_c + error * dt / _PLATEAU_WINDOW_S)
         return target_c - self._bias_c
 
     def reference(self, measured_c: float, target_c: float) -> float:

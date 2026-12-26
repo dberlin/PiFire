@@ -3066,7 +3066,6 @@ def test_process_owned_newer_stop_fit_supersedes_prepared_candidate_and_closes(
     monkeypatch,
 ) -> None:
     from controller.model_learning.grey_runtime import GreyLearningProcessOwner
-    from controller.runtime.model_fitting import GreyLearningOrchestrator
     from tests.unit.mpc._grey_learning_runtime_helpers import (
         _ControlledDeliveryCorpusWorker,
         _CorpusRepositoryProbe,
@@ -3102,9 +3101,12 @@ def test_process_owned_newer_stop_fit_supersedes_prepared_candidate_and_closes(
     assert _wait_for(
         lambda: first_core.closed == 1 and owner.learning.prepared is not None and owner.learning.prepared.accepted
     )
+    assert owner.learning is not None
     prepared = owner.learning.prepared
     assert prepared is not None
     old_pair = prepared.candidate_pair
+    assert old_pair is not None
+    assert worker.job is not None
     old_request = worker.job.request
     newer_corpus = _append_newer_passive_fit_corpus(
         repository,
@@ -3121,34 +3123,29 @@ def test_process_owned_newer_stop_fit_supersedes_prepared_candidate_and_closes(
     )
     second.runtime.bind_learning_identity("session-b", "cook-b", 0)
     assert owner.learning.prepared is prepared
-    superseded_pairs = []
-    original_superseding_submit = GreyLearningOrchestrator.submit_superseding_corpus_fit
+    worker.released = False
+    receive = worker.receive
 
-    def record_superseded(orchestrator, job, expected, *, persist):
-        result = original_superseding_submit(
-            orchestrator,
-            job,
-            expected,
-            persist=persist,
-        )
-        if result[1]:
-            superseded_pairs.append(expected.candidate_pair)
+    def changed_fit(*, timeout_s):
+        result = receive(timeout_s=timeout_s)
+        result.outcome = replace(result.outcome, config=replace(result.outcome.config, C_c=470.0))
         return result
 
-    monkeypatch.setattr(
-        GreyLearningOrchestrator,
-        "submit_superseding_corpus_fit",
-        record_superseded,
-    )
+    monkeypatch.setattr(worker, "receive", changed_fit)
     second_core = _RuntimeCorpusOwnerCore(second)
     second_runner = ThreadedControllerRunner(second_core)
     assert second_runner.stop_and_retain_for_teardown()
     assert second_runner.schedule_corpus_fit(CandidateOrigin.PASSIVE_ONLINE)
     second_runner.finish_teardown()
 
-    assert _wait_for(lambda: second_core.closed == 1 and bool(superseded_pairs))
-    assert superseded_pairs == [old_pair]
+    assert _wait_for(lambda: worker.job is not None and worker.job.request is not old_request)
+    assert owner.learning.prepared is prepared
+    assert not old_pair.controller.closed
+    worker.released = True
+    assert _wait_for(lambda: second_core.closed == 1)
     assert old_pair.controller.closed
+    replacement = owner.learning.prepared
+    assert replacement is not None and replacement.candidate.config.C_c == 470.0
     new_request = worker.job.request
     assert new_request.request_id == second_core.scheduled_tickets[-1]
     assert new_request.origin is CandidateOrigin.PASSIVE_ONLINE

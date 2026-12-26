@@ -86,7 +86,7 @@ from tests.unit.mpc._grey_learning_runtime_helpers import (
 from tests.unit.mpc._solver_fixtures import CYCLE
 
 
-def test_accepted_fit_lineage_advances_once_and_blocks_passive_fit_until_retired(
+def test_accepted_fit_lineage_advances_once_and_blocks_immediate_passive_refit(
     ds,
     tmp_path,
 ) -> None:
@@ -275,10 +275,11 @@ def test_restore_model_retires_durably_corrupted_inner_mask_without_changing_act
         source.activation.close()
 
 
-def test_restore_replays_historical_inherited_fuel_cost_without_repricing_the_challenger(
-    ds, tmp_path, monkeypatch
+@pytest.mark.parametrize("timing_variance", [0.0, 625.0 / 12])
+def test_restore_replays_historical_fuel_cost_without_repricing_the_challenger(
+    ds, tmp_path, monkeypatch, timing_variance
 ) -> None:
-    repository, partition = _reopened_replayable_passive_corpus(tmp_path)
+    repository, partition = _reopened_replayable_passive_corpus(tmp_path, probe_noise_c=0.25)
 
     def harness():
         return _harness(
@@ -289,11 +290,16 @@ def test_restore_replays_historical_inherited_fuel_cost_without_repricing_the_ch
 
     source = harness()
     with monkeypatch.context() as historical:
-        historical.setattr("controller.mpc_config.learned_residual_weight", lambda **_kwargs: 0.0)
+        historical.setattr(
+            "controller.mpc_config.learned_residual_weight",
+            lambda *, heat_gain, capacity, **_kwargs: (heat_gain / capacity) ** 2 * timing_variance,
+        )
         preparation, durable, fitted = _seed_replayable_unchanged_challenger(source, repository, partition)
     target = harness()
     try:
-        assert fitted.config.residual_weight == 0.0
+        assert fitted.metrics is not None and fitted.metrics.forecast_mse_c2 is not None
+        assert fitted.metrics.forecast_mse_c2 > 0.1
+        assert fitted.config.residual_weight == (fitted.config.K_Q / fitted.config.C_c) ** 2 * timing_variance
         assert target.runtime.restore_model(source.runtime.get_model_snapshot())
         recovered = read_model_challenger()
         assert recovered is not None and recovered.phase == "evaluating"
@@ -1090,6 +1096,207 @@ def test_selected_stop_requires_identification_and_sufficient_evidence(ds, tmp_p
         assert core.schedule_corpus_fit(CandidateOrigin.OPERATOR_CALIBRATION)
     finally:
         core.close()
+
+
+@pytest.mark.parametrize("outcome", ["changed", "identical", "rejected", "error", "first-win", "persistence-failed"])
+def test_passive_refit_needs_fresh_excitation_and_preserves_rolling_authority_until_accepted(
+    ds, tmp_path, monkeypatch, outcome
+):
+    repository, partition = _reopened_ready_passive_corpus(tmp_path)
+    origin = CandidateOrigin.PASSIVE_ONLINE
+    harness = _harness(
+        trajectory_repository=repository,
+        fit_partition_digest=lambda: partition,
+        fit_worker_factory=_ControlledDeliveryCorpusWorker,
+        learning_enabled=True,
+    )
+    runtime = harness.runtime
+    try:
+        learning = runtime._learning
+        assert learning is not None
+        worker = learning.worker
+        assert isinstance(worker, _ControlledDeliveryCorpusWorker)
+        assert runtime.request_corpus_fit(origin)
+        runtime.poll_learning_off_path()
+        worker.released = True
+        first, _ = runtime.poll_learning_off_path()
+        assert first is not None and first.preparation is not None
+        prepared = first.preparation
+        old_pair = prepared.candidate_pair
+        assert old_pair is not None
+        rich = repository.snapshot_fit_corpus(partition).segments[0].scored_hold_frames
+
+        def append_excited(segment_id, epoch_ms):
+            segment = _segment(segment_id, epoch_ms=epoch_ms, scored_count=len(rich))
+            frames = tuple(
+                replace(
+                    frame,
+                    chamber_temperature_c=source.chamber_temperature_c,
+                    delivered_auger_on_seconds=source.delivered_auger_on_seconds,
+                    realized_auger_duty=source.realized_auger_duty,
+                    normalized_combustion_load=source.normalized_combustion_load,
+                )
+                for frame, source in zip(segment.scored_hold_frames, rich, strict=True)
+            )
+            _finalize_segment(repository, replace(segment, scored_hold_frames=frames))
+
+        append_excited("first-window", 1_000_000)
+        assert not runtime.request_corpus_fit(origin)
+
+        learning.register_causal_forecasts(
+            _frame(0),
+            incumbent_predict=lambda value: value.frame.temp_c + value.observation_frames,
+            challenger_predict=lambda _: 0.0,
+        )
+        for sequence in range(1, 31):
+            learning.observe_completed_frame(_frame(sequence), identifiability=1.0)
+        _, loss = runtime.poll_learning_off_path()
+        assert loss is not None and loss.rejection_reasons
+        learning.register_causal_forecasts(
+            _frame(30),
+            incumbent_predict=lambda _: 0.0,
+            challenger_predict=lambda value: value.frame.temp_c + value.observation_frames,
+        )
+        previous = read_model_challenger()
+        assert previous is not None
+        assert previous.phase == "evaluating" and previous.evaluation_round == 1
+        pending = learning.pending_origins
+        assert runtime.request_corpus_fit(origin)
+        runtime.poll_learning_off_path()
+        assert len(worker.jobs) == 1
+
+        # Old excitation in the cumulative corpus must not retrigger a fit
+        # after every new frame, or even an entire steady window.
+        _finalize_segment(repository, _segment("steady", epoch_ms=2_000_000, scored_count=30))
+        assert runtime.request_corpus_fit(origin)
+        runtime.poll_learning_off_path()
+        assert len(worker.jobs) == 1
+
+        append_excited("excited", 4_000_000)
+        worker.released = False
+        assert runtime.request_corpus_fit(origin)
+        runtime.poll_learning_off_path()
+        assert len(worker.jobs) == 2
+        job = worker.job
+        assert isinstance(job, GreyFitJob)
+        assert job.request.fit_corpus == repository.snapshot_fit_corpus(partition).identity
+        assert learning.prepared is prepared and learning.pending_origins == pending
+        assert not old_pair.controller.closed
+        assert read_model_challenger() == previous
+
+        if outcome == "first-win":
+            for sequence in range(31, 61):
+                learning.observe_completed_frame(_frame(sequence), identifiability=1.0)
+            _, first_win = runtime.poll_learning_off_path()
+            assert first_win is not None and first_win.consecutive_wins == 1
+            previous = read_model_challenger()
+            assert previous is not None
+            pending = learning.pending_origins
+
+        def receive(*, timeout_s):
+            success = _fit_success(job)
+            if outcome == "error":
+                result = GreyFitError(
+                    request=job.request,
+                    code=FitErrorCode.FIT_EXCEPTION,
+                    error_type="FitConvergenceError",
+                    detail="fit failed",
+                )
+            elif outcome == "rejected":
+                result = replace(success, rejection_reasons=("identifiability",))
+            elif outcome == "identical":
+                result = success
+            else:
+                result = replace(success, config=replace(success.config, C_c=470.0))
+            return SimpleNamespace(request=job.request, outcome=result)
+
+        monkeypatch.setattr(worker, "receive", receive)
+        if outcome == "persistence-failed":
+
+            def reject_replacement(*_args, **_kwargs):
+                raise RuntimeError("durable challenger changed")
+
+            monkeypatch.setattr("controller.model_learning.grey_runtime.create_model_challenger", reject_replacement)
+        delivery, _ = runtime.poll_learning_off_path()
+        current = read_model_challenger()
+        if outcome == "changed":
+            assert current is not None
+            assert current.challenger_id != previous.challenger_id
+            assert current.phase == "evaluating" and current.evaluation_round == current.consecutive_wins == 0
+            assert current.fit_lineage.request_id == job.request.request_id
+            assert repository.replay_fit(current.fit_lineage.request_id).identity == current.fit_corpus
+            assert delivery is not None and delivery.preparation is not None
+            assert learning.prepared is delivery.preparation
+            assert learning.pending_origins == ()
+            assert old_pair.controller.closed
+            snapshot = runtime.get_model_snapshot()
+            assert snapshot is not None
+            assert snapshot["challenger_authority"]["challenger_id"] == current.challenger_id
+        else:
+            assert current == previous
+            assert learning.prepared is prepared and learning.pending_origins == pending
+            assert not old_pair.controller.closed
+            if outcome == "first-win":
+                assert not runtime.request_corpus_fit(origin)
+                assert runtime._request_corpus_fit_ticket(origin, join_pending=True) is None
+            elif outcome == "persistence-failed":
+                assert runtime.corpus_fit_failure is not None
+                assert delivery is not None and delivery.preparation is not None
+                assert delivery.preparation.candidate_pair is not None
+                assert delivery.preparation.candidate_pair.controller.closed
+            else:
+                _append_duration_frame(repository, 999)
+                assert runtime.request_corpus_fit(origin)
+                runtime.poll_learning_off_path()
+                assert len(worker.jobs) == 2
+    finally:
+        runtime.close()
+        harness.activation.close()
+
+
+def test_stop_refit_requires_new_scored_rows_not_finalization_metadata(ds, tmp_path):
+    repository = LearningTrajectoryRepository(str(tmp_path / "stop-refit.sqlite"))
+    segment = _segment("open", scored_count=30)
+    cursor = repository.begin_segment(segment)
+    harness = _harness(
+        trajectory_repository=repository,
+        fit_partition_digest=lambda: segment.fit_partition_digest,
+        fit_worker_factory=_DeliveringCorpusWorker,
+        learning_enabled=True,
+    )
+    runtime = harness.runtime
+    origin = CandidateOrigin.PASSIVE_ONLINE
+    try:
+        learning = runtime._learning
+        assert learning is not None
+        assert isinstance(learning.worker, _DeliveringCorpusWorker)
+        learning.trigger_config = TriggerConfig(min_input_levels=1, min_input_variance=0.0, min_temperature_span_c=0.0)
+        assert runtime.request_corpus_fit(origin)
+        runtime.poll_learning_off_path()
+        first, _ = runtime.poll_learning_off_path()
+        assert first is not None and first.message is not None
+        repository.finalize(cursor, TrajectoryBreakReason.STOP)
+        ticket = runtime._request_corpus_fit_ticket(origin, join_pending=True)
+        assert ticket is not None
+        runtime.poll_learning_off_path()
+        assert runtime._consume_terminal_fit_ticket(ticket, origin)
+        assert len(learning.worker.jobs) == 1
+        assert learning.prepared is first.preparation
+
+        _append_duration_frame(repository, 99)
+        newer = runtime._request_corpus_fit_ticket(origin, join_pending=True)
+        assert newer is not None
+        runtime.poll_learning_off_path()
+        assert learning.pending_request is not None and learning.pending_request.request_id == newer
+        assert learning.prepared is first.preparation
+        runtime.poll_learning_off_path()
+        assert runtime._consume_terminal_fit_ticket(newer, origin)
+        assert learning.prepared is first.preparation
+        challenger = read_model_challenger()
+        assert challenger is not None and challenger.fit_lineage.request_id == first.message.request.request_id
+    finally:
+        runtime.close()
+        harness.activation.close()
 
 
 def test_teardown_ticket_joins_an_already_submitted_passive_fit(

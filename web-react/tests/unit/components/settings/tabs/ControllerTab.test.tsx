@@ -204,6 +204,21 @@ describe("ControllerTab", () => {
     );
   });
 
+  it("preserves imported forecast error when saving another MPC setting", async () => {
+    const mpc = { fit_forecast_mse_c2: 12.11851037389323 };
+    renderRoute(<ControllerTab />, {
+      ...makeContext(),
+      settings: { controller: { selected: "mpc", config: { mpc } } },
+      controllerMeta: catalog,
+    });
+    fireEvent.change(screen.getByLabelText("Full-Load Heat Gain"), { target: { value: "365" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(saveMock).toHaveBeenCalled());
+    expect(saveMock.mock.calls[0]?.[0]).toMatchObject({
+      controller: { selected: "mpc", config: { mpc: { ...mpc, K_Q: 365 } } },
+    });
+  });
+
   it("selecting MPC renders its field and saves into the MPC config", async () => {
     renderRoute(<ControllerTab />, makeContext());
 

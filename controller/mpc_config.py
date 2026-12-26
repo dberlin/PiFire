@@ -137,6 +137,15 @@ def normalize_config(config: Mapping[str, JsonValue] | None) -> MpcConfig:
     normalized = MpcConfig(DEFAULT_MPC_CONFIG)
     normalized.update(supplied)
     normalized.pop("feed_forward", None)
+    # The neutral catalog default must not change the identity of pre-upgrade fits.
+    if "fit_forecast_mse_c2" in normalized:
+        mse = _validated_float(normalized["fit_forecast_mse_c2"], "fit_forecast_mse_c2")
+        if mse < 0:
+            raise ValueError("fit_forecast_mse_c2 must be nonnegative")
+        if not mse:
+            del normalized["fit_forecast_mse_c2"]
+        else:
+            normalized["fit_forecast_mse_c2"] = mse
     for key in (
         "control_period",
         "Q_w",
@@ -197,7 +206,13 @@ def sanitized_copy(mapping: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
 
 
 def learned_residual_weight(
-    *, capacity: float, heat_gain: float, delay_s: float, horizon_steps: int, temperature_weight: float
+    *,
+    capacity: float,
+    heat_gain: float,
+    delay_s: float,
+    horizon_steps: int,
+    temperature_weight: float,
+    forecast_mse_c2: float | None = None,
 ) -> float:
     """Price a fuel deviation in equivalent squared degrees for this fit.
 
@@ -215,7 +230,15 @@ def learned_residual_weight(
     # With tracking disabled, equilibrium is the only setpoint-dependent
     # objective. Keep its units at the default price per squared degree.
     price = DEFAULT_MPC_CONFIG["Q_w"] if temperature_weight == 0 else temperature_weight
-    return price * rate**2 * (step**2 / 12.0 + unresolved**2)
+    timing_variance = step**2 / 12.0
+    if forecast_mse_c2 is not None:
+        if not math.isfinite(forecast_mse_c2) or forecast_mse_c2 < 0:
+            raise ValueError("fit_forecast_mse_c2 must be finite and non-negative")
+        # One band-width RMS miss halves trust in equilibrium timing. A
+        # poor prediction doesn't buy more visibility past the horizon.
+        band_squared = (5 / 1.8) ** 2
+        timing_variance *= band_squared / (band_squared + forecast_mse_c2)
+    return price * rate**2 * (timing_variance + unresolved**2)
 
 
 def model_is_identified(

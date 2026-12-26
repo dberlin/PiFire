@@ -34,7 +34,7 @@ from controller.model_learning.trace import TraceSelectionError, calibration_sam
 from controller.model_promotion import T_FLOOR_C, T_HAZARD_C, effective_tau, steady_state_at_full_fire
 
 # Keys the controller reads back out of a fitted result.
-CONFIG_KEYS = ("C_c", "h_amb", "T_amb", "theta", "n_delay", "K_Q", "sigma")
+CONFIG_KEYS = ("C_c", "h_amb", "T_amb", "theta", "n_delay", "K_Q", "sigma", "fit_forecast_mse_c2")
 
 # Fitted free parameters. h_amb and sigma are held at their init values.
 #
@@ -78,8 +78,8 @@ def _load_trace_calibration(
     cook_id: str | None = None,
     session_id: str | None = None,
     database_path: str | os.PathLike[str] | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
-    """Load fitting arrays and the recorded canonical ambient temperature."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, bool]:
+    """Load fitting arrays, canonical ambient temperature and the recorded load timing."""
     if (cook_id is None) == (session_id is None):
         raise TraceSelectionError("select exactly one of cook_id or session_id")
     try:
@@ -102,6 +102,7 @@ def _load_trace_calibration(
         np.asarray([sample.temp_c for sample in samples], dtype=float),
         np.asarray([sample.combustion_load for sample in samples], dtype=float),
         ambient_c,
+        samples[0].load_precedes_sample,
     )
 
 
@@ -111,8 +112,8 @@ def load_trace_samples(
     session_id: str | None = None,
     database_path: str | os.PathLike[str] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Load calibration arrays while retaining the historic public shape."""
-    time_s, temp_c, combustion_load, _ = _load_trace_calibration(
+    """Return recorded arrays: exact loads end at each sample, legacy loads start there."""
+    time_s, temp_c, combustion_load, _, _ = _load_trace_calibration(
         cook_id=cook_id,
         session_id=session_id,
         database_path=database_path,
@@ -140,8 +141,8 @@ def _canonical_digest(document):
     return hashlib.sha256(encoded).hexdigest()
 
 
-def trace_fit_job(t, temp, Q, *, T_amb, init, sigma, n_delay, initial_load=None):
-    """Build one explicit-anchor segmented job from a canonical typed trace."""
+def trace_fit_job(t, temp, Q, *, T_amb, init, sigma, n_delay, initial_load=None, load_precedes_sample: bool = False):
+    """Build one explicit-anchor job from interval-start or interval-end loads."""
 
     from common.learning_trajectory import (
         FitCorpusIdentity,
@@ -188,10 +189,13 @@ def trace_fit_job(t, temp, Q, *, T_amb, init, sigma, n_delay, initial_load=None)
     scored_interval_mask = elapsed_s[:-1] < (float(scored_boundaries_s[-1]) - _TIMESTAMP_TOLERANCE_S)
     if np.any(durations[scored_interval_mask] > compatible_gap_s + _TIMESTAMP_TOLERANCE_S):
         raise ValueError("trace fit times contain an incompatible sampling gap")
+    # The first exact frame ends at the temperature anchor. Its delivery seeds
+    # the delay state; the next frame supplies the first scored interval.
+    interval_loads = loads[1:] if load_precedes_sample else loads[:-1]
     cumulative_load_time = np.concatenate(
         (
             np.asarray([0.0]),
-            np.cumsum(loads[:-1] * durations),
+            np.cumsum(interval_loads * durations),
         )
     )
     boundary_load_time: list[float] = []
@@ -222,7 +226,9 @@ def trace_fit_job(t, temp, Q, *, T_amb, init, sigma, n_delay, initial_load=None)
         if bracket_s > compatible_gap_s + _TIMESTAMP_TOLERANCE_S:
             raise ValueError("trace fit times contain an incompatible sampling gap")
         offset_s = float(boundary_s - elapsed_s[left_index])
-        boundary_load_time.append(float(cumulative_load_time[left_index]) + float(loads[left_index]) * offset_s)
+        boundary_load_time.append(
+            float(cumulative_load_time[left_index]) + float(interval_loads[left_index]) * offset_s
+        )
         fraction = offset_s / bracket_s
         boundary_temperature_c.append(
             float(temperatures[left_index]) + fraction * float(temperatures[right_index] - temperatures[left_index])
@@ -343,7 +349,7 @@ def trace_fit_job(t, temp, Q, *, T_amb, init, sigma, n_delay, initial_load=None)
     )
 
 
-def _fit_trace_segmented(t, temp, Q, *, T_amb, init, sigma, n_delay):
+def _fit_trace_segmented(t, temp, Q, *, T_amb, init, sigma, n_delay, load_precedes_sample: bool):
     from controller.runtime.model_fitting import fit_segmented_grey
 
     return fit_segmented_grey(
@@ -355,6 +361,7 @@ def _fit_trace_segmented(t, temp, Q, *, T_amb, init, sigma, n_delay):
             init=init,
             sigma=sigma,
             n_delay=n_delay,
+            load_precedes_sample=load_precedes_sample,
         )
     )
 
@@ -363,6 +370,7 @@ def _fit_mapping(outcome, *, T_amb, init, sigma, n_delay):
     from controller.runtime.model_fitting import GreyFitSuccess
 
     source = outcome.config if isinstance(outcome, GreyFitSuccess) else None
+    forecast_mse_c2 = outcome.metrics.forecast_mse_c2 if source is not None and outcome.metrics else None
     fitted = {
         "C_c": float(source.C_c if source is not None else init["C_c"]),
         "h_amb": float(source.h_amb if source is not None else init["h_amb"]),
@@ -371,6 +379,7 @@ def _fit_mapping(outcome, *, T_amb, init, sigma, n_delay):
         "theta": float(source.theta if source is not None else init["theta"]),
         "n_delay": int(n_delay),
         "T_amb": float(T_amb),
+        "fit_forecast_mse_c2": 0.0 if forecast_mse_c2 is None else forecast_mse_c2,
         "converged": source is not None,
         "nfev": int(outcome.nfev if source is not None else 0),
     }
@@ -399,7 +408,7 @@ def main():
     args = ap.parse_args()
 
     try:
-        t, temp, Q, recorded_ambient_c = _load_trace_calibration(
+        t, temp, Q, recorded_ambient_c, load_precedes_sample = _load_trace_calibration(
             cook_id=args.cook_id,
             session_id=args.session_id,
             database_path=args.database,
@@ -423,6 +432,7 @@ def main():
         init=init,
         sigma=sigma,
         n_delay=n_delay,
+        load_precedes_sample=load_precedes_sample,
     )
     fitted = _fit_mapping(
         outcome,

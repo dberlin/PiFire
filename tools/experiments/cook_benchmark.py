@@ -92,7 +92,10 @@ def _learn_plant(trace, overrides, max_duty):
     if isinstance(outcome, GreyFitError):
         return {"error": outcome.detail}
     return {
-        "parameters": {key: getattr(outcome.config, key) for key in FITTED_PARAMETER_KEYS},
+        "parameters": {
+            **{key: getattr(outcome.config, key) for key in FITTED_PARAMETER_KEYS},
+            "fit_forecast_mse_c2": (outcome.metrics.forecast_mse_c2 or 0.0) if outcome.metrics is not None else 0.0,
+        },
         "fit_blockers": list(outcome.rejection_reasons),
         "fit_rmse_f": outcome.rmse_c * 1.8,
         "effective_frames": outcome.sample_count,

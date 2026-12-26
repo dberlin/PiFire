@@ -40,7 +40,7 @@ def _trace_arrays() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     return time_s, temperature_c, load
 
 
-def _success() -> GreyFitSuccess:
+def _success(*, forecast_mse_c2: float | None = 2.25) -> GreyFitSuccess:
     time_s, temperature_c, load = _trace_arrays()
     job = update_mpc.trace_fit_job(
         time_s,
@@ -66,6 +66,7 @@ def _success() -> GreyFitSuccess:
         pooled=pooled,
         by_segment=(replace(pooled, segment_id="typed-trace-calibration"),),
         by_cook=(replace(pooled, cook_id="typed-trace-calibration"),),
+        forecast_mse_c2=forecast_mse_c2,
     )
     return GreyFitSuccess(
         request=job.request,
@@ -87,7 +88,7 @@ def _patch_cli(monkeypatch: pytest.MonkeyPatch, outcome: object) -> None:
     monkeypatch.setattr(
         update_mpc,
         "_load_trace_calibration",
-        lambda **_kwargs: (time_s, temperature_c, load, T_AMB),
+        lambda **_kwargs: (time_s, temperature_c, load, T_AMB, False),
     )
     monkeypatch.setattr(update_mpc, "_fit_trace_segmented", lambda *_args, **_kwargs: outcome)
 
@@ -142,11 +143,14 @@ def test_calibration_cli_reports_segmented_fit_quality_and_radiation_aware_respo
     assert "horizon" not in output.lower()
 
 
+@pytest.mark.parametrize(("forecast_mse_c2", "expected"), [(2.25, 2.25), (None, 0.0)])
 def test_calibration_json_carries_current_fit_verdict_and_config(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    forecast_mse_c2: float | None,
+    expected: float,
 ) -> None:
-    _patch_cli(monkeypatch, _success())
+    _patch_cli(monkeypatch, _success(forecast_mse_c2=forecast_mse_c2))
     monkeypatch.setattr(
         "sys.argv",
         ["update_mpc", "--cook", "calibration-cook", "--json"],
@@ -163,6 +167,7 @@ def test_calibration_json_carries_current_fit_verdict_and_config(
         "max_error_c": 2.5,
     }
     assert set(payload["config"]) == set(update_mpc.CONFIG_KEYS)
+    assert payload["config"]["fit_forecast_mse_c2"] == expected
     assert captured.err == ""
 
 
@@ -188,6 +193,7 @@ def test_calibration_json_reports_segmented_fit_failure_without_nonfinite_litera
         "rmse_c": None,
         "max_error_c": None,
     }
+    assert payload["config"]["fit_forecast_mse_c2"] == 0.0
     assert "ran out of evaluations" in captured.err
 
 

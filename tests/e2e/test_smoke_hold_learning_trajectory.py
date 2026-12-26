@@ -2069,8 +2069,8 @@ def test_sep10_changed_evidence_fit_recovery_reports_current_challenger(
     # observations omit warmup, so generate it through real Hold admission;
     # neither invent Smoke prehistory nor import the historical learning state.
     # Keep this recovery scenario's source/slot-paced delayed loop explicit.
-    # The normal 50 ms replay admits a challenger at the first prefix, correctly
-    # preventing further passive fits; it is not this failure/recovery stimulus.
+    # The normal 50 ms replay admits a challenger at the first prefix and
+    # misses this failure/recovery sequence. Stop still fits the final prefix.
     result = _assert_real_cook_hold_smoke(
         ds,
         monkeypatch,
@@ -2086,11 +2086,11 @@ def test_sep10_changed_evidence_fit_recovery_reports_current_challenger(
     assert result.replay_only_count == 8
     assert result.scored_delta == 81
     assert result.recorder_gap_reasons == ()
-    assert result.fit_terminal_statuses == ("succeeded", "failed", "succeeded")
+    assert result.fit_terminal_statuses == ("succeeded", "failed", "succeeded", "succeeded")
     assert result.fit_terminal_errors[0] is None
     assert result.fit_terminal_errors[1] is not None
     assert result.fit_terminal_errors[1].startswith("segment-warmup-incomplete:")
-    assert result.fit_terminal_errors[2] is None
+    assert result.fit_terminal_errors[2:] == (None, None)
     assert result.candidate_fit_accepted_count == 1
 
     stream = _load_real_cook_hold_stream("mpc-sep10", _SEP10_COOK_NAME)
@@ -2103,8 +2103,16 @@ def test_sep10_changed_evidence_fit_recovery_reports_current_challenger(
     ]
     rejected_request = fits[1].request_id
     recovered_request = fits[2].request_id
-    assert rejected_request != recovered_request
-    assert fits[1].fit_corpus_digest != fits[2].fit_corpus_digest
+    stop_request = fits[3].request_id
+    assert len({fit.request_id for fit in fits}) == 4
+    assert len({fit.fit_corpus_digest for fit in fits}) == 4
+    repository = LearningTrajectoryRepository(str(database_path))
+    for fit, scored_count in zip(fits, (37, 46, 53, 81), strict=True):
+        identity = repository.replay_fit(fit.request_id).identity
+        assert identity.corpus_digest == fit.fit_corpus_digest
+        (segment,) = identity.slices
+        assert segment.pre_roll_count == 8
+        assert segment.scored_count == scored_count
     assessments = [record.payload for record in records if record.event_kind is TraceEventKind.CANDIDATE_ASSESSMENT]
     assert any(
         assessment.decision_id == f"fit:{fits[0].request_id}"
@@ -2116,13 +2124,20 @@ def test_sep10_changed_evidence_fit_recovery_reports_current_challenger(
         assessment.decision_id == f"fit:{rejected_request}" and "fit-error" in assessment.rejection_reasons
         for assessment in assessments
     )
+    assert any(
+        assessment.decision_id == f"fit:{recovered_request}"
+        and assessment.fit_accepted
+        and assessment.rejection_reasons == ("superseded-by-newer-cumulative-fit",)
+        for assessment in assessments
+    )
     challenger = read_model_challenger()
     assert challenger is not None
-    assert challenger.fit_lineage.request_id == recovered_request
+    assert challenger.fit_lineage.request_id == stop_request
+    assert challenger.fit_corpus.corpus_digest == fits[3].fit_corpus_digest
     assert challenger.phase == "evaluating"
-    assert challenger.consecutive_wins < challenger.required_wins
+    assert challenger.consecutive_wins == 0
     assert challenger.fit_corpus.slices[0].pre_roll_count == 8
-    assert challenger.fit_corpus.slices[0].scored_count == 53
+    assert challenger.fit_corpus.slices[0].scored_count == 81
 
     checkpoint = ControllerModelStore().load("mpc")
     assert checkpoint is not None
@@ -2136,10 +2151,12 @@ def test_sep10_changed_evidence_fit_recovery_reports_current_challenger(
     ).as_dict()
     assert report["fit"]["status"] == "succeeded"
     assert report["fit"]["error"] is None
-    assert report["fit"]["request_id"] == recovered_request
+    assert report["fit"]["request_id"] == stop_request
+    assert report["candidate"]["challenger_id"] == challenger.challenger_id
     assert report["candidate"]["phase"] == "evaluating"
     assert report["candidate"]["assessment"] is None
-    assert report["decision_id"] != f"fit:{rejected_request}"
+    assert report["decision_id"] not in {f"fit:{rejected_request}", f"fit:{recovered_request}"}
+    assert "superseded-by-newer-cumulative-fit" not in report["blockers"]
     assert "fit-error" not in report["blockers"]
     assert "assessment-candidate-digest-mismatch" not in report["blockers"]
     assert report["errors"] == []

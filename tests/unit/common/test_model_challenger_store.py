@@ -15,14 +15,16 @@ from common import datastore
 from common.learning_trajectory import canonical_fit_corpus_digest, trajectory_json_value
 from common.model_evidence import (
     MODEL_EVIDENCE_SCHEMA_VERSION,
+    CandidateAssessmentEvidence,
     ChallengerRoundEvidence,
     EvidenceKind,
     ModelEvidenceRecord,
 )
-from common.mpc_learning import MPC_EVALUATION_RETRY_ROUNDS, MPC_FORECAST_HORIZON_SECONDS
+from common.mpc_learning import MPC_FORECAST_HORIZON_SECONDS
 from common.persistence.model_challenger import (
     ModelChallengerConflictError,
     ModelChallengerState,
+    challenger_supersession_evidence,
     compare_and_swap_model_challenger,
     complete_model_challenger_round,
     create_model_challenger,
@@ -184,6 +186,122 @@ def test_create_read_and_revision_cas_are_exact_idempotent_and_conflict_closed(
     assert read_model_challenger(database_path=database_path) == evaluating
 
 
+def _new_passive_fit(request_id: str = "fit-challenger-2") -> ModelChallengerState:
+    state = _state(phase="evaluating", candidate=_descriptor("fresh", theta=70.0, candidate_generation=6))
+    preparation = trajectory_json_value(state.fit_preparation)
+    assert isinstance(preparation, dict)
+    preparation["request_id"] = request_id
+    return replace(
+        state,
+        challenger_id="challenger-2",
+        fit_lineage=replace(state.fit_lineage, request_id=request_id),
+        fit_preparation=preparation,
+        created_ms=3_000,
+        updated_ms=3_000,
+    )
+
+
+def _replace_passive_fit(
+    state: ModelChallengerState, expected: ModelChallengerState, database_path: Path
+) -> ModelChallengerState:
+    evidence = challenger_supersession_evidence(
+        expected, state, session_id="evaluation-epoch-0", cook_id="cook-challenger"
+    )
+    return create_model_challenger(state, expected=expected, supersession=evidence, database_path=database_path)
+
+
+def test_new_fit_atomically_supersedes_only_the_exact_losing_challenger(database_path: Path) -> None:
+    initial = _state(phase="evaluating")
+    fresh = _new_passive_fit()
+    with pytest.raises(ModelChallengerConflictError):
+        _replace_passive_fit(fresh, initial, database_path)
+    create_model_challenger(initial, database_path=database_path)
+    loss = _round_evidence(initial, round_number=1, accepted=False)
+    retained = complete_model_challenger_round(
+        expected_revision=initial.revision, evidence=loss, database_path=database_path
+    )
+    for stale in (initial, replace(retained, challenger_id="another-challenger")):
+        with pytest.raises(ModelChallengerConflictError):
+            _replace_passive_fit(fresh, stale, database_path)
+    assert read_model_challenger(database_path=database_path) == retained
+    assert read_model_evidence(database_path=database_path) == [loss]
+    assert _replace_passive_fit(fresh, retained, database_path) == fresh
+    assert read_model_challenger(database_path=database_path) == fresh
+    recorded_loss, supersession = read_model_evidence(database_path=database_path)
+    assert recorded_loss == loss
+    assert supersession.model_digest == retained.candidate.model_digest
+    assert supersession.timestamp_ms == fresh.created_ms
+    assert isinstance(supersession.payload, CandidateAssessmentEvidence)
+    assert supersession.payload.decision_id == f"fit:{retained.fit_lineage.request_id}"
+    assert supersession.payload.rejection_reasons == ("superseded-by-newer-cumulative-fit",)
+
+
+@pytest.mark.parametrize(
+    "protected",
+    [
+        _state(phase="evaluating", origin=CandidateOrigin.OPERATOR_CALIBRATION, calibration_manifest=_manifest()),
+        _state(
+            phase="evaluating", evaluation_round=1, consecutive_wins=1, last_decision_id="win", last_evidence_id="1"
+        ),
+        _qualified(),
+        _state(phase="retired", retirement_reason="evaluation-contract-changed", retired_ms=1_000),
+    ],
+)
+def test_passive_fit_cannot_supersede_protected_authority(database_path: Path, protected: ModelChallengerState) -> None:
+    create_model_challenger(protected, database_path=database_path)
+    with pytest.raises(ModelChallengerConflictError):
+        _replace_passive_fit(_new_passive_fit(), protected, database_path)
+    assert read_model_challenger(database_path=database_path) == protected
+
+
+def test_replacement_requires_a_fresh_passive_evaluation_against_the_same_incumbent(database_path: Path) -> None:
+    current = create_model_challenger(_state(phase="evaluating"), database_path=database_path)
+    fresh = _new_passive_fit()
+    operator = _state(phase="evaluating", origin=CandidateOrigin.OPERATOR_CALIBRATION, calibration_manifest=_manifest())
+    changed = _state(phase="evaluating", incumbent=_descriptor("changed", theta=55.0, candidate_generation=4))
+    for invalid in (
+        replace(operator, challenger_id=fresh.challenger_id),
+        replace(changed, challenger_id=fresh.challenger_id),
+        replace(fresh, phase="built"),
+        replace(fresh, challenger_id=current.challenger_id),
+        replace(fresh, required_wins=1),
+        replace(fresh, revision=1),
+        replace(fresh, evaluation_epoch=1),
+        replace(fresh, evaluation_round=1, last_decision_id="old", last_evidence_id="old-evidence"),
+        replace(fresh, consecutive_wins=1),
+        replace(fresh, last_decision_id="old", last_evidence_id="old-evidence"),
+    ):
+        with pytest.raises(ModelChallengerConflictError):
+            _replace_passive_fit(invalid, current, database_path)
+    assert read_model_challenger(database_path=database_path) == current
+
+
+def test_replacement_cannot_reuse_previous_fit_request(database_path: Path) -> None:
+    current = create_model_challenger(_state(phase="evaluating"), database_path=database_path)
+    reused = _new_passive_fit(current.fit_lineage.request_id)
+    with pytest.raises(ModelChallengerConflictError):
+        _replace_passive_fit(reused, current, database_path)
+    assert read_model_challenger(database_path=database_path) == current
+    assert read_model_evidence(database_path=database_path) == []
+
+
+@pytest.mark.parametrize("write", ["UPDATE ON model_challenger_state", "INSERT ON model_evidence"])
+def test_failed_passive_supersession_keeps_previous_authority(database_path: Path, write: str) -> None:
+    current = create_model_challenger(_state(phase="evaluating"), database_path=database_path)
+    connection = sqlite3.connect(database_path)
+    try:
+        connection.execute(
+            f"""CREATE TRIGGER fail_supersession BEFORE {write}
+                BEGIN SELECT RAISE(ABORT, 'injected supersession failure'); END"""
+        )
+    finally:
+        connection.close()
+    with pytest.raises(sqlite3.IntegrityError, match="injected supersession failure"):
+        _replace_passive_fit(_new_passive_fit(), current, database_path)
+    assert read_model_challenger(database_path=database_path) == current
+    assert read_model_evidence(database_path=database_path) == []
+
+
 def test_legacy_v1_challenger_round_trips_and_appends_evidence_after_restart(
     database_path: Path,
 ) -> None:
@@ -281,11 +399,13 @@ def test_complete_round_appends_current_evidence_and_progress_atomically(
     )
 
 
-def test_loss_retains_exact_challenger_but_requires_two_new_wins(database_path: Path) -> None:
+@pytest.mark.parametrize("prior_losses", [0, 32])
+def test_loss_retains_exact_challenger_but_requires_two_new_wins(database_path: Path, prior_losses: int) -> None:
     initial = create_model_challenger(_state(phase="evaluating"), database_path=database_path)
     current = initial
     records = []
-    for number, (accepted, wins) in enumerate(((True, 1), (False, 0), (True, 1), (True, 2)), start=1):
+    rounds = ((False, 0),) * prior_losses + ((True, 1), (False, 0), (True, 1), (True, 2))
+    for number, (accepted, wins) in enumerate(rounds, start=1):
         evidence = _round_evidence(current, round_number=number, accepted=accepted)
         assert isinstance(evidence.payload, ChallengerRoundEvidence)
         records.append(evidence)
@@ -315,50 +435,29 @@ def test_loss_retains_exact_challenger_but_requires_two_new_wins(database_path: 
     assert qualified.phase == "qualified"
 
 
-@pytest.mark.parametrize("wins_after_limit", [False, True])
-def test_retry_limit_retires_only_a_loss_after_the_last_retry(database_path: Path, wins_after_limit: bool) -> None:
-    limit = MPC_EVALUATION_RETRY_ROUNDS
-    current = create_model_challenger(
-        _state(
-            phase="evaluating",
-            revision=limit - 1,
-            evaluation_round=limit - 1,
-            last_decision_id="previous-decision",
-            last_evidence_id="previous-evidence",
-        ),
-        database_path=database_path,
-    )
+def test_explicit_retirement_after_loss_prevents_further_rounds(database_path: Path) -> None:
+    initial = create_model_challenger(_state(phase="evaluating"), database_path=database_path)
+    loss = _round_evidence(initial, round_number=1, accepted=False)
     retained = complete_model_challenger_round(
-        expected_revision=current.revision,
-        evidence=_round_evidence(current, round_number=limit, accepted=False),
+        expected_revision=initial.revision, evidence=loss, database_path=database_path
+    )
+    retired = retire_model_challenger(
+        expected_revision=retained.revision,
+        reason="evaluation-contract-changed",
+        retired_ms=3_000,
         database_path=database_path,
     )
-    assert retained.phase == "evaluating"
-    evidence = _round_evidence(retained, round_number=limit + 1, accepted=wins_after_limit)
-    progressed = complete_model_challenger_round(
-        expected_revision=retained.revision, evidence=evidence, database_path=database_path
-    )
-    assert read_model_challenger(database_path=database_path) == progressed
-    assert progressed.evaluation_round == limit + 1
-    assert progressed.last_evidence_id == evidence.evidence_id
-    if wins_after_limit:
-        assert progressed.phase == "evaluating"
-        assert progressed.consecutive_wins == 1
-        second = complete_model_challenger_round(
-            expected_revision=progressed.revision,
-            evidence=_round_evidence(progressed, round_number=limit + 2),
+    assert retired.phase == "retired"
+    assert retired.retirement_reason == "evaluation-contract-changed"
+    assert retired.retired_ms == 3_000
+    with pytest.raises(ModelChallengerConflictError, match="not evaluating"):
+        complete_model_challenger_round(
+            expected_revision=retired.revision,
+            evidence=_round_evidence(retired, round_number=2),
             database_path=database_path,
         )
-        qualified = qualify_model_challenger(
-            expected_revision=second.revision, qualified_ms=3_000, database_path=database_path
-        )
-        assert qualified.phase == "qualified"
-    else:
-        assert progressed.phase == "retired"
-        assert progressed.retirement_reason == "evaluation-lost"
-        assert progressed.retired_ms == evidence.timestamp_ms
-        assert progressed.consecutive_wins == 0
-        assert read_model_evidence(database_path=database_path)[-1] == evidence
+    assert read_model_challenger(database_path=database_path) == retired
+    assert read_model_evidence(database_path=database_path) == [loss]
 
 
 @pytest.mark.parametrize("failing_table", ["model_evidence", "model_challenger_state"])

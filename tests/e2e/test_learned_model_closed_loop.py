@@ -27,11 +27,12 @@ from common.control_trace import (
 )
 from common.controller_model_state import ControllerModelStore
 from common.learning_trajectory import TrajectoryBreakReason
-from common.mpc_learning import MPC_EVALUATION_RETRY_ROUNDS, MPC_FORECAST_HORIZON_SECONDS, forecast_horizon_spec
+from common.model_evidence import ChallengerRoundEvidence, EvidenceKind
+from common.mpc_learning import MPC_FORECAST_HORIZON_SECONDS, forecast_horizon_spec
 from common.persistence.control_trace import read_control_trace_cook
 from common.persistence.learning_trajectory import LearningTrajectoryRepository
-from common.persistence.model_challenger import read_model_challenger
-from common.persistence.model_evidence import read_model_activation
+from common.persistence.model_challenger import ModelChallengerState, read_model_challenger
+from common.persistence.model_evidence import read_model_activation, read_model_evidence
 from controller.acados import GreyBoxMPCConfig
 from controller.applied_output import AppliedOutput, FrameFeedbackDisposition, OutputSource
 from controller.grey_box import GreyBoxPredictionAdapter
@@ -83,6 +84,8 @@ _FRAME_MS = _FRAME_SECONDS * 1_000
 _WALL_OFFSET_MS = 1_800_000_000_000
 _PULSE_LEVELS = (4, 10, 16)
 _LEVEL_DWELL_FRAMES = 8
+# Exercise a fresh decision after the former round-31 retirement.
+_REJECTION_CAMPAIGN_ROUNDS = 32
 
 
 def _digest(value: str) -> str:
@@ -580,6 +583,30 @@ class _Qualification:
     held_out_seeds: tuple[int, ...]
 
 
+def _assert_retained_rejection(challenger: ModelChallengerState) -> None:
+    assert challenger.phase == "evaluating"
+    assert challenger.retirement_reason is None
+    assert challenger.consecutive_wins == 0
+    assert challenger.evaluation_round >= _REJECTION_CAMPAIGN_ROUNDS
+    decisions = set()
+    for record in read_model_evidence(kind=EvidenceKind.CHALLENGER_ROUND):
+        payload = record.payload
+        assert isinstance(payload, ChallengerRoundEvidence)
+        if payload.challenger_id != challenger.challenger_id or payload.evaluation_epoch != challenger.evaluation_epoch:
+            continue
+        assert payload.evaluation_round == len(decisions) + 1
+        assert payload.decision_id not in decisions
+        decisions.add(payload.decision_id)
+        assert payload.candidate_digest == challenger.candidate.model_digest
+        assert payload.incumbent_digest == challenger.incumbent.model_digest
+        assert payload.completed_horizon_seconds == MPC_FORECAST_HORIZON_SECONDS
+        if payload.evaluation_round == challenger.evaluation_round:
+            assert not payload.accepted
+            assert payload.decision_id == challenger.last_decision_id
+            assert record.evidence_id == challenger.last_evidence_id
+    assert len(decisions) == challenger.evaluation_round
+
+
 def _attempt_production_qualification(
     corpus: _TrainingCorpus,
     plant_type: type[GrillSim],
@@ -712,20 +739,21 @@ def _attempt_production_qualification(
                 assert challenger.challenger_id == initial.challenger_id
                 assert challenger.candidate == initial.candidate
                 assert challenger.evaluation_epoch == initial.evaluation_epoch
-                assert corpus.core.active_control_pair.descriptor.role_generation == 0
+                assert challenger.phase == "evaluating"
+                assert corpus.core.active_control_pair.descriptor == initial.incumbent
                 if challenger.evaluation_round == 1:
-                    assert challenger.phase == "evaluating"
                     assert challenger.consecutive_wins == 0
                     assert challenger.last_decision_id is not None
                     first_loss = challenger.last_decision_id
                 elif challenger.evaluation_round > 1:
                     assert first_loss is not None
                     assert challenger.last_decision_id != first_loss
+                    if challenger.evaluation_round >= _REJECTION_CAMPAIGN_ROUNDS and not challenger.consecutive_wins:
+                        _assert_retained_rejection(challenger)
+                        break
             if challenger is not None and challenger.phase == "activating":
                 break
             if challenger is not None and challenger.phase == "retired":
-                if not held_out_decision.accepted:
-                    break
                 assert corpus.runner.schedule_corpus_fit(CandidateOrigin.PASSIVE_ONLINE)
                 challenger = wait_for_evaluating_challenger()
     if held_out_decision.accepted:
@@ -1212,28 +1240,17 @@ def _transplant_failure(
                 or durable.revision > initial_challenger.revision
             )
         )
-        organically_rejected = (
-            progressed
-            and durable is not None
-            and durable.phase == "retired"
-            and durable.retirement_reason == "evaluation-lost"
-            and durable.evaluation_round > MPC_EVALUATION_RETRY_ROUNDS
-            and durable.consecutive_wins == 0
-        )
-        if not progressed:
+        if not progressed or durable is None:
             return (
                 "installation-mismatched checkpoint was discarded instead of retained "
                 "as an inert challenger for passive current-plant revalidation"
             )
-        if final_digest == checkpoint_identity[0] and (
-            durable is None or durable.consecutive_wins != durable.required_wins
-        ):
-            return "transplanted checkpoint became active without consecutive causal wins"
-        if final_digest != checkpoint_identity[0] and not organically_rejected:
-            return (
-                "passive transplant revalidation completed without either activating "
-                "the qualified learned digest or recording a durable organic rejection"
-            )
+        if final_digest == checkpoint_identity[0]:
+            if durable.consecutive_wins != durable.required_wins:
+                return "transplanted checkpoint became active without consecutive causal wins"
+        else:
+            assert final_digest == durable.incumbent.model_digest
+            _assert_retained_rejection(durable)
     finally:
         learning.finish_teardown(generation=0)
         runner.stop()
@@ -1293,9 +1310,9 @@ def test_production_gates_qualify_only_on_strict_held_out_prediction(
             assert not prediction.accepted, qualification.blocker
             assert qualification.blocker is not None
             blocker = json.loads(qualification.blocker)
-            assert blocker["challenger"]["phase"] == "retired"
-            assert blocker["challenger"]["retirement_reason"] == "evaluation-lost"
-            assert blocker["challenger"]["round"] > MPC_EVALUATION_RETRY_ROUNDS
+            assert blocker["challenger"]["phase"] == "evaluating"
+            assert blocker["challenger"]["retirement_reason"] is None
+            assert blocker["challenger"]["round"] >= _REJECTION_CAMPAIGN_ROUNDS
             assert blocker["challenger"]["wins"] == 0
             assert blocker["activation"] is None
             assert expected_blockers

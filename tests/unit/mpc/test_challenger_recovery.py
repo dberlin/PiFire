@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from common import datastore
 from common.learning_trajectory import trajectory_json_value
 from common.persistence.model_challenger import (
     ModelChallengerState,
@@ -19,12 +21,26 @@ from common.persistence.model_challenger import (
 from common.persistence.model_evidence import read_model_activation
 from controller.model_learning.activation import ActivationPhase, PreparedActivationRecord
 from controller.model_learning.contracts import ActivationPolicy, CandidateOrigin
+from controller.runtime.model_fitting import (
+    CandidatePreparation,
+    GreyFitSuccess,
+    fit_segmented_grey,
+    segmented_corpus_fit_job,
+)
 from tests.unit.common._model_challenger_helpers import (
     _corpus,
     _descriptor,
     _manifest,
     _qualified,
     _state,
+)
+from tests.unit.mpc._grey_learning_runtime_helpers import (
+    _automatic_candidate,
+    _close_prepared_candidate,
+    _CorpusRepositoryProbe,
+    _harness,
+    _reopened_replayable_passive_corpus,
+    _seed_durable_challenger,
 )
 from tests.unit.mpc._grey_online_helpers import (
     _frame,
@@ -132,6 +148,86 @@ def test_restart_retires_challenger_from_previous_evaluation_contract(
     assert retired.phase == "retired"
     assert retired.retirement_reason == "evaluation-contract-changed"
     assert retired.consecutive_wins == 1
+
+
+@pytest.mark.parametrize("mismatch", [None, "id", "revision", "reason", "missing"])
+def test_restart_accepts_only_the_exact_committed_passive_replacement(ds, tmp_path: Path, mismatch: str | None) -> None:
+    repository, partition = _reopened_replayable_passive_corpus(tmp_path)
+
+    def harness():
+        return _harness(
+            trajectory_repository=_CorpusRepositoryProbe(repository),
+            fit_partition_digest=lambda: partition,
+            learning_enabled=True,
+        )
+
+    source = harness()
+    target = harness()
+    snapshot = repository.snapshot_fit_corpus(partition)
+
+    def prepare() -> CandidatePreparation:
+        item, _, _ = _automatic_candidate(source, fit_corpus=snapshot.identity)
+        return CandidatePreparation.accepted_for_test(
+            candidate=item.candidate,
+            candidate_pair=item.candidate_pair,
+            incumbent_pair=item.incumbent_pair,
+            timing=item.timing,
+        )
+
+    previous = prepare()
+    incoming = prepare()
+    try:
+        learning = source.runtime._learning
+        assert learning is not None
+        learning._adopt_preparation(previous)
+        _seed_durable_challenger(source, previous, phase="evaluating")
+        checkpoint = source.runtime.get_model_snapshot()
+        assert checkpoint is not None
+        authority = checkpoint["challenger_authority"]
+        assert authority is not None
+
+        request = replace(incoming.candidate.request, request_id="b" * 64)
+        source.runtime._record_corpus_fit_request(repository, snapshot, request)
+        fitted = fit_segmented_grey(
+            segmented_corpus_fit_job(snapshot, request, source.activation.active_pair.solver.config)
+        )
+        assert isinstance(fitted, GreyFitSuccess)
+        incoming = replace(incoming, candidate=fitted)
+        repository.complete_fit(request.request_id, candidate_digest=incoming.candidate_digest, error=None)
+        successor = source.runtime._persist_durable_challenger(learning, incoming, supersedes=previous)
+
+        if mismatch == "id":
+            authority["challenger_id"] = "unrelated"
+        elif mismatch == "revision":
+            authority["revision"] += 1
+        elif mismatch == "missing":
+            datastore.execute_write("DELETE FROM model_evidence WHERE kind='candidate_assessment'")
+        elif mismatch == "reason":
+            datastore.execute_write(
+                """UPDATE model_evidence SET payload=json_set(payload, '$.rejection_reasons[0]', 'fit-error')
+                   WHERE kind='candidate_assessment'"""
+            )
+
+        assert target.runtime.restore_model(checkpoint)
+        recovered = read_model_challenger()
+        assert recovered is not None
+        assert recovered.challenger_id == successor.challenger_id
+        if mismatch is None:
+            assert recovered.phase == "evaluating"
+            assert recovered.evaluation_epoch == 1
+            assert recovered.fit_lineage == successor.fit_lineage
+            restored = target.runtime._learning
+            assert restored is not None and restored.prepared is not None
+            assert restored.prepared.candidate_digest == incoming.candidate_digest
+        else:
+            assert recovered.phase == "retired"
+            assert recovered.retirement_reason == "checkpoint-reference-mismatch"
+    finally:
+        _close_prepared_candidate(incoming)
+        target.runtime.close()
+        target.activation.close()
+        source.runtime.close()
+        source.activation.close()
 
 
 @pytest.mark.parametrize("wins", [0, 1])

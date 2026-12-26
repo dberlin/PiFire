@@ -365,10 +365,13 @@ class GreyFitMetrics:
     pooled: GreyFitMetric
     by_segment: tuple[GreyFitMetric, ...]
     by_cook: tuple[GreyFitMetric, ...]
+    forecast_mse_c2: float | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.pooled, GreyFitMetric):
             raise TypeError("pooled must be a GreyFitMetric")
+        if self.forecast_mse_c2 is not None and _finite(self.forecast_mse_c2, "forecast_mse_c2") < 0:
+            raise ValueError("forecast_mse_c2 must be non-negative")
         by_segment = tuple(self.by_segment)
         by_cook = tuple(self.by_cook)
         if not by_segment or not all(
@@ -712,8 +715,16 @@ def _grouped_metrics(
     job: GreyFitJob,
     predicted: tuple[Any, ...],
     masks: tuple[Any, ...],
+    capacity: float,
 ) -> GreyFitMetrics:
     import numpy as np
+
+    from common.mpc_learning import MPC_FORECAST_HORIZONS
+
+    horizon = MPC_FORECAST_HORIZONS[0]
+    lag = horizon.observation_frames
+    forecast_sse = 0.0
+    forecast_count = 0
 
     errors_by_segment: list[Any] = []
     temperatures_by_segment: list[Any] = []
@@ -726,6 +737,16 @@ def _grouped_metrics(
         errors = (trajectory - segment.scored_temperature_c)[mask]
         temperatures = segment.scored_temperature_c[mask]
         loads = segment.scored_load[mask]
+        # Warm-up masks select one contiguous suffix per segment. Re-anchor
+        # each forecast at its observed probe, keeping delivered fuel and the
+        # simulated delay chain. The initial offset decays with local losses
+        # (exact for linear losses, first-order for radiation).
+        if len(errors) > lag:
+            slope = job.config.h_amb + 4 * job.config.sigma * (temperatures[:-lag] + 273.15) ** 3
+            decay = np.exp(-slope * horizon.seconds / capacity)
+            misses = errors[lag:] - errors[:-lag] * decay
+            forecast_sse += float(misses @ misses)
+            forecast_count += len(misses)
         errors_by_segment.append(errors)
         temperatures_by_segment.append(temperatures)
         loads_by_segment.append(loads)
@@ -755,7 +776,12 @@ def _grouped_metrics(
         )
         for cook_id, (error_parts, temperature_parts, load_parts) in cook_parts.items()
     ]
-    return GreyFitMetrics(pooled=pooled, by_segment=tuple(by_segment), by_cook=tuple(by_cook))
+    return GreyFitMetrics(
+        pooled=pooled,
+        by_segment=tuple(by_segment),
+        by_cook=tuple(by_cook),
+        forecast_mse_c2=forecast_sse / forecast_count if forecast_count else None,
+    )
 
 
 def _identifiability_columns(
@@ -936,13 +962,13 @@ def compare_segmented_grey(
         raise ValueError(f"segment-warmup-incomplete:{warmup_excluded_segment_ids[0]}")
     candidate_metrics, identifiability = _metrics_with_identifiability(
         job,
-        _grouped_metrics(job, candidate_prediction, common_masks),
+        _grouped_metrics(job, candidate_prediction, common_masks, candidate.C_c),
         candidate_parameters,
         common_masks,
     )
     incumbent_metrics, _ = _metrics_with_identifiability(
         job,
-        _grouped_metrics(job, incumbent_prediction, common_masks),
+        _grouped_metrics(job, incumbent_prediction, common_masks, incumbent.C_c),
         incumbent_parameters,
         common_masks,
     )
@@ -1241,17 +1267,7 @@ def fit_segmented_grey(job: GreyFitJob) -> GreyFitSuccess | GreyFitError:
     from controller.mpc_config import learned_residual_weight
 
     fitted = dict(zip(FITTED_PARAMETERS, parameters, strict=True))
-    candidate = replace(
-        job.config,
-        **fitted,
-        residual_weight=learned_residual_weight(
-            capacity=fitted["C_c"],
-            heat_gain=fitted["K_Q"],
-            delay_s=fitted["theta"],
-            horizon_steps=job.config.horizon_steps,
-            temperature_weight=job.config.temperature_weight,
-        ),
-    )
+    candidate = replace(job.config, **fitted)
     try:
         comparison = compare_segmented_grey(
             job,
@@ -1268,6 +1284,17 @@ def fit_segmented_grey(job: GreyFitJob) -> GreyFitSuccess | GreyFitError:
             ),
         )
     candidate_metrics = comparison.metrics
+    candidate = replace(
+        candidate,
+        residual_weight=learned_residual_weight(
+            capacity=candidate.C_c,
+            heat_gain=candidate.K_Q,
+            delay_s=candidate.theta,
+            horizon_steps=candidate.horizon_steps,
+            temperature_weight=candidate.temperature_weight,
+            forecast_mse_c2=candidate_metrics.forecast_mse_c2,
+        ),
+    )
     incumbent_metrics = comparison.incumbent_metrics
     common_masks = comparison.effective_masks
     warmup_excluded_segment_ids = comparison.warmup_excluded_segment_ids
@@ -1569,8 +1596,9 @@ def persistent_corpus_trigger(
     snapshot: Any,
     *,
     config: TriggerConfig | None = None,
+    after_scored: dict[str, int] | None = None,
 ) -> TriggerDecision:
-    """Evaluate passive-fit readiness over durable scored rows by segment."""
+    """Evaluate passive-fit readiness over all scored rows or just newly appended support."""
     from common.persistence.learning_trajectory import FitCorpusSnapshot
 
     resolved = TriggerConfig() if config is None else config
@@ -1578,7 +1606,15 @@ def persistent_corpus_trigger(
         raise TypeError("snapshot must be a FitCorpusSnapshot")
     if not isinstance(resolved, TriggerConfig):
         raise TypeError("config must be a TriggerConfig")
-    frames = tuple(frame for segment in snapshot.segments for frame in segment.scored_hold_frames)
+    frames = tuple(
+        frame
+        for segment in snapshot.segments
+        for frame in (
+            segment.scored_hold_frames
+            if after_scored is None
+            else itertools.islice(segment.scored_hold_frames, after_scored.get(segment.segment_id, 0), None)
+        )
+    )
     loads = tuple(float(frame.normalized_combustion_load) for frame in frames)
     if loads:
         mean = sum(loads) / len(loads)
@@ -1587,11 +1623,7 @@ def persistent_corpus_trigger(
     else:
         input_variance = 0.0
         input_levels = 0
-    observed_duration_s = sum(
-        (frame.monotonic_end_ms - frame.monotonic_start_ms) / 1_000.0
-        for segment in snapshot.segments
-        for frame in segment.scored_hold_frames
-    )
+    observed_duration_s = sum((frame.monotonic_end_ms - frame.monotonic_start_ms) / 1_000.0 for frame in frames)
     if observed_duration_s < resolved.min_effective_duration_s:
         return TriggerDecision(
             False,
@@ -2091,6 +2123,7 @@ class GreyLearningDelivery:
     stale_reasons: tuple[str, ...]
     preparation: CandidatePreparation | None
     blockers: tuple[str, ...] = ()
+    supersedes: CandidatePreparation | None = None
 
 
 class GreyLearningOrchestrator:
@@ -2148,6 +2181,7 @@ class GreyLearningOrchestrator:
         self._started = False
         self._ownership_transferred = False
         self._forced_stale_request_id: str | None = None
+        self._pending_supersession: CandidatePreparation | None = None
 
     @property
     def pending_request(self) -> FitRequest | None:
@@ -2235,7 +2269,9 @@ class GreyLearningOrchestrator:
         *,
         persist: Callable[[], None],
     ) -> tuple[FitSubmission, bool]:
-        """Reserve the worker before releasing an older prepared candidate."""
+        """Keep passive evaluation live until a different fit clears preparation and persistence."""
+        from controller.model_learning.contracts import CandidateOrigin
+
         if not isinstance(job, GreyFitJob):
             raise TypeError("job must be a GreyFitJob")
         if not callable(persist):
@@ -2250,6 +2286,9 @@ class GreyLearningOrchestrator:
         if ownership_transferred:
             self._release_prepared()
             self._reset_prepared_evaluation()
+            return submission, False
+        if job.request.origin is CandidateOrigin.PASSIVE_ONLINE:
+            self._pending_supersession = expected
             return submission, False
         try:
             persist()
@@ -2403,6 +2442,8 @@ class GreyLearningOrchestrator:
             return None
         request = self._pending_request
         self._pending_request = None
+        supersedes = self._pending_supersession
+        self._pending_supersession = None
         forced_stale = (
             ("candidate-supersession-persistence-failed",)
             if self._forced_stale_request_id == request.request_id
@@ -2431,6 +2472,11 @@ class GreyLearningOrchestrator:
             return GreyLearningDelivery(message, (), None, success.rejection_reasons)
         if success.identifiability < self.trigger_config.min_identifiability:
             return GreyLearningDelivery(message, (), None, ("identifiability",))
+        if supersedes is not None:
+            if not self._can_supersede_prepared_candidate(supersedes) or self._consecutive_wins:
+                return GreyLearningDelivery(message, ("challenger-progressed",), None)
+            if result.candidate_digest == supersedes.candidate_digest:
+                return GreyLearningDelivery(message, (), None, ("unchanged-candidate",))
         prepared = prepare_candidate_off_path(
             success,
             incumbent_pair=self.incumbent_pair,
@@ -2438,6 +2484,14 @@ class GreyLearningOrchestrator:
             controller_factory=self.controller_factory,
             timing_probe=self.timing_probe,
         )
+        if supersedes is not None:
+            # The lifecycle owner must commit the exact old → new lineage
+            # before taking the rolling evaluator away from the old pair.
+            return GreyLearningDelivery(message, (), prepared, supersedes=supersedes if prepared.accepted else None)
+        self._adopt_preparation(prepared)
+        return GreyLearningDelivery(message, (), prepared)
+
+    def _adopt_preparation(self, prepared: CandidatePreparation) -> None:
         with self._candidate_lock:
             self._release_candidate_locked()
             self._reset_prepared_evaluation()
@@ -2445,11 +2499,11 @@ class GreyLearningOrchestrator:
             if prepared.accepted:
                 from controller.model_learning.evaluation import CausalForecastEvaluator
 
+                request = prepared.candidate.request
                 self._evaluator = CausalForecastEvaluator(
                     role_generation=request.parent_incumbent_generation,
                     candidate_generation=request.candidate_generation,
                 )
-        return GreyLearningDelivery(message, (), prepared)
 
     def restore_persisted_challenger(
         self,

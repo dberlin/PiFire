@@ -310,12 +310,13 @@ def _realized_combustion_load(output: AppliedOutputPayload) -> float:
 
 @dataclass(frozen=True, slots=True)
 class CalibrationSample:
-    """One trusted legacy calibration sample in the session's canonical unit."""
+    """A temperature and its delivered load, measured at the frame end or update start."""
 
     time_s: float
     temp_c: float
     combustion_load: float
     ambient_c: float
+    load_precedes_sample: bool
 
 
 def calibration_samples(records: Iterable[ControlTraceRecord]) -> tuple[CalibrationSample, ...]:
@@ -351,6 +352,7 @@ def calibration_samples(records: Iterable[ControlTraceRecord]) -> tuple[Calibrat
                 frame.temp_c,
                 frame.realized_q,
                 frame.ambient_c,
+                load_precedes_sample=True,
             )
             for frame in exact_frames
         )
@@ -596,6 +598,7 @@ def calibration_samples(records: Iterable[ControlTraceRecord]) -> tuple[Calibrat
             _to_c(update.measured_temperature, session.temperature_unit),
             realized_load(complete_outputs[update.result_revision]),
             ambient_c,
+            load_precedes_sample=False,
         )
         for _, update in paired_updates
     )

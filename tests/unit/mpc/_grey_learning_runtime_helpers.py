@@ -442,7 +442,7 @@ def _descriptor() -> GreyControlPairDescriptor:
 
 def _harness(
     *,
-    fit_worker_factory=GreyFitWorker,
+    fit_worker_factory: type[GreyFitWorker | _CorpusWorker] = GreyFitWorker,
     learning_enabled: bool = False,
     solver_factory=_ProbeSolver,
     estimator_factory: type[_Estimator] | None = _Estimator,
@@ -919,7 +919,7 @@ def _reopened_ready_passive_corpus(tmp_path):
     return repository, ready.fit_partition_digest
 
 
-def _reopened_replayable_passive_corpus(tmp_path):
+def _reopened_replayable_passive_corpus(tmp_path, *, probe_noise_c: float = 0.0):
     database_path = tmp_path / "grey-learning-passive-replay.sqlite"
     repository = LearningTrajectoryRepository(str(database_path))
     config = GreyBoxMPCConfig(
@@ -979,7 +979,7 @@ def _reopened_replayable_passive_corpus(tmp_path):
         scored = tuple(
             replace(
                 frame,
-                chamber_temperature_c=float(temperature),
+                chamber_temperature_c=float(temperature) + (probe_noise_c if frame.sequence % 2 else -probe_noise_c),
                 ambient_temperature_c=config.T_amb,
                 delivered_auger_on_seconds=load * FIT_CADENCE_S,
                 realized_auger_duty=load,

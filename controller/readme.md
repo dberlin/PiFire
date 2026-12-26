@@ -135,8 +135,10 @@ the target or changing it clears the old trend.
 
 Separately, MPC can correct persistent high readings by up to 5°F after
 two minutes of stable readings. It uses the larger correction, never adds
-them together, and never raises the requested target. A large temperature
-excursion or setpoint change clears the steady correction. Both require fresh probe
+them together, and never raises the requested target. When the pit runs cold,
+MPC releases the steady correction without waiting for two more minutes of
+stable readings. A large temperature excursion or setpoint change clears the
+steady correction. Both require fresh probe
 samples and independent confirmation of the auger pulses. Unconfirmed fuel,
 manual fan control, changes in PWM ownership or calibration return control to
 unadjusted MPC. Overshoot is still possible. The control trace records any
@@ -155,6 +157,19 @@ new admitted frame evidence is available, including when bounded retention repla
 older observations without increasing the total count. Repeated requests over an
 unchanged frame prefix do not repeat the same failed fit. A later completed fit
 replaces the previous fit error in the learning report.
+
+A losing forecast round resets the win streak, not the candidate. MPC can
+keep evaluating the same model as new readings arrive, until a newer fit
+replaces it or its evidence becomes invalid. It still takes two consecutive
+winning rounds to qualify.
+
+A fitted model that misses the pit temperature over 100 seconds puts less
+weight on its estimated steady fuel rate. The fit uses recorded fuel delivery
+and warmed readings from the same uninterrupted segment. It keeps the
+compensation for pellet delay beyond the prediction window. Without enough
+history, MPC uses the thermal parameters alone. The calibration tool includes
+the measured error in its settings output so an imported fit uses the same
+weight as an online fit.
 
 Leading-Hold seed warm-up advances only on accepted, valid, continuous replay
 frames. It has one absolute 300-second monotonic deadline, starting when warm-up

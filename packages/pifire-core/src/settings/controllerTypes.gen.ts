@@ -84,6 +84,7 @@ type EstRMeas = number;
 type Estimator = "ekf" | "kf";
 type FanMaxPct = number;
 type FanMinPct = number;
+type FitForecastMseC2 = number;
 type HAmb = number;
 type NHorizon = number;
 type Sigma = number;
@@ -513,6 +514,7 @@ export interface MpcConfig {
   estimator?: Estimator;
   fan_max_pct?: FanMaxPct;
   fan_min_pct?: FanMinPct;
+  fit_forecast_mse_c2?: FitForecastMseC2;
   h_amb?: HAmb;
   n_horizon?: NHorizon;
   sigma?: Sigma;

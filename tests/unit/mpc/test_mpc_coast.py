@@ -227,6 +227,28 @@ def test_plateau_bias_needs_stable_delivery_and_cannot_raise_the_target():
         assert governor.reference(101, 103) == 103
 
 
+def test_cool_readings_unwind_an_existing_trim_before_the_old_window_is_stable_again():
+    governor = _governor()
+    reference = governor.reference(102, 100)
+    for t in range(5, 605, 5):
+        if not t % 20:
+            governor.observe(_frame(t, 0.2))
+        reference = governor.reference(102, 100)
+    assert reference == pytest.approx(100 - 5 / 1.8)
+
+    # The 4 C swing invalidates the stable-high window, but isn't a lid drop.
+    # A cold reading should release existing trim immediately, not wait 120 s.
+    for t in range(605, 845, 5):
+        if not t % 20:
+            governor.observe(_frame(t, 0.2))
+        previous = reference
+        reference = governor.reference(98, 100)
+        assert previous <= reference <= 100
+        if t == 605:
+            assert reference - previous == pytest.approx(2 * 5 / 120)
+    assert reference == 100
+
+
 def test_plateau_correction_is_not_carried_through_a_drop_or_takeover():
     governor = _governor()
     for t in range(0, 405, 5):

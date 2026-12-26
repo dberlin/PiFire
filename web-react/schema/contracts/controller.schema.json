@@ -1066,6 +1066,11 @@
           "title": "Fan Min Pct",
           "type": "number"
         },
+        "fit_forecast_mse_c2": {
+          "default": 0.0,
+          "title": "Fit Forecast Mse C2",
+          "type": "number"
+        },
         "h_amb": {
           "default": 0.5,
           "title": "H Amb",

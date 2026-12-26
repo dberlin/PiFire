@@ -340,6 +340,54 @@ def test_segmented_result_differs_from_illegal_concatenation_across_a_gap(
     assert float(np.sqrt(np.mean(illegal_error[illegal_mask] ** 2))) > 5.0
 
 
+def test_only_within_segment_warmed_forecast_errors_discount_the_timing_cost(monkeypatch):
+    config = _config(theta=125.0)
+    segments = []
+    for i, offset in enumerate((1.0, -2.0)):
+        segment = _segment(
+            f"hold-{i}",
+            f"cook-{i}",
+            config=config,
+            sequence_start=20 * i,
+            scored_load=(0.2, 0.8, 0.3, 0.7) * 3,
+            pre_roll_load=(0.2,) * 15,
+        )
+        simulated = fitting._simulate_segments(_job((segment,), config), (900.0, 420.0, 125.0))
+        assert simulated is not None
+        # Four rows are warming. Of eight remaining readings, the last
+        # three have an independent 100-second origin in this same Hold.
+        initial_error = 3.0
+        inherited = initial_error * math.exp(-config.h_amb * 100 / config.C_c)
+        errors = np.array([30.0] * 4 + [initial_error] * 5 + [inherited + offset] * 3)
+        segments.append(replace(segment, scored_temperature_c=simulated[0] + errors))
+    _pin_optimizer(monkeypatch, config)
+    result = fit_segmented_grey(_job(tuple(segments), config))
+    assert isinstance(result, GreyFitSuccess) and result.metrics is not None
+    assert result.metrics.forecast_mse_c2 == pytest.approx(2.5)
+    confidence = (5 / 1.8) ** 2 / ((5 / 1.8) ** 2 + 2.5)
+    assert result.config.residual_weight == pytest.approx((420 / 900) ** 2 * (25**2 + 25**2 / 12 * confidence))
+
+
+def test_short_segments_cannot_contribute_a_forecast_across_cooks(monkeypatch):
+    config = _config(theta=25.0)
+    segments = tuple(
+        _segment(
+            f"segment-{i}",
+            f"cook-{i}",
+            config=config,
+            sequence_start=i * 5,
+            scored_load=(0.1, 0.9, 0.3, 0.7, 0.1),
+            errors_c=(float(i),) * 5,
+        )
+        for i in range(2)
+    )
+    _pin_optimizer(monkeypatch, config)
+    result = fit_segmented_grey(_job(segments, config))
+    assert isinstance(result, GreyFitSuccess) and result.metrics is not None
+    assert result.metrics.forecast_mse_c2 is None
+    assert result.config.residual_weight == (420 / 900) ** 2 * (625 / 12)
+
+
 def test_one_shared_parameter_vector_is_optimized_across_every_segment() -> None:
     truth = _config(C_c=1250.0, K_Q=510.0, theta=75.0)
     incumbent = _config(C_c=700.0, K_Q=300.0, theta=35.0)
@@ -370,6 +418,7 @@ def test_one_shared_parameter_vector_is_optimized_across_every_segment() -> None
     assert result.config.K_Q == pytest.approx(truth.K_Q, rel=0.03)
     assert result.config.theta == pytest.approx(truth.theta, rel=0.03)
     fitted = result.config
+    assert result.metrics is not None
     pasted = MpcCore.native_configuration(
         {
             "C_c": fitted.C_c,
@@ -382,6 +431,7 @@ def test_one_shared_parameter_vector_is_optimized_across_every_segment() -> None
             "n_horizon": fitted.horizon_steps,
             "Q_w": fitted.temperature_weight,
             "R_dQ": fitted.move_weight,
+            "fit_forecast_mse_c2": result.metrics.forecast_mse_c2,
         }
     )
     assert fitted.residual_weight > 0
@@ -1367,7 +1417,12 @@ def test_warming_result_replay_reproduces_masks_exclusions_metrics_config_and_di
         for corpus_slice, mask in zip(job.request.fit_corpus.slices, replayed.effective_masks, strict=True)
         if not any(bool(value) for value in mask)
     )
-    assert replayed.config == first.config == replace(config, residual_weight=(420.0 / 900.0) ** 2 * (625.0 / 12))
+    assert first.metrics is not None and first.metrics.forecast_mse_c2 is not None
+    variance = (5 / 1.8) ** 2
+    confidence = variance / (variance + first.metrics.forecast_mse_c2)
+    assert (
+        replayed.config == first.config == replace(config, residual_weight=(420 / 900) ** 2 * (625 / 12 * confidence))
+    )
     assert all(
         np.array_equal(first_mask, replayed_mask)
         for first_mask, replayed_mask in zip(first.effective_masks, replayed.effective_masks, strict=True)
@@ -1407,7 +1462,10 @@ def test_supplied_sequence_21_through_140_uses_warm_lineage_not_fabricated_zero_
 
     assert isinstance(result, GreyFitSuccess)
     mask = _oracle_effective_mask(segment, config.theta)
-    assert result.config == replace(config, residual_weight=(420.0 / 900.0) ** 2 * (625.0 / 12))
+    assert result.metrics is not None and result.metrics.forecast_mse_c2 is not None
+    variance = (5 / 1.8) ** 2
+    confidence = variance / (variance + result.metrics.forecast_mse_c2)
+    assert result.config == replace(config, residual_weight=(420 / 900) ** 2 * (625 / 12 * confidence))
     assert tuple(result.effective_masks[0]) == (False,) * 8 + (True,) * 112
     assert result.metrics.pooled.sample_count == 112
     assert result.metrics.pooled.rmse_c == pytest.approx(0.0, abs=0.03)

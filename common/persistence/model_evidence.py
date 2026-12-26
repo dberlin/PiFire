@@ -232,6 +232,7 @@ def append_model_evidence(
 
 def read_model_evidence(
     *,
+    evidence_id: str | None = None,
     session_id: str | None = None,
     cook_id: str | None = None,
     kind: EvidenceKind | str | None = None,
@@ -240,6 +241,9 @@ def read_model_evidence(
     """Return compatible compact evidence in deterministic append order."""
     clauses = ["schema_version IN (?, ?, ?, ?, ?, ?)"]
     params: list[object] = [1, 2, 3, 4, 5, MODEL_EVIDENCE_SCHEMA_VERSION]
+    if evidence_id is not None:
+        clauses.append("evidence_id=?")
+        params.append(_require_model_identifier(evidence_id, "evidence_id"))
     if session_id is not None:
         clauses.append("session_id=?")
         params.append(_require_model_identifier(session_id, "session_id"))

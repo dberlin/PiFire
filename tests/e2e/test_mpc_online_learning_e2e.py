@@ -1225,8 +1225,13 @@ def test_passive_online_learning_rejects_absolute_rmse_failure_and_restart_remai
         assert progressed is not None
         assert progressed.last_decision_id == retry.decision_id
         assert progressed.revision == retained.revision + 1
+        assert progressed.challenger_id == retained.challenger_id
+        assert progressed.fit_lineage == retained.fit_lineage
+        assert progressed.evaluation_epoch == retained.evaluation_epoch
+        assert progressed.evaluation_round == retry.evaluation_round
         assert progressed.phase == "evaluating"
         assert progressed.consecutive_wins == 0
+        assert progressed.retirement_reason is None
 
         assert _identity(cast(dict[str, Any], runner.get_model_snapshot())) == (
             initial_digest,
@@ -1291,6 +1296,23 @@ def test_passive_online_learning_rejects_absolute_rmse_failure_and_restart_remai
     cook_evidence = read_model_evidence(cook_id=cook_id)
     assert cook_evidence
     assert all(record.schema_version == MODEL_EVIDENCE_SCHEMA_VERSION for record in cook_evidence)
+    for decision in (rejected_round, retry):
+        assessment = next(
+            record.payload
+            for record in cook_evidence
+            if isinstance(record.payload, CandidateAssessmentEvidence)
+            and record.payload.decision_id == decision.decision_id
+        )
+        assert not assessment.confidence_accepted
+        assert any(reason.startswith("absolute-rmse-") for reason in assessment.rejection_reasons)
+        confidence = next(
+            record.payload
+            for record in cook_evidence
+            if isinstance(record.payload, ConfidenceDecisionEvidence)
+            and record.payload.decision_id == decision.decision_id
+        )
+        assert confidence.blocked
+        assert confidence.reason in assessment.rejection_reasons
     forecast_records = [
         record.payload for record in cook_evidence if isinstance(record.payload, ForecastOriginEvidence)
     ]

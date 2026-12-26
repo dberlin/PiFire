@@ -133,6 +133,7 @@ def test_mpc_catalog_is_exactly_the_acados_grey_box_settings_surface():
         "theta",
         "K_Q",
         "sigma",
+        "fit_forecast_mse_c2",
         "estimator",
         "fan_min_pct",
         "fan_max_pct",

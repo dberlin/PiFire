@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Literal
 
@@ -19,16 +19,18 @@ from common.learning_trajectory import (
 )
 from common.model_evidence import (
     MODEL_EVIDENCE_SCHEMA_VERSION,
+    CandidateAssessmentEvidence,
     ChallengerRoundEvidence,
     EvidenceKind,
     ModelEvidenceRecord,
 )
-from common.mpc_learning import MPC_EVALUATION_RETRY_ROUNDS, MPC_FORECAST_HORIZON_SECONDS
+from common.mpc_learning import MPC_FORECAST_HORIZON_SECONDS
 from common.persistence.model_evidence import (
     ModelActivationState,
     _activation_state_row,
     _model_evidence_connection,
     append_model_evidence_in_transaction,
+    read_model_evidence,
 )
 from controller.model_learning.activation import (
     ActivationPhase,
@@ -461,14 +463,146 @@ def _same_lineage(current: ModelChallengerState, replacement: ModelChallengerSta
     return all(getattr(current, name) == getattr(replacement, name) for name in immutable_names)
 
 
+def _supersession_id(previous_id: str, previous_revision: int, successor: ModelChallengerState) -> str:
+    # IDs are opaque: delimit the two references without relying on their spelling.
+    return "challenger-supersession:" + json.dumps(
+        (
+            previous_id,
+            previous_revision,
+            successor.challenger_id,
+            successor.revision,
+            successor.fit_lineage.request_id,
+            successor.candidate.model_digest,
+        ),
+        separators=(",", ":"),
+    )
+
+
+def _superseded_assessment(request_id: str) -> CandidateAssessmentEvidence:
+    # Only a fully prepared, accepted passive fit can be under evaluation.
+    return CandidateAssessmentEvidence(
+        decision_id=f"fit:{request_id}",
+        origin="passive-online",
+        policy="causal-auto",
+        fit_accepted=True,
+        identifiability_accepted=True,
+        native_build="passed",
+        native_dry_solve="passed",
+        target_timing="passed",
+        confidence_accepted=False,
+        rejection_reasons=("superseded-by-newer-cumulative-fit",),
+    )
+
+
+def challenger_supersession_evidence(
+    previous: ModelChallengerState,
+    successor: ModelChallengerState,
+    *,
+    session_id: str,
+    cook_id: str | None,
+) -> ModelEvidenceRecord:
+    """Bind the previous fit's rejection to this exact singleton transition."""
+    return ModelEvidenceRecord(
+        evidence_id=_supersession_id(previous.challenger_id, previous.revision, successor),
+        kind=EvidenceKind.CANDIDATE_ASSESSMENT,
+        session_id=session_id,
+        cook_id=cook_id,
+        timestamp_ms=successor.created_ms,
+        role_generation=previous.incumbent.role_generation,
+        model_digest=previous.candidate.model_digest,
+        provenance_digest=previous.incumbent.model_digest,
+        payload=_superseded_assessment(previous.fit_lineage.request_id),
+    )
+
+
+def matching_challenger_supersession(
+    state: ModelChallengerState,
+    reference: object,
+    records: Sequence[ModelEvidenceRecord] | None = None,
+) -> ModelEvidenceRecord | None:
+    """Prove a single replacement, never a later round, epoch or activation."""
+    if not isinstance(reference, Mapping):
+        return None
+    previous_id = reference.get("challenger_id")
+    previous_revision = reference.get("revision")
+    if (
+        not isinstance(previous_id, str)
+        or not previous_id.strip()
+        or previous_id == state.challenger_id
+        or not isinstance(previous_revision, int)
+        or isinstance(previous_revision, bool)
+        or previous_revision < 0
+        or state.origin is not CandidateOrigin.PASSIVE_ONLINE
+        or state.phase != "evaluating"
+        or state.revision != 0
+        or state.evaluation_epoch != 0
+        or state.evaluation_round != 0
+        or state.consecutive_wins != 0
+        or state.last_decision_id is not None
+        or state.created_ms != state.updated_ms
+    ):
+        return None
+    evidence_id = _supersession_id(previous_id, previous_revision, state)
+    if records is None:
+        records = read_model_evidence(evidence_id=evidence_id)
+    record = next((item for item in reversed(records) if item.evidence_id == evidence_id), None)
+    if (
+        record is None
+        or record.schema_version != MODEL_EVIDENCE_SCHEMA_VERSION
+        or record.kind is not EvidenceKind.CANDIDATE_ASSESSMENT
+        or not isinstance(record.payload, CandidateAssessmentEvidence)
+        or record.timestamp_ms != state.created_ms
+        or record.model_digest is None
+        or record.provenance_digest != state.incumbent.model_digest
+        or record.role_generation != state.incumbent.role_generation
+    ):
+        return None
+    request_id = record.payload.decision_id.removeprefix("fit:")
+    if (
+        not request_id.strip()
+        or request_id == state.fit_lineage.request_id
+        or record.payload != _superseded_assessment(request_id)
+    ):
+        return None
+    return record
+
+
 def create_model_challenger(
     state: ModelChallengerState,
     *,
+    expected: ModelChallengerState | None = None,
+    supersession: ModelEvidenceRecord | None = None,
     database_path: str | os.PathLike[str] | None = None,
 ) -> ModelChallengerState:
+    """Install a challenger, optionally superseding one exact passive evaluation atomically."""
+    if (expected is None) != (supersession is None):
+        raise ModelChallengerConflictError("replacement requires both predecessor and supersession evidence")
     validated = _state_from_dict(_state_dict(state))
     with _model_evidence_connection(database_path) as connection, datastore.transaction(connection) as transaction:
         current = _read_in_transaction(transaction)
+        if expected is not None and supersession is not None:
+            if (
+                current is None
+                or current != expected
+                or current.phase != "evaluating"
+                or current.origin is not CandidateOrigin.PASSIVE_ONLINE
+                or current.consecutive_wins != 0
+            ):
+                raise ModelChallengerConflictError("passive challenger is no longer replaceable")
+            reference = {"challenger_id": current.challenger_id, "revision": current.revision}
+            if (
+                validated.incumbent != current.incumbent
+                or validated.fit_lineage.request_id == current.fit_lineage.request_id
+                or validated.required_wins != current.required_wins
+                or supersession.model_digest != current.candidate.model_digest
+                or not isinstance(supersession.payload, CandidateAssessmentEvidence)
+                or supersession.payload.decision_id != f"fit:{current.fit_lineage.request_id}"
+                or matching_challenger_supersession(validated, reference, (supersession,)) is None
+            ):
+                raise ModelChallengerConflictError("replacement must be a fresh passive challenger for this incumbent")
+            append_model_evidence_in_transaction(transaction, (supersession,))
+            _write_state(transaction, validated, insert=False, expected_revision=current.revision)
+            return validated
         if current is None:
             _write_state(transaction, validated, insert=True)
             return validated
@@ -557,18 +691,14 @@ def complete_model_challenger_round(
         ):
             raise ModelChallengerConflictError("challenger round lineage changed")
         append_model_evidence_in_transaction(transaction, [validated_evidence])
-        retire = not payload.accepted and payload.evaluation_round > MPC_EVALUATION_RETRY_ROUNDS
         progressed = replace(
             current,
             revision=current.revision + 1,
-            phase="retired" if retire else "evaluating",
             evaluation_round=payload.evaluation_round,
             consecutive_wins=current.consecutive_wins + 1 if payload.accepted else 0,
             last_decision_id=payload.decision_id,
             last_evidence_id=validated_evidence.evidence_id,
-            retirement_reason="evaluation-lost" if retire else None,
             updated_ms=validated_evidence.timestamp_ms,
-            retired_ms=validated_evidence.timestamp_ms if retire else None,
         )
         _write_state(
             transaction,

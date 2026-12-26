@@ -133,6 +133,17 @@
         },
         {
           "hidden": false,
+          "option_default": 0.0,
+          "option_description": "Copy fit_forecast_mse_c2 from offline MPC calibration with the matching thermal parameters. Leave at 0 without a measured error. Online fits calculate their own value.",
+          "option_friendly_name": "Calibration: 100-second prediction error (mean square, °C²)",
+          "option_max": null,
+          "option_min": 0.0,
+          "option_name": "fit_forecast_mse_c2",
+          "option_step": 0.01,
+          "option_type": "float"
+        },
+        {
+          "hidden": false,
           "option_default": 1.4e-9,
           "option_description": "Radiative (T^4) chamber-loss coefficient. Captures the temperature-dependent gain so one calibration spans the whole range. 0 disables radiative loss. [Default=1.4e-9]",
           "option_friendly_name": "Radiative Loss Coefficient",

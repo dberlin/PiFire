@@ -23,6 +23,7 @@
           "fan_min_pct": 40.0,
           "h_amb": 0.5,
           "n_horizon": 24,
+          "fit_forecast_mse_c2": 0,
           "sigma": 1.4e-9,
           "theta": 50.0
         },

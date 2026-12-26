@@ -15,7 +15,7 @@ from common.learning_trajectory import (
     canonical_trajectory_digest,
 )
 from common.model_evidence import ForecastOriginEvidence
-from common.mpc_learning import MPC_EVALUATION_RETRY_ROUNDS, MPC_FORECAST_HORIZONS
+from common.mpc_learning import MPC_FORECAST_HORIZONS
 from controller.acados import SolverDiagnostics, SolverError
 from controller.applied_output import AppliedOutput, FrameFeedbackDisposition, OutputSource
 from controller.base import ControllerLearningDiagnostics, MpcFailureState
@@ -735,7 +735,7 @@ def test_identity_rebind_fences_and_discards_an_inflight_old_generation_candidat
     assert controller._grey_learning_runtime._learning_candidate_pair is new_pair
 
 
-def test_failed_rounds_retain_real_candidate_until_durable_retirement_allows_a_later_fit(monkeypatch):
+def test_rolling_losses_retain_real_candidate_until_two_fresh_wins_qualify_it(monkeypatch):
     controller, estimator, solver = _make(monkeypatch)
 
     class ImmediateWorker:
@@ -899,11 +899,12 @@ def test_failed_rounds_retain_real_candidate_until_durable_retirement_allows_a_l
     runtime = controller._grey_learning_runtime
     digest = first_delivery.preparation.candidate_digest
     runtime._restore_revalidation_candidate_digest = digest
-    first_decision = 10 + MPC_FORECAST_HORIZONS[-1].observation_frames
-    terminal = first_decision + MPC_EVALUATION_RETRY_ROUNDS
+    window_frames = MPC_FORECAST_HORIZONS[-1].observation_frames
+    first_decision = 10 + window_frames
+    last_loss = first_decision + 36
     decision_ids = set()
     evaluation = None
-    for sequence in range(10, terminal + 1):
+    for sequence in range(10, last_loss + 1):
         frame = _frame(sequence=sequence)
         learning.observe_completed_frame(frame, identifiability=1.0)
         learning.register_causal_forecasts(
@@ -921,22 +922,19 @@ def test_failed_rounds_retain_real_candidate_until_durable_retirement_allows_a_l
         assert runtime._challenger_state.evaluation_round == len(decision_ids)
         assert runtime._challenger_state.consecutive_wins == 0
         assert controller.poll_learning_off_path() == (None, None)
-        if sequence < terminal:
-            assert runtime._challenger_state.phase == "evaluating"
-            assert runtime._learning_candidate_pair is first_delivery.preparation.candidate_pair
-            assert runtime._restore_revalidation_candidate_digest == digest
-            assert learning.prepared is first_delivery.preparation
-            assert learning.pending_origins
-            assert not first_candidate.closed
+        assert runtime._challenger_state.phase == "evaluating"
+        assert runtime._learning_candidate_pair is first_delivery.preparation.candidate_pair
+        assert runtime._restore_revalidation_candidate_digest == digest
+        assert learning.prepared is first_delivery.preparation
+        assert learning.pending_origins
+        assert not first_candidate.closed
 
-    assert runtime._challenger_state is not None
     assert evaluation is not None
-    assert runtime._challenger_state.phase == "retired"
-    assert runtime._challenger_state.retirement_reason == "evaluation-lost"
-    assert runtime._learning_candidate_pair is None
-    assert runtime._restore_revalidation_candidate_digest is None
-    assert evaluation.sample_count == len(MPC_FORECAST_HORIZONS) * MPC_FORECAST_HORIZONS[-1].observation_frames
-    assert min(origin.completion_time_ms for origin in evaluation.completed_origins) == (terminal - 29) * 20_000
+    assert evaluation.sample_count == len(MPC_FORECAST_HORIZONS) * window_frames
+    assert (
+        min(origin.completion_time_ms for origin in evaluation.completed_origins)
+        == (last_loss - window_frames + 1) * 20_000
+    )
     assert evaluation.rejection_reasons == tuple(
         reason
         for horizon in (100, 200, 300, 400, 600)
@@ -945,15 +943,36 @@ def test_failed_rounds_retain_real_candidate_until_durable_retirement_allows_a_l
             f"absolute-rmse-{horizon}",
         )
     )
-    assert learning.prepared is None
-    assert first_candidate.closed is True
+    assert learning.submit_corpus_fit(fit_job("later-corpus-fit", 300)) is FitSubmission.BUSY
 
-    later_job = fit_job("later-corpus-fit", 300)
-    assert learning.submit_corpus_fit(later_job) is FitSubmission.ACCEPTED
-    controller._grey_learning_runtime._learning_pending_origin = later_job.request.origin
-    later_delivery, _ = controller.poll_learning_off_path()
-    assert later_delivery is not None and later_delivery.preparation is not None
-    assert later_delivery.preparation.accepted is True
+    # Allow every outstanding bad prediction to mature and age out, without
+    # resetting the rolling evaluator or changing the challenger.
+    first_win = last_loss + 2 * window_frames
+    for sequence in range(last_loss + 1, first_win + 2):
+        frame = _frame(sequence=sequence)
+        learning.observe_completed_frame(frame, identifiability=1.0)
+        learning.register_causal_forecasts(
+            frame,
+            incumbent_predict=lambda _origin: 0.0,
+            challenger_predict=lambda _origin: 80.0,
+        )
+        if sequence < first_win:
+            continue
+        _, evaluation = controller.poll_learning_off_path()
+        assert evaluation is not None and not evaluation.rejection_reasons
+        assert evaluation.decision_id not in decision_ids
+        decision_ids.add(evaluation.decision_id)
+        wins = sequence - first_win + 1
+        assert evaluation.consecutive_wins == wins
+        assert runtime._challenger_state is not None
+        assert runtime._challenger_state.consecutive_wins == wins
+        assert runtime._challenger_state.phase == ("evaluating" if wins == 1 else "qualified")
+        assert runtime._challenger_state.fit_lineage.request_id == first_job.request.request_id
+        assert learning.prepared is first_delivery.preparation
+        assert not first_candidate.closed
+        assert controller.poll_learning_off_path() == (None, None)
+    controller.close()
+    assert first_candidate.closed
 
 
 def test_control_capabilities_and_status_remain_stable(monkeypatch):

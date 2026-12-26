@@ -26,9 +26,12 @@ from common.control_trace import (
     TraceEventKind,
     TraceSetting,
 )
+from common.persistence.control_trace import append_control_trace
 from controller.applied_output import OutputSource
 from controller.model_learning.trace import TraceSelectionError, calibration_samples, learning_observations
 from controller.mpc_allocator import AllocationResult
+from controller.mpc_config import DEFAULT_MPC_CONFIG
+from controller.update_mpc import _load_trace_calibration, trace_fit_job
 
 _SESSION_ID = "learning-session"
 
@@ -250,6 +253,55 @@ def test_calibration_replay_requires_one_same_result_allocation() -> None:
         calibration_samples((_session(), observation))
     with pytest.raises(TraceSelectionError, match="ambiguous-allocation"):
         calibration_samples((_session(), allocation, allocation, observation))
+
+
+def test_exact_calibration_scores_each_delivery_at_its_own_endpoint(ds) -> None:
+    records = [_session()]
+    for revision, delivered_s in enumerate((7.0, 2.0, 8.0, 4.0), start=1):
+        observation = _observation(temp_c=90.0 + revision)
+        payload = observation.payload
+        assert isinstance(payload, ModelObservationPayload)
+        start_ms = (revision - 1) * 20_000
+        end_ms = revision * 20_000
+        observation = observation.model_copy(
+            update={
+                "ts_ms": end_ms,
+                "payload": replace(
+                    payload,
+                    frame_start_ms=start_ms,
+                    frame_end_ms=end_ms,
+                    wall_start_ms=start_ms,
+                    wall_end_ms=end_ms,
+                    observation_sequence=revision,
+                    result_revision=revision,
+                    delivered_on_seconds=delivered_s,
+                    realized_auger_duty=delivered_s / 20.0,
+                    realized_combustion_load=delivered_s / 20.0,
+                ),
+            }
+        )
+        records.extend((_allocation_record(observation), observation))
+    append_control_trace(records)
+
+    times, temperatures, loads, ambient_c, load_precedes_sample = _load_trace_calibration(
+        session_id=_SESSION_ID, database_path=ds.DB_PATH
+    )
+    job = trace_fit_job(
+        times,
+        temperatures,
+        loads,
+        T_amb=ambient_c,
+        init=DEFAULT_MPC_CONFIG,
+        sigma=DEFAULT_MPC_CONFIG["sigma"],
+        n_delay=DEFAULT_MPC_CONFIG["n_delay"],
+        load_precedes_sample=load_precedes_sample,
+    )
+
+    segment = job.segments[0]
+    assert segment.hold_anchor_c == 91.0
+    assert segment.initial_load == pytest.approx(0.35)
+    assert segment.scored_temperature_c.tolist() == [92.0, 93.0, 94.0]
+    assert segment.scored_load.tolist() == pytest.approx([0.1, 0.4, 0.2])
 
 
 def test_exact_observation_rejects_a_coast_reference_above_the_recorded_target() -> None:
