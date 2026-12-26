@@ -10,13 +10,14 @@ from typing import Any
 import pytest
 
 from common.control_trace import AmbientSource, AmbientUncertainty
+from common.controller_model_state import ControllerModelStore
 from common.learning_trajectory import (
     FrameDeliveryCertainty,
     LearningTrajectoryFrame,
     LearningTrajectorySegment,
     TrajectoryBreakReason,
 )
-from common.persistence.learning_trajectory import SegmentCursor
+from common.persistence.learning_trajectory import LearningTrajectoryRepository, SegmentCursor
 from controller.model_learning.contracts import FrameObservation
 from controller.runtime.actuation_delivery import DeliveredActuationIntegral
 from controller.runtime.learning_trajectory import (
@@ -28,10 +29,12 @@ from controller.runtime.learning_trajectory import (
     TrajectoryStatus,
 )
 from controller.runtime.model_persistence import (
+    ModelPersistenceWorker,
     TrajectoryAppendBatch,
     TrajectoryPersistenceGap,
 )
 from controller.runtime.modes.hold_learning import HoldLearningRuntime
+from controller.runtime.passive_learning import PassiveLearning
 
 _FRAME_MS = 20_000
 # ControlMode sleeps for 50 ms between normal samples; timestamps are persisted at
@@ -812,6 +815,48 @@ def test_compatible_smoke_to_hold_keeps_one_segment_with_partial_tail_and_exact_
     assert anchor.chamber_temperature_c == pytest.approx(106.5)
     assert len(scored_batches[0].scored) == 1
     assert scored_batches[0].scored[0].sequence == 3
+
+
+def test_manual_fan_excludes_only_hybrid_readback_not_mpc_measurement_or_replay(ds) -> None:
+    runtime, journal, persistence = _runtime()
+    mode = replace(
+        _entered("Hold"),
+        configuration_provenance={"controller": "mpc"},
+        trace_session_id="00000000-0000-4000-8000-000000000001",
+    )
+    runtime.mode_entered(mode)
+    logger = logging.getLogger(__name__)
+    repository = LearningTrajectoryRepository()
+    worker = ModelPersistenceWorker(ControllerModelStore(), logger, trajectory_repository=repository)
+    try:
+        runtime.passive = PassiveLearning(
+            controller="mpc",
+            settings={},
+            repository=repository,
+            persistence=worker,
+            partition=mode.fit_partition_digest,
+            session_id=mode.trace_session_id,
+            cook_id=mode.cook_id,
+            logger=logger,
+        )
+        runtime.manual_fan_overlaps = lambda start, end: start < 30_000 and end > 20_000
+        for i in range(3):
+            start = i * _FRAME_MS
+            end = start + _FRAME_MS
+            journal.set_exact(start, end, auger_on_s=5.0, fan_duty_integral_s=10.0)
+            runtime.observe_temperature(_sample(end - 25, 111.0 + i))
+            observation = replace(_hold_frame(i + 1, start_ms=start, temp_c=112.0 + i), output_source="controller")
+            assert runtime.observe_hold_frame(observation)
+        frames = _scored_frames(persistence)
+        assert [frame.independent_readback for frame in frames] == [True, False, True]
+        assert [frame.chamber_temperature_c for frame in frames] == [111.0, 112.0, 113.0]
+        assert [frame.mean_actual_fan_duty for frame in frames] == [0.5, 0.5, 0.5]
+        seed = runtime.seed_for(theta=20.0, n_delay=1, at_ms=60_000, measured_temp_c=113.0)
+        assert seed.status == "exact" and seed.pre_roll_frame_count == 3
+    finally:
+        if runtime.passive is not None:
+            runtime.passive.close(durable=False)
+        worker.close()
 
 
 @pytest.mark.parametrize("verified", [False, True])

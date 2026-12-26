@@ -67,6 +67,8 @@ class AppliedOutput:
     producing_calibration_generation: int = 0
     feedback_disposition: FrameFeedbackDisposition = FrameFeedbackDisposition.PROGRESS
     sample_complete: bool = False
+    # Integrated physical PWM fraction for the same closed frame, never the command.
+    actual_fan_duty: float | None = None
 
     def __post_init__(self) -> None:
         _non_negative_int(self.producing_result_revision, "producing_result_revision")

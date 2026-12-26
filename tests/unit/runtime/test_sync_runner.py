@@ -209,6 +209,49 @@ def test_sync_runner_preserves_normalized_fan_when_allocation_supplies_duty():
     assert out.fan == {"duty": 60.0}
 
 
+def test_sync_hybrid_uses_only_shared_mpc_fan_fields_and_rebuilds_without_mutating_settings():
+    settings = base_settings()
+    settings["controller"]["selected"] = "adaptive_hybrid"
+    configs = settings["controller"]["config"]
+    configs["mpc"].update(enable_fan_input=1, fan_min_pct=34, fan_max_pct=78, estimator=None)
+    original = dict(configs["adaptive_hybrid"])
+    control = {"primary_setpoint": 225.0}
+    runner, status = build_runner(settings, control)
+    assert status == "Active" and isinstance(runner, SyncControllerRunner)
+    try:
+        assert runner.controller_type() == "adaptive_hybrid"
+        assert runner.commands_fan()
+        result = runner.latest_from(200.0)
+        allocation = result.allocation
+        assert allocation is not None and allocation.fan_enabled
+        assert result.cycle_ratio == allocation.auger_duty
+        assert result.fan is not None
+        assert result.fan == {"duty": pytest.approx(34 + 44 * allocation.normalized_combustion_load)}
+        assert result.fan["duty"] == allocation.fan_duty
+        configs["mpc"]["enable_fan_input"] = False
+        assert runner.reconfigure(settings, control) == "Active"
+        assert not runner.commands_fan()
+        disabled = runner.latest_from(200.0)
+        assert disabled.fan is None
+        assert disabled.allocation is not None and not disabled.allocation.fan_enabled
+        assert configs["adaptive_hybrid"] == original
+    finally:
+        runner.stop()
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [{"enable_fan_input": "false"}, {"fan_min_pct": float("nan")}, {"fan_min_pct": 90, "fan_max_pct": 80}],
+)
+def test_invalid_shared_fan_config_cannot_start_hybrid(invalid):
+    settings = base_settings()
+    settings["controller"]["selected"] = "adaptive_hybrid"
+    settings["controller"]["config"]["mpc"]["enable_fan_input"] = True
+    settings["controller"]["config"]["mpc"].update(invalid)
+
+    assert _build_core(settings, {"primary_setpoint": 225.0}) == (None, "Inactive")
+
+
 def test_sync_runner_uses_normalized_raw_demand_when_no_allocation():
     class NoAllocationCore(_Core):
         def update(self, temp):

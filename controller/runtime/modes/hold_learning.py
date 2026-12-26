@@ -1328,8 +1328,8 @@ class HoldLearningRuntime:
             allocator_revision=allocation.allocator_revision,
         )
 
-    @staticmethod
     def _trace_allocation_payload(
+        self,
         allocation: AllocationResult | None,
         result_revision: int,
     ) -> AllocationPayload | None:
@@ -1344,7 +1344,7 @@ class HoldLearningRuntime:
             fan_min_pct=allocation.fan_min_pct,
             fan_max_pct=allocation.fan_max_pct,
             fan_enabled=allocation.fan_enabled,
-            mpc_has_fan_authority=allocation.fan_enabled,
+            mpc_has_fan_authority=self._controller_name == "mpc" and allocation.fan_enabled,
             auger_clamp_reason=allocation.auger_clamp_reason,
             fan_clamp_reason=allocation.fan_clamp_reason,
             allocator_revision=allocation.allocator_revision,
@@ -1418,13 +1418,12 @@ class HoldLearningRuntime:
             payload=payload,
         )
 
-    @classmethod
     def _rejected_model_observation(
-        cls,
+        self,
         observation: FrameObservation,
         reason: str,
     ) -> ModelObservationPayload:
-        return cls._observation_payload(
+        return self._observation_payload(
             observation,
             _ParsedOutcome(
                 eligible=False,
@@ -1461,9 +1460,8 @@ class HoldLearningRuntime:
             return "observation-gate-mismatch"
         return None
 
-    @classmethod
     def _observation_payload(
-        cls,
+        self,
         observation: FrameObservation,
         outcome: _ParsedOutcome,
     ) -> ModelObservationPayload:
@@ -1488,11 +1486,11 @@ class HoldLearningRuntime:
                 _CalibrationStatus,
                 observation.calibration_status,
             ),
-            baseline_allocation=cls._trace_allocation_payload(
+            baseline_allocation=self._trace_allocation_payload(
                 observation.baseline_allocation,
                 observation.result_revision,
             ),
-            combined_allocation=cls._trace_allocation_payload(
+            combined_allocation=self._trace_allocation_payload(
                 observation.combined_allocation,
                 observation.result_revision,
             ),

@@ -290,27 +290,27 @@ def _mpc_framed_records():
     ]
 
 
-def _hybrid_records():
+def _hybrid_records(*, fan_enabled=False, fan_authority=False, measured_fan_pct=100.0):
     controller = ControllerType.ADAPTIVE_HYBRID
     header = replace(
         _mpc_session(),
         controller=controller,
+        controller_config=(
+            TraceSetting(key="enable_fan_input", value=fan_enabled),
+            TraceSetting(key="fan_min_pct", value=40.0),
+            TraceSetting(key="fan_max_pct", value=100.0),
+        ),
         temperature_unit="C",
         ambient_temperature=20.0,
         model_revision=4,
         model_provenance="restored",
         model_digest="b" * 64,
         role_generation=2,
-        fan_authority=False,
+        fan_authority=fan_authority,
     )
-    allocation = replace(
-        _allocation(),
-        requested_fan_duty=None,
-        fan_enabled=False,
-        mpc_has_fan_authority=False,
-        fan_min_pct=0.0,
-        fan_max_pct=0.0,
-    )
+    allocation = replace(_allocation(), mpc_has_fan_authority=False)
+    if not fan_enabled:
+        allocation = replace(allocation, requested_fan_duty=None, fan_enabled=False, fan_min_pct=0.0, fan_max_pct=0.0)
     update = AdaptiveHybridUpdatePayload(
         monotonic_ms=2_000,
         wall_ms=2_000,
@@ -320,13 +320,19 @@ def _hybrid_records():
         setpoint=225.0,
         measured_temperature=180.0,
         requested_auger_duty=allocation.requested_auger_duty,
-        requested_fan_duty=None,
+        requested_fan_duty=allocation.requested_fan_duty,
         actuation_mode=ActuationMode.FRAMED_PULSE,
         output_source=OutputSource.CONTROLLER,
         inhibit_reason=InhibitReason.NONE,
     )
-    frame = replace(_mpc_framed_records()[3].payload, requested_fan_duty=None, applied_fan_duty=100.0)
-    applied = replace(_applied(), interval_end_ms=22_000, actual_fan_duty=100.0, realized_combustion_load=0.5 / 0.9)
+    frame = replace(
+        _mpc_framed_records()[3].payload,
+        requested_fan_duty=allocation.requested_fan_duty,
+        applied_fan_duty=measured_fan_pct,
+    )
+    applied = replace(
+        _applied(), interval_end_ms=22_000, actual_fan_duty=measured_fan_pct, realized_combustion_load=0.5 / 0.9
+    )
     observation = ModelObservationPayload(
         frame_start_ms=2_000,
         frame_end_ms=22_000,
@@ -362,7 +368,8 @@ def _hybrid_records():
         role_generation=2,
         model_digest="b" * 64,
         combined_allocation=allocation,
-        actual_fan_duty=1.0,
+        requested_fan_duty=0.7 if fan_enabled else None,
+        actual_fan_duty=measured_fan_pct / 100,
         output_source=OutputSource.CONTROLLER,
         lid_open=False,
         safety_inhibited=False,
@@ -407,12 +414,218 @@ def test_hybrid_replay_joins_exact_delivery_and_restored_authority():
     assert not validate_records(records).valid
 
 
+@pytest.mark.parametrize("enabled,authority", [(False, False), (True, False), (True, True)])
+def test_hybrid_replay_reconciles_measured_pwm_separately_from_fan_command(enabled, authority):
+    records = _hybrid_records(fan_enabled=enabled, fan_authority=authority, measured_fan_pct=60.0)
+    output = records[4]
+    first = replace(output.payload, interval_end_ms=7_000, actual_fan_duty=30.0)
+    second = replace(output.payload, interval_start_ms=7_000, actual_fan_duty=70.0)
+    records[4:5] = [
+        output.model_copy(update={"payload": first, "ts_ms": 7_000}),
+        output.model_copy(update={"payload": second}),
+    ]
+    restored = [ControlTraceRecord.from_db_row(record.to_db_row()) for record in records]
+    assert (report := validate_records(restored)).valid, report.issues
+    for change in (
+        {"actual_fan_duty": None},
+        {"actual_fan_duty": 0.0},
+        {"actual_fan_duty": 70.0},
+        {"interval_end_ms": 6_999},
+        {"result_revision": 2},
+    ):
+        altered = records[4].model_copy(update={"payload": replace(first, **change)})
+        assert not validate_records([*records[:4], altered, *records[5:]]).valid, change
+
+
+def test_hybrid_replay_rejects_broken_pwm_joins_and_mpc_authority():
+    records = _hybrid_records(fan_enabled=True, fan_authority=True, measured_fan_pct=55.0)
+    assert validate_records(records).valid
+    header = records[0].payload
+    assert isinstance(header, SessionPayload)
+    allocation = records[2].payload
+    for index, change in (
+        (0, {"fan_pwm_capable": False}),
+        (0, {"fan_max_duty": 90.0}),
+        (0, {"controller_config": ()}),
+        (0, {"controller_config": (*header.controller_config, TraceSetting(key="fan_enabled", value=True))}),
+        (0, {"controller_config": (*header.controller_config, TraceSetting(key="mpc.fan_min_pct", value=40))}),
+        (0, {"controller_config": (*header.controller_config[:2], TraceSetting(key="fan_max_pct", value="100"))}),
+        (0, {"controller_config": header.controller_config[1:]}),
+        (0, {"controller_config": (*header.controller_config, header.controller_config[0])}),
+        (
+            0,
+            {"controller_config": (TraceSetting(key="enable_fan_input", value=False), *header.controller_config[1:])},
+        ),
+        (1, {"requested_fan_duty": None}),
+        (2, {"mpc_has_fan_authority": True}),
+        (2, {"fan_min_pct": 50.0, "fan_max_pct": 90.0}),
+        (3, {"requested_fan_duty": 55.0}),
+        (3, {"applied_fan_duty": 70.0}),
+        (4, {"actual_fan_duty": None}),
+        (5, {"manual_override": True}),
+        (5, {"output_source": OutputSource.MANUAL_OVERRIDE}),
+        (5, {"requested_fan_duty": None}),
+        (5, {"requested_fan_duty": 0.55}),
+        (5, {"actual_fan_duty": 0.7}),
+        (5, {"combined_allocation": None}),
+        (5, {"baseline_allocation": replace(allocation, mpc_has_fan_authority=True)}),
+        (5, {"combined_allocation": replace(allocation, mpc_has_fan_authority=True)}),
+    ):
+        mutated = records.copy()
+        mutated[index] = records[index].model_copy(update={"payload": replace(records[index].payload, **change)})
+        assert not validate_records(mutated).valid, (index, change)
+
+
+@pytest.mark.parametrize("enabled,authority", [(False, False), (True, False), (True, True)])
+def test_hybrid_missing_fan_settings_only_support_historical_passive_sessions(enabled, authority):
+    records = _hybrid_records(fan_enabled=enabled, fan_authority=authority)
+    header = replace(records[0].payload, controller_config=(TraceSetting(key="plateau_trim", value=False),))
+    records[0] = records[0].model_copy(update={"payload": header})
+    assert validate_records(records).valid is (not enabled and not authority)
+    assert validate_records(records[:1]).valid is (not authority)
+
+
+@pytest.mark.parametrize(
+    ("takeover", "release", "valid"),
+    [
+        (1_000, 2_000, True),
+        (1_000, 2_001, False),
+        (2_000, 3_000, False),
+        (7_000, 8_000, False),
+        (21_999, None, False),
+        (22_000, None, True),
+        (8_000, 7_000, False),
+    ],
+)
+@pytest.mark.parametrize("manual_fan", [False, True])
+def test_hybrid_replay_excludes_manual_fan_interventions_by_monotonic_overlap(takeover, release, valid, manual_fan):
+    records = _hybrid_records(fan_enabled=True, measured_fan_pct=55.0)
+    events = [
+        _record(
+            42_000,
+            ControllerType.ADAPTIVE_HYBRID,
+            TraceEventKind.SAFETY_EVENT,
+            SafetyEventPayload(event, reason, 1, "manual PWM", monotonic_ms=boundary, manual_fan=manual_fan),
+        )
+        for event, reason, boundary in (
+            (SafetyEventType.MANUAL_TAKEOVER, InhibitReason.MANUAL_OVERRIDE, takeover),
+            (SafetyEventType.MANUAL_RELEASE, InhibitReason.NONE, release),
+        )
+        if boundary is not None
+    ]
+    report = validate_records([*records[:3], *events, *records[3:]])
+    assert report.valid is valid, report.issues
+    if not valid:
+        assert ReplayIssueCode.OBSERVATION_MISMATCH in {issue.code for issue in report.issues}
+
+
+def test_hybrid_manual_fan_and_auger_authority_release_independently():
+    records = _hybrid_records(fan_enabled=True, measured_fan_pct=55.0)
+    events = [
+        _record(
+            boundary,
+            ControllerType.ADAPTIVE_HYBRID,
+            TraceEventKind.SAFETY_EVENT,
+            SafetyEventPayload(event, InhibitReason.NONE, 1, "manual", monotonic_ms=boundary, manual_fan=fan),
+        )
+        for event, fan, boundary in (
+            (SafetyEventType.MANUAL_TAKEOVER, False, 500),
+            (SafetyEventType.MANUAL_TAKEOVER, True, 1_000),
+            (SafetyEventType.MANUAL_RELEASE, False, 1_500),
+            (SafetyEventType.MANUAL_RELEASE, True, 2_000),
+        )
+    ]
+    assert validate_records([records[0], *events, *records[1:]]).valid
+    missing_release = validate_records([records[0], *events[:-1], *records[1:]])
+    assert ReplayIssueCode.OBSERVATION_MISMATCH in {issue.code for issue in missing_release.issues}
+    duplicate = validate_records([records[0], *events, events[-1], *records[1:]])
+    assert ReplayIssueCode.INVALID_SAFETY_TRANSITION in {issue.code for issue in duplicate.issues}
+
+
+def test_manual_fan_event_never_licenses_a_manual_auger_interval():
+    records = _hybrid_records(fan_enabled=True)
+    event = _record(
+        2_000,
+        ControllerType.ADAPTIVE_HYBRID,
+        TraceEventKind.SAFETY_EVENT,
+        SafetyEventPayload(
+            SafetyEventType.MANUAL_TAKEOVER,
+            InhibitReason.MANUAL_OVERRIDE,
+            1,
+            "manual fan",
+            monotonic_ms=2_000,
+            manual_fan=True,
+        ),
+    )
+    manual = replace(records[4].payload, output_source=OutputSource.MANUAL_OVERRIDE)
+    report = validate_records([*records[:3], event, records[4].model_copy(update={"payload": manual})])
+    assert ReplayIssueCode.UNEXPLAINED_OUTPUT_SOURCE in {issue.code for issue in report.issues}
+
+
+@pytest.mark.parametrize(
+    ("authority", "coast", "valid"),
+    [(True, 0.45, True), (False, 0.4, False), (True, True, False), (True, "0.5", False), (True, 1.1, False)],
+)
+def test_hybrid_coast_fan_requires_a_bounded_fraction_and_authority(authority, coast, valid):
+    records = _hybrid_records(fan_enabled=True, fan_authority=authority)
+    header = records[0].payload
+    assert isinstance(header, SessionPayload)
+    settings = (*header.controller_config, TraceSetting(key="coast_fan", value=coast))
+    records[0] = records[0].model_copy(update={"payload": replace(header, controller_config=settings)})
+    assert validate_records(records).valid is valid
+
+
+@pytest.mark.parametrize("start,end", [(1_999, 22_000), (2_000, 22_001)])
+def test_hybrid_replay_cannot_use_a_wider_interval_mean_for_a_pwm_frame(start, end):
+    records = _hybrid_records(fan_enabled=True, measured_fan_pct=55.0)
+    applied = replace(records[4].payload, interval_start_ms=start, interval_end_ms=end)
+    records[4] = records[4].model_copy(update={"payload": applied})
+    assert ReplayIssueCode.APPLIED_OUTPUT_MISMATCH in {issue.code for issue in validate_records(records).issues}
+
+
+@pytest.mark.parametrize("measured", [None, 0.0])
+def test_hybrid_replay_requires_positive_measured_delivery_even_with_matching_records(measured):
+    records = _hybrid_records(fan_enabled=True, measured_fan_pct=70.0)
+    for index, field in ((3, "applied_fan_duty"), (4, "actual_fan_duty"), (5, "actual_fan_duty")):
+        payload = replace(records[index].payload, **{field: measured})
+        records[index] = records[index].model_copy(update={"payload": payload})
+    assert ReplayIssueCode.OBSERVATION_MISMATCH in {issue.code for issue in validate_records(records).issues}
+
+    # Missing delivery is still auditable, never eligible training evidence.
+    rejected = replace(
+        records[5].payload,
+        eligible=False,
+        rejection_reasons=("fan-delivery-unconfirmed",),
+        model_digest=None,
+    )
+    records[5] = records[5].model_copy(update={"payload": rejected})
+    restored = [ControlTraceRecord.from_db_row(record.to_db_row()) for record in records]
+    assert (report := validate_records(restored)).valid, report.issues
+
+
+def test_hybrid_replay_rejects_impossible_applied_percentages_even_when_their_average_matches():
+    records = _hybrid_records(fan_enabled=True, measured_fan_pct=60.0)
+    output = records[4]
+    first = replace(output.payload, interval_end_ms=12_000, actual_fan_duty=101.0)
+    second = replace(output.payload, interval_start_ms=12_000, actual_fan_duty=19.0)
+    records[4:5] = [
+        output.model_copy(update={"payload": first, "ts_ms": 12_000}),
+        output.model_copy(update={"payload": second}),
+    ]
+    assert ReplayIssueCode.OBSERVATION_MISMATCH in {issue.code for issue in validate_records(records).issues}
+
+
 def test_hybrid_cold_replay_accepts_only_the_cold_profile_identity():
     from controller.model_learning.hybrid_fitting import hybrid_model_digest
 
     records = _hybrid_records()
     header = replace(
-        records[0].payload, role_generation=None, model_digest=None, model_revision=None, model_provenance=None
+        records[0].payload,
+        controller_config=(TraceSetting(key="plateau_trim", value=False),),
+        role_generation=None,
+        model_digest=None,
+        model_revision=None,
+        model_provenance=None,
     )
     records[0] = records[0].model_copy(update={"payload": header})
     assert validate_records(records[:-1]).valid

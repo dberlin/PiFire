@@ -33,6 +33,9 @@ def _start(hold_cycle, monkeypatch, cook_id, *, trim=False, maximum=0.4, control
     mode.settings["cycle_data"]["u_max"] = maximum
     if grey is not None:
         mode.settings["controller"]["config"]["mpc"].update(grey)
+        if grey.get("enable_fan_input"):
+            mode.settings["pwm"].update(pwm_control=True, min_duty_cycle=20, max_duty_cycle=100)
+            mode.control["pwm_control"] = True
     mode.control["cook_id"] = cook_id
     journal = ActuationDeliveryJournal(
         monotonic_clock=lambda: round(clock.monotonic() * 1_000),
@@ -63,6 +66,49 @@ def _finish(mode, temperature):
         mode.teardown(temperature * 1.8 + 32, acquired_at_s=mode.ctx.clock.monotonic())
     finally:
         mode.ctx.model_persistence.close()
+
+
+def test_hybrid_coast_uses_hardware_minimum_only_with_pwm_authority(ds, hold_cycle, monkeypatch):
+    curve = {"enable_fan_input": True, "fan_min_pct": 10, "fan_max_pct": 100}
+    mode = _start(hold_cycle, monkeypatch, "hybrid-coast", grey=curve)
+    try:
+        assert mode._trace_session_context().controller_config["coast_fan"] == pytest.approx(0.2)
+        mode.ctx.store._settings = mode.settings
+        mode.control["pwm_control"] = False
+        _tick(mode, 90)
+        assert not mode.state.controller.controls_fan
+        assert mode._trace_session_context().controller_config["coast_fan"] is None
+    finally:
+        _finish(mode, 90)
+
+
+def test_hybrid_records_pwm_as_delivered_and_replays_the_same_physical_frames(ds, hold_cycle, monkeypatch):
+    curve = {"enable_fan_input": True, "fan_min_pct": 40, "fan_max_pct": 100}
+    mode = _start(hold_cycle, monkeypatch, "hybrid-pwm", maximum=0.9, grey=curve)
+    measured = []
+    try:
+        for i in range(61):
+            mode.control["primary_setpoint"] = 350 if i % 20 < 8 else 150
+            _tick(mode, 96.0)
+            measured.append(mode.grill.get_output_status()["pwm"] / 100)
+            mode.ctx.clock.advance(2)
+            if i % 10 == 0:
+                assert mode.ctx.learning_trajectory.barrier()
+        session = mode._control_trace.identity.session_id
+        partition = mode._resolve_fit_partition_digest()
+    finally:
+        _finish(mode, 96.0)
+    archive = read_control_trace_session(session)
+    assert (replay := validate_records(archive)).valid, replay.issues[:3]
+    corpus = LearningTrajectoryRepository().snapshot_fit_corpus(partition)
+    frames = [frame for segment in corpus.segments for frame in segment.scored_hold_frames]
+    assert len(frames) == 6
+    assert all(frame.independent_readback for frame in frames)
+    expected = [sum(measured[i : i + 10]) / 10 for i in range(0, 60, 10)]
+    assert min(expected) == pytest.approx(0.4)
+    assert max(expected) > 0.6
+    assert [frame.mean_actual_fan_duty for frame in frames] == pytest.approx(expected)
+    assert any(isinstance(r.payload, SessionPayload) and r.payload.fan_authority for r in archive)
 
 
 def test_real_hold_records_physical_duty_and_restores_only_qualified_same_grill_dynamics(ds, hold_cycle, monkeypatch):

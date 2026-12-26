@@ -174,7 +174,7 @@ def _report(core, ratio, source_name, t, requested=None):
     setter(AppliedOutput(ratio=ratio, source=OutputSource(source_name), timestamp=float(t), requested=requested))
 
 
-def _report_hybrid_frame(core, frame):
+def _report_hybrid_frame(core, frame, fan_fraction):
     """Match Hold's terminal physical feedback, not an intra-frame solve interval."""
     core.set_output(
         AppliedOutput(
@@ -184,6 +184,7 @@ def _report_hybrid_frame(core, frame):
             requested=frame.latched_request,
             feedback_disposition=FrameFeedbackDisposition.COMPLETE,
             sample_complete=True,
+            actual_fan_duty=fan_fraction,
         )
     )
 
@@ -418,6 +419,7 @@ def run_scenario(
             setpoint=setpoint,
         )
     requested, fan_frac = 0.0, 1.0
+    fan_integral = 0.0
     next_solve = 0.0
     actual_auger_on = False
     feedback_start, feedback_delivered, feedback_requested = 0.0, 0.0, 0.0
@@ -456,6 +458,8 @@ def run_scenario(
                         fan_frac = float(fan["duty"]) / 100.0
                 else:
                     requested = float(raw)
+                    if hybrid and core.commands_fan():
+                        fan_frac = core.trace_allocation().fan_duty / 100.0
                 diagnostics = getattr(core, "trace_diagnostics", lambda: None)()
                 duration = getattr(diagnostics, "solve_duration_seconds", None)
                 if duration is not None:
@@ -509,6 +513,7 @@ def run_scenario(
                     sample_complete=False,
                 )
             scheduler.reset(reset_reason)
+            fan_integral = 0.0
             if hybrid:
                 _report(core, 0.0, "manual_override" if manual_start else "lid_open", t)
             frame_wall_start_ms = None
@@ -537,8 +542,11 @@ def run_scenario(
                     delivered_request_s += frame.latched_request * window_s
                     delivered_actual_s += frame.delivered_on_s
                     delivered_window_s += window_s
-                    if hybrid:
-                        _report_hybrid_frame(core, frame)
+                # The solve at this boundary belongs to the next interval.
+                mean_fan = min(1.0, fan_integral / (frame.ended_at_s - frame.nominal_start_s))
+                fan_integral = 0.0
+                if hybrid and frame.complete:
+                    _report_hybrid_frame(core, frame, mean_fan)
                 observation_sequence += 1
                 _observe_frame(
                     core,
@@ -548,7 +556,7 @@ def run_scenario(
                     wall_end_ms=wall_now_ms,
                     temp_c=plant_instance.measured(),
                     setpoint_c=(setpoint - 32.0) * 5.0 / 9.0,
-                    fan_frac=fan_frac,
+                    fan_frac=mean_fan,
                     lid_open=lid_open,
                     manual_override=manual_inhibit,
                     revision=0 if latest_result is None else latest_result.revision,
@@ -580,6 +588,8 @@ def run_scenario(
         if solved:
             feedback_requested = requested
 
+        if not inhibited:
+            fan_integral += fan_frac
         plant_instance.step(
             auger_on=auger_frac,
             fan_frac=0.0 if lid_paused else fan_frac,
@@ -602,7 +612,7 @@ def run_scenario(
             delivered_actual_s += frame.delivered_on_s
             delivered_window_s += window_s
             if hybrid:
-                _report_hybrid_frame(core, frame)
+                _report_hybrid_frame(core, frame, min(1.0, fan_integral / window_s))
 
     temps = np.asarray(temps)
     duties = np.asarray(duties)

@@ -10,6 +10,7 @@ import pytest
 from common.controller_model_state import CheckpointSaveOutcome, ControllerModelStore
 from common.learning_trajectory import canonical_trajectory_digest
 from common.persistence.learning_trajectory import FitRun, LearningTrajectoryRepository
+from controller.hybrid_control import CookProfile
 from controller.model_learning import hybrid_runtime
 from controller.model_learning.contracts import CandidateOrigin, FitRequest
 from controller.model_learning.hybrid_fitting import HybridFitResult, hybrid_model_digest
@@ -62,6 +63,22 @@ def _stop(learner: HybridLearner, index: int) -> None:
     learner.bind_learning_identity(f"trace-{index}", f"cook-{index}", 4)
     assert learner.schedule_corpus_fit(_ONLINE)
     learner.close()
+
+
+def test_next_cook_restores_fan_sensitivity_but_not_last_fan_setting(worker: ModelPersistenceWorker) -> None:
+    plant = CookProfile(dead_s=80, burn_s=60, heat_c_s=0.45, cool_s=1400, fan_loss=0.55)
+    cook = _cook("1", generation=0, controller="adaptive_hybrid", plant=plant, fan_duties=(0.4, 0.7, 1.0))
+    LearningTrajectoryRepository().import_finalized_segments((cook,))
+    learner = _learner(worker, cook.fit_partition_digest)
+    _stop(learner, 1)
+    checkpoint = ControllerModelStore().load_strict("adaptive_hybrid")
+    assert isinstance(checkpoint, dict)
+    assert checkpoint["profile"]["fan_loss"] == pytest.approx(plant.fan_loss, abs=0.05)
+    second = _learner(worker, cook.fit_partition_digest)
+    assert second.restore(checkpoint)
+    assert second.profile == learner.profile
+    checkpoint["profile"]["fan_loss"] = 0.2
+    assert not second.restore(checkpoint)
 
 
 def test_next_cook_uses_only_durable_validated_dynamics(worker: ModelPersistenceWorker) -> None:

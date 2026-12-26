@@ -62,6 +62,28 @@ def test_passive_fit_identifies_actual_delayed_heat_and_beats_the_cold_bank(nois
     assert result.candidate_coast_mae_c < result.incumbent_coast_mae_c
 
 
+def test_measured_variable_airflow_transfers_from_mpc_to_hybrid_without_using_future_fan_commands() -> None:
+    plant = replace(_PLANT, fan_loss=0.65)
+    speeds = (0.4, 0.75, 1.0, 0.55, 0.9)
+    earlier = _cook("earlier", controller="mpc", frames=120, plant=plant, fan_duties=speeds)
+    later = _cook("later", controller="adaptive_hybrid", frames=60, plant=plant, fan_duties=speeds[::-1])
+    result = fit_hybrid_corpus(_request(earlier, later), (earlier, later), None)
+    assert result.profile is not None, result
+    assert result.profile.fan_loss == pytest.approx(plant.fan_loss, abs=0.05)
+    assert result.profile.cool_s == pytest.approx(plant.cool_s, rel=0.04)
+    assert result.profile.dead_s == plant.dead_s
+    assert (result.training_frames, result.validation_frames) == (120, 59)
+    assert result.candidate_coast_mae_c is not None and result.incumbent_coast_mae_c is not None
+    assert result.candidate_coast_mae_c < result.incumbent_coast_mae_c
+
+
+def test_constant_partial_pwm_cannot_identify_fan_loss() -> None:
+    segment = _cook(controller="mpc", fan_duties=(0.6,))
+    result = fit_hybrid_corpus(_request(segment), (segment,), None)
+    assert result.reason == "unidentified-dynamics"
+    assert result.profile is None
+
+
 def test_mixed_physical_sources_fit_one_model_and_hold_out_the_latest_coasts() -> None:
     segments = tuple(
         _cook(str(index), controller=source, frames=60, generation=index + 8, hybrid_generation=index)
@@ -307,7 +329,7 @@ def test_a_single_clean_frame_between_interruptions_is_not_a_transient() -> None
         CookProfile(dead_s=12.5),
         CookProfile(dead_s=320),
         CookProfile(ambient_c=30),
-        CookProfile(fan_loss=0.1),
+        CookProfile(fan_loss=True),
         CookProfile(initial_load=0.5),
         CookProfile(burn_s=900),
         CookProfile(heat_c_s=1e6),

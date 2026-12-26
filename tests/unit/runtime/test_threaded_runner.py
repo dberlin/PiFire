@@ -1613,6 +1613,42 @@ class _ObservationRecordingCore(_OrderRecordingCore, FakeMpcLearningCore):
             self.calls.append(("observe_frame", observation.frame_end_s))
 
 
+def test_threaded_hybrid_rebuild_drops_old_fan_command_until_next_solve():
+    settings = base_settings()
+    settings["controller"]["selected"] = "adaptive_hybrid"
+    mpc = settings["controller"]["config"]["mpc"]
+    control = base_control(mode="Hold")
+    barrier = _ObservationBarrier()
+    runner = ThreadedControllerRunner(FakeCore(), wait_for_period=barrier)
+
+    def step():
+        next_wait = barrier.calls + 1
+        barrier.release.set()
+        assert _wait_for(lambda: barrier.calls == next_wait)
+
+    try:
+        assert barrier.first_waiting.wait(2.0)
+        for enabled in (True, False):
+            mpc.update(enable_fan_input=enabled, fan_min_pct=37, fan_max_pct=69)
+            assert runner.reconfigure(settings, control) == "Active"
+            step()
+            assert runner.controller_type() is ControllerType.ADAPTIVE_HYBRID
+            assert runner.commands_fan() is enabled
+            assert runner.latest().fan is None
+            runner.submit(200.0)
+            step()
+            result = runner.latest()
+            assert result.allocation is not None
+            assert result.allocation.fan_enabled is enabled
+            if enabled:
+                assert result.fan == {"duty": pytest.approx(37 + 32 * result.allocation.normalized_combustion_load)}
+            else:
+                assert result.fan is None
+    finally:
+        barrier.release.set()
+        runner.stop()
+
+
 def test_threaded_runner_delivers_frame_observations_in_timestamp_order_before_update():
     barrier = _ObservationBarrier()
     core = _ObservationRecordingCore()

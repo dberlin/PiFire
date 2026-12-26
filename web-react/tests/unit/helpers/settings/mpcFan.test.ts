@@ -1,7 +1,7 @@
 import type { SettingsSchema } from "@pifire/core/settings/settingsTypes";
 import { describe, expect, it } from "@rstest/core";
 
-import { mpcFanConflict, mpcFanPending } from "../../../../src/helpers/settings/mpcFan";
+import { mpcFanConflict, pendingFanController } from "../../../../src/helpers/settings/mpcFan";
 
 const dcFan = (pwmControl: boolean, fanInput: boolean): SettingsSchema =>
   ({
@@ -35,16 +35,36 @@ describe("mpcFanConflict", () => {
     ).toBe(false);
   });
 
+  it("uses the saved MPC toggle, not Hybrid's own options, for a DC fan", () => {
+    for (const enabled of [true, false]) {
+      expect(
+        mpcFanConflict({
+          selected: "adaptive_hybrid",
+          enableFanInput: !enabled,
+          settings: dcFan(false, enabled),
+        }),
+      ).toBe(enabled);
+    }
+  });
+
   it("does not fire on an AC-fan build", () => {
     const ac = { ...dcFan(false, true), platform: { dc_fan: false } } as unknown as SettingsSchema;
     expect(mpcFanConflict({ selected: "mpc", enableFanInput: true, settings: ac })).toBe(false);
   });
 });
 
-describe("mpcFanPending", () => {
+describe("pendingFanController", () => {
   it("reads saved settings when there is no draft", () => {
-    expect(mpcFanPending(dcFan(true, true), {})).toBe(true);
-    expect(mpcFanPending(dcFan(true, false), {})).toBe(false);
+    expect(pendingFanController(dcFan(true, true), {})).toBe("mpc");
+    expect(pendingFanController(dcFan(true, false), {})).toBeNull();
+  });
+
+  it("uses the shared switch when switching to Hybrid without copying it into the draft", () => {
+    const drafts = {
+      controller: { value: { selected: "adaptive_hybrid", values: {} }, saved: false },
+    };
+    expect(pendingFanController(dcFan(true, true), drafts)).toBe("adaptive_hybrid");
+    expect(pendingFanController(dcFan(true, false), drafts)).toBeNull();
   });
 
   it("prefers an unsaved controller draft over saved settings", () => {
@@ -54,7 +74,7 @@ describe("mpcFanPending", () => {
         saved: false,
       },
     };
-    expect(mpcFanPending(dcFan(true, false), drafts)).toBe(true);
+    expect(pendingFanController(dcFan(true, false), drafts)).toBe("mpc");
   });
 
   it("honours a draft that turns fan control off", () => {
@@ -64,13 +84,13 @@ describe("mpcFanPending", () => {
         saved: false,
       },
     };
-    expect(mpcFanPending(dcFan(true, true), drafts)).toBe(false);
+    expect(pendingFanController(dcFan(true, true), drafts)).toBeNull();
   });
 
   it("is false when the draft selects another controller", () => {
     const drafts = {
       controller: { value: { selected: "pid", values: {} }, saved: false },
     };
-    expect(mpcFanPending(dcFan(true, true), drafts)).toBe(false);
+    expect(pendingFanController(dcFan(true, true), drafts)).toBeNull();
   });
 });

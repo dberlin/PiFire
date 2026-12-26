@@ -524,6 +524,80 @@ describe("ControllerTab MPC fan authority", () => {
   });
 });
 
+describe("ControllerTab shared Hybrid fan settings", () => {
+  const hybridContext = (pwm: boolean, enabled = true, dcFan = true) => ({
+    mode: "Stop",
+    controllerMeta: catalog,
+    settings: {
+      platform: { dc_fan: dcFan },
+      pwm: { pwm_control: pwm },
+      controller: {
+        selected: "adaptive_hybrid",
+        config: { mpc: { enable_fan_input: enabled, fan_min_pct: 47, fan_max_pct: 89 } },
+      },
+    },
+  });
+
+  it("shows the saved MPC curve but saves only Hybrid options", async () => {
+    renderRoute(<ControllerTab />, hybridContext(true));
+    expect(screen.getByText(/MPC Controls Fan is on/i)).toHaveTextContent(/47%.*89%/);
+    expect(screen.getByText(/select MPC.*save.*Adaptive Hybrid/i)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "MPC Controls Fan" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Plateau trim" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(saveMock).toHaveBeenCalledWith(
+        {
+          controller: {
+            selected: "adaptive_hybrid",
+            config: { adaptive_hybrid: { plateau_trim: true } },
+          },
+        },
+        ["controller_update"],
+      ),
+    );
+  });
+
+  it("blocks a pending switch to Hybrid with PWM off, even after an unsaved MPC edit", () => {
+    renderRoute(<ControllerTab />, { ...mpcContext(false), controllerMeta: catalog });
+    fireEvent.click(screen.getByRole("button", { name: "MPC Controls Fan" }));
+    fireEvent.change(screen.getByLabelText("Controller"), { target: { value: "adaptive_hybrid" } });
+    expect(screen.getByRole("alert")).toHaveTextContent(/PWM Control is off/i);
+    expect(screen.getByText(/40%.*100%/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(saveMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps the conflict until the PWM tab's pending enable is saved", () => {
+    renderRoute(<ControllerTab />, hybridContext(false), {
+      drafts: { pwm: { value: { pwm_control: true }, saved: false } },
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent(/save.*PWM Fan/i);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(saveMock).not.toHaveBeenCalled();
+  });
+
+  it("warns about a pending PWM disable without saying PWM is already off", () => {
+    renderRoute(<ControllerTab />, hybridContext(true), {
+      drafts: { pwm: { value: { pwm_control: false }, saved: false } },
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent(/unsaved.*PWM/i);
+    expect(screen.getByRole("alert")).not.toHaveTextContent(/PWM Control is off/i);
+  });
+
+  it("explains a disabled shared switch and does not require PWM", () => {
+    renderRoute(<ControllerTab />, hybridContext(false, false));
+    expect(screen.getByText(/MPC Controls Fan is off/i)).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("does not present a shared DC fan curve or a conflict on AC", () => {
+    renderRoute(<ControllerTab />, hybridContext(false, true, false));
+    expect(screen.queryByText(/MPC Controls Fan is on/i)).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+});
+
 describe("ControllerTab retired neural settings", () => {
   const staleMpcContext = () => ({
     settings: {

@@ -135,6 +135,7 @@ class TraceSafetyContext:
     detail: str
     timestamp_ms: int
     monotonic_ms: int
+    manual_fan: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -521,6 +522,7 @@ class ControlTraceSession:
                 result_revision=revision if revision is not None and revision >= 0 else None,
                 detail=context.detail,
                 monotonic_ms=context.monotonic_ms,
+                manual_fan=context.manual_fan,
             ),
             context.timestamp_ms,
         )

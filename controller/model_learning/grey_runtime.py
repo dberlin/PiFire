@@ -13,6 +13,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
+from itertools import islice
 from typing import Literal, Protocol
 
 import numpy as np
@@ -448,9 +449,10 @@ class GreyLearningRuntime:
         self._learning_pending_fit_transition: FitRequest | None = None
         self._learning_candidate_pair: CandidatePair | None = None
         self._shadow: _ShadowEstimate | None = None
-        # Keep the shortest forecast horizon of actual fuel even while fitting.
-        # The first long forecast must not repeat a single on/off pulse for 10 min.
-        self._forecast_loads: deque[float] = deque(maxlen=MPC_FORECAST_HORIZONS[0].observation_frames)
+        # Bound shadow reconstruction to one forecast horizon. This is not a
+        # fit corpus, an activation seed, or a source of retrospective scores.
+        self._forecast_history: deque[FrameObservation] = deque(maxlen=MPC_FORECAST_HORIZONS[-1].observation_frames)
+        self._forecast_lineage: tuple[LiveLearningIdentity, str] | None = None
         self._load_anchor: _LoadAnchor | None = None
         self._learning_pending_evaluation: ModelEvaluationPayload | None = None
         self._learning_pending_confidence_accepted: bool | None = None
@@ -733,26 +735,29 @@ class GreyLearningRuntime:
         with self._learning_lock:
             return self._learning_candidate_pair
 
+    def _reset_forecast_history(self) -> None:
+        # Keep the watermark so a rejected duplicate cannot reopen an origin.
+        self._shadow = None
+        self._forecast_lineage = None
+        self._forecast_history.clear()
+
     def _register_learning_forecasts(self, observation: FrameObservation):
         start_ms = round(observation.frame_start_s * 1_000)
         end_ms = round(observation.frame_end_s * 1_000)
         if end_ms - start_ms != MPC_OBSERVATION_FRAME_S * 1_000:
-            self._shadow = None
-            self._forecast_loads.clear()
+            self._reset_forecast_history()
             return ()
 
         sequence = observation.observation_sequence
         identity = self._learning_session_id, self._learning_cook_id, observation.role_generation
         anchor = self._load_anchor
         if anchor is None or anchor.identity != identity:
-            self._forecast_loads.clear()
-            self._shadow = None
+            self._reset_forecast_history()
         elif sequence <= anchor.sequence or start_ms < anchor.end_ms:
             return ()
         elif sequence != anchor.sequence + 1 or start_ms != anchor.end_ms:
-            self._forecast_loads.clear()
-            self._shadow = None
-        self._forecast_loads.append(observation.realized_q)
+            self._reset_forecast_history()
+        self._forecast_history.append(observation)
         self._load_anchor = _LoadAnchor(identity, sequence, end_ms)
 
         pair = self._current_learning_candidate_pair()
@@ -774,9 +779,13 @@ class GreyLearningRuntime:
     def _project_pair(self, learning, prepared, pair, observation):
         shadow = self._shadow
         if shadow is None or shadow.candidate is not pair or shadow.identity != learning.identity:
-            # Activation owns the control-period estimator and seeds it from the
-            # trajectory. The shadow sees only frame endpoints, so give it its
-            # own discretization and anchor the first reading without advancing.
+            # A replacement model can replay compatible measured endpoints,
+            # never the previous candidate's filter state or its forecasts.
+            lineage = learning.identity, prepared.candidate.request.fit_corpus.fit_partition_digest
+            if self._forecast_lineage is not None and self._forecast_lineage != lineage:
+                self._reset_forecast_history()
+                self._forecast_history.append(observation)
+            self._forecast_lineage = lineage
             durable = self._challenger_state
             descriptor = (
                 durable.candidate
@@ -786,7 +795,14 @@ class GreyLearningRuntime:
             estimator, config = self._pair_factory._frame_observer(
                 pair.controller.config, descriptor, MPC_OBSERVATION_FRAME_S
             )
-            estimator.reset(observation.realized_q, observation.temp_c)
+            # Only the shadow sees this replay. Anchor its oldest endpoint
+            # without advancing, then correct once per elapsed frame through
+            # the current endpoint. Only the current frame becomes an origin.
+            history = iter(self._forecast_history)
+            first = next(history)
+            estimator.reset(first.realized_q, first.temp_c)
+            for frame in history:
+                estimator.update(frame.realized_q, frame.temp_c)
             shadow = _ShadowEstimate(pair, learning.identity, estimator, config)
             self._shadow = shadow
         else:
@@ -798,7 +814,9 @@ class GreyLearningRuntime:
         challenger = GreyBoxPredictionAdapter.from_estimator(shadow.estimator, config=shadow.config)
         # Freeze a single causal assumption for both models. Observation,
         # phase, actuator evidence and estimator corrections remain unsmoothed.
-        projected_load = math.fsum(self._forecast_loads) / len(self._forecast_loads)
+        count = min(len(self._forecast_history), MPC_FORECAST_HORIZONS[0].observation_frames)
+        recent = islice(reversed(self._forecast_history), count)
+        projected_load = math.fsum(frame.realized_q for frame in recent) / count
         return learning.register_causal_forecasts(
             observation,
             incumbent_predict=lambda origin: self._forecast_from_adapter(incumbent, origin, projected_load),
@@ -832,10 +850,7 @@ class GreyLearningRuntime:
             if result.history.accepted and not operator_frame:
                 self._register_learning_forecasts(observation)
             else:
-                # Discard the signal, not the watermark. A replay of the last
-                # registered origin must not re-enter the pending evaluator.
-                self._shadow = None
-                self._forecast_loads.clear()
+                self._reset_forecast_history()
         request = getattr(result, "request", None)
         with self._learning_lock:
             if learning is self._learning and isinstance(request, FitRequest):

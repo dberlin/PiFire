@@ -96,6 +96,50 @@ def test_trim_is_reset_by_manual_takeover_and_invalid_measurements_do_not_feed()
     assert core.update(25) > 0
 
 
+def test_hybrid_pwm_uses_the_mpc_load_axis_even_when_auger_is_limited():
+    core = Controller({"enable_fan_input": True, "fan_min_pct": 40, "fan_max_pct": 90}, "C", {"u_max": 0.6})
+    core.set_target(150)
+    assert core.commands_fan()
+    for current in (30, 149, 240):
+        duty = core.update(current)
+        allocation = core.trace_allocation()
+        assert allocation is not None
+        assert allocation.fan_duty == pytest.approx(40 + 50 * duty / 0.6)
+
+
+def test_simulator_applies_hybrid_pwm_and_returns_the_integral_not_the_final_request():
+    from controller.grill_sim import GrillSim
+
+    class RecordingGrill(GrillSim):
+        def step(self, auger_on, fan_frac, lid_open=False):
+            delivered.append(fan_frac)
+            return super().step(auger_on, fan_frac, lid_open)
+
+    delivered, feedback = [], []
+
+    def setup(core):
+        apply = core.set_output
+
+        def record(output):
+            if output.sample_complete:
+                feedback.append(output.actual_fan_duty)
+            apply(output)
+
+        core.set_output = record
+
+    run_scenario(
+        "adaptive_hybrid",
+        Scenario("pwm-step", duration_s=60, setpoints=[(0, 400), (9, 50)]),
+        plant=RecordingGrill(seed=1),
+        seed=1,
+        config={"enable_fan_input": True, "fan_min_pct": 40, "fan_max_pct": 90},
+        core_setup=setup,
+    )
+    assert min(delivered) == pytest.approx(0.4)
+    assert max(delivered) == pytest.approx(0.9)
+    assert feedback == pytest.approx([sum(delivered[i : i + 20]) / 20 for i in range(0, 60, 20)])
+
+
 def test_production_comparison_closes_frames_instead_of_replaying_requested_fuel():
     observed = []
     run_scenario(

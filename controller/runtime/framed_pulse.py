@@ -771,6 +771,7 @@ class FramedPulseRuntime:
                 sample_complete=(
                     disposition is FrameFeedbackDisposition.COMPLETE and feedback_source is OutputSource.CONTROLLER
                 ),
+                actual_fan_duty=self._fan_fraction(applied_fan_duty),
             )
             controller = self._configured()[1]
             feedback_start = controller.pulse_feedback_start_s

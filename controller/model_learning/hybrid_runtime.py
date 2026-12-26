@@ -62,9 +62,13 @@ class _Dynamics(_Record):
     burn_s: float
     heat_c_s: float
     cool_s: float
+    # Zero is the original fan-independent model. Omit it to preserve v1 checksums.
+    fan_loss: float = Field(default=0.0, ge=0, le=1, exclude_if=lambda value: value == 0)
 
     def profile(self) -> CookProfile:
-        return CookProfile(dead_s=self.dead_s, burn_s=self.burn_s, heat_c_s=self.heat_c_s, cool_s=self.cool_s)
+        return CookProfile(
+            dead_s=self.dead_s, burn_s=self.burn_s, heat_c_s=self.heat_c_s, cool_s=self.cool_s, fan_loss=self.fan_loss
+        )
 
 
 class _Fit(_Record):
@@ -428,6 +432,8 @@ class HybridLearner:
                 "installation": installation,
                 "corpus": snapshot.identity.corpus_digest,
                 "configuration": HYBRID_CONFIG_DIGEST,
+                # The physical partition and legacy model identity are unchanged.
+                "fit_method": "measured-pwm-v1",
                 "parent": self.model_digest,
                 "parent_generation": self.generation,
                 "revision": 0 if intent.parent is None else intent.parent.revision,
@@ -579,7 +585,11 @@ class HybridLearner:
                 profile=None
                 if selected is None
                 else _Dynamics(
-                    dead_s=selected.dead_s, burn_s=selected.burn_s, heat_c_s=selected.heat_c_s, cool_s=selected.cool_s
+                    dead_s=selected.dead_s,
+                    burn_s=selected.burn_s,
+                    heat_c_s=selected.heat_c_s,
+                    cool_s=selected.cool_s,
+                    fan_loss=selected.fan_loss,
                 ),
                 retained_decision=None if changed or parent is None else parent.decision,
                 fit=fit,

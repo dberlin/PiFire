@@ -203,7 +203,7 @@ class ControllerBase:
         """Use framed pulses for every controller request."""
         return ActuationMode.FRAMED_PULSE
 
-    def commands_fan(self):
+    def commands_fan(self) -> bool:
         """Whether this controller issues fan duty commands (vs. auger-only)."""
         return False
 

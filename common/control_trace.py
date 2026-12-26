@@ -535,6 +535,8 @@ class SafetyEventPayload:
     detail: NonBlankString
     monotonic_ms: NonNegativeInt | None = None
     payload_type: Literal["safety_event"] = "safety_event"
+    # Historical events cover fuel; fan/PWM ownership can overlap independently.
+    manual_fan: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
 
 
 @dataclass(frozen=True, slots=True, config=_DATACLASS_CONFIG)
@@ -730,8 +732,8 @@ def _validate_hybrid_observation(observation: ModelObservationPayload) -> None:
         return
     if (
         observation.probe_source is None
-        or observation.requested_fan_duty is not None
-        or observation.actual_fan_duty != 1.0
+        or observation.actual_fan_duty is None
+        or observation.actual_fan_duty <= 0.0
         or observation.output_source is not OutputSource.CONTROLLER
         or observation.lid_open is not False
         or observation.safety_inhibited is not False
@@ -742,6 +744,20 @@ def _validate_hybrid_observation(observation: ModelObservationPayload) -> None:
         or observation.continuous is not True
     ):
         raise ValueError("eligible Adaptive Hybrid observations require uninterrupted controller delivery")
+    # Allocation commands are percentages. The independent measured mean and
+    # the requested duty in an observation are fractions, and may differ.
+    request = observation.requested_fan_duty
+    if request is not None and observation.combined_allocation is None:
+        raise ValueError("Adaptive Hybrid fan request requires its producing allocation")
+    for allocation in (observation.baseline_allocation, observation.combined_allocation):
+        if allocation is None:
+            continue
+        commanded = allocation.requested_fan_duty
+        if allocation.fan_enabled != (request is not None) or (
+            request is not None
+            and (commanded is None or not math.isclose(commanded / 100, request, rel_tol=0, abs_tol=1e-12))
+        ):
+            raise ValueError("Adaptive Hybrid fan request must match its allocation")
     duration_ms = observation.frame_end_ms - observation.frame_start_ms
     actual_duty = round(observation.delivered_on_seconds * 1_000) / duration_ms
     if not math.isclose(observation.realized_auger_duty, actual_duty, rel_tol=0, abs_tol=1e-9):
@@ -1251,6 +1267,15 @@ class ControlTraceRecord(BaseModel):
             and self.payload.monotonic_ms is None
         ):
             raise ValueError("current safety events require a monotonic boundary")
+        if (
+            isinstance(self.payload, SafetyEventPayload)
+            and self.payload.manual_fan
+            and (
+                self.controller is not ControllerType.ADAPTIVE_HYBRID
+                or self.payload.event not in (SafetyEventType.MANUAL_TAKEOVER, SafetyEventType.MANUAL_RELEASE)
+            )
+        ):
+            raise ValueError("manual fan events require an Adaptive Hybrid takeover or release")
         if self.schema_version < 4 and isinstance(
             self.payload, (CalibrationTracePayload, ModelObservationPayload, ModelEvaluationPayload)
         ):

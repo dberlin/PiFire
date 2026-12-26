@@ -32,6 +32,74 @@ def test_learned_transport_delay_controls_when_a_delivered_pulse_can_heat_the_ch
     np.testing.assert_allclose(delayed.expected, before_arrival + delayed.feed_gain * 0.8)
 
 
+def test_fan_cooling_uses_delivered_airflow_and_freezes_it_for_a_coast():
+    profile = CookProfile(fan_loss=0.8)
+    low, high = (HybridMPC.from_profile(profile, maximum=0.9) for _ in range(2))
+    assert low.predict_delivery(140, 0.0, fan=0.4) > high.predict_delivery(140, 0.0, fan=1.0)
+    np.testing.assert_array_equal(low.burning, high.burning)
+    assert low.coast_forecast(8)[-1] > high.coast_forecast(8)[-1]
+    assert low.request(145, 160) <= high.request(145, 160)
+
+
+@pytest.mark.parametrize("policy", [HybridMPC, TrimmedHybridMPC])
+def test_fast_startup_rise_brakes_before_arrival_and_releases_on_a_plateau(policy):
+    # A known delay can leave essentially no disagreement among hypotheses.
+    profile = CookProfile(dead_s=160, burn_s=90, heat_c_s=0.18, cool_s=1300)
+    ramp = policy.from_profile(profile, maximum=0.9)
+    for measured in (45, 55):
+        ramp.request(measured, 100)
+        ramp.observe_delivery(0.1)
+    assert ramp.request(65, 100) == 0
+    assert ramp.refresh(65, 100) == 0
+    assert ramp.refresh(65, 250) > 0
+    for _ in range(9):
+        ramp.observe_delivery(0)
+        ramp.request(65, 100)
+    ramp.observe_delivery(0)
+    assert ramp.request(65, 100) > 0
+
+
+def test_first_coast_prediction_cannot_see_airflow_delivered_after_the_cut():
+    profile = CookProfile(fan_loss=0.8)
+    series = []
+    for fan in (0.4, 1.0):
+        model = CoastController.from_profile(profile, maximum=0.9)
+        model.predict_delivery(150, 0.4, fan=0.65)
+        series.append(model.predict_cut(152, 5, fan=fan))
+    assert series[0][1] == series[1][1]
+    assert series[0][0] > series[1][0]
+
+
+@pytest.mark.parametrize("policy", [HybridMPC, TrimmedHybridMPC])
+def test_startup_brake_does_not_reopen_fuel_at_the_first_band_crossing(policy):
+    profile = CookProfile(dead_s=300, burn_s=10, heat_c_s=0.125, cool_s=1000)
+    model = policy.from_profile(profile, maximum=0.9)
+    for measured in (68, 78, 88):
+        duty = model.request(measured, 100)
+        model.observe_delivery(duty)
+    assert model.request(98, 100) == 0
+    assert model.refresh(100, 100) == 0
+
+
+def test_plateau_correction_cannot_reclassify_a_resumed_cold_rise_as_a_new_target():
+    profile = CookProfile(dead_s=300, burn_s=10, heat_c_s=0.125, cool_s=1000)
+    model = TrimmedHybridMPC.from_profile(profile, maximum=0.9)
+    for measured in (50, 70, *([90] * 7), 92):
+        model.request(measured, 100)
+        model.observe_delivery(0)
+    assert model.trim_c != 0
+    assert model.request(94, 100) == 0
+
+
+def test_hot_restart_does_not_apply_cold_start_braking_to_a_small_relative_gap():
+    # A grill already near 550 F is resuming a hold, not approaching from cold.
+    model = HybridMPC.from_profile(CookProfile(dead_s=160, burn_s=90, cool_s=1000), maximum=0.9)
+    for reading in (273, 275):
+        model.request(reading, 288)
+        model.observe_delivery(0)
+    assert model.request(277, 288) > 0
+
+
 @pytest.mark.parametrize("delay", [19.9, 320])
 def test_learned_controller_rejects_delay_outside_the_physical_grid(delay):
     with pytest.raises(ValueError):

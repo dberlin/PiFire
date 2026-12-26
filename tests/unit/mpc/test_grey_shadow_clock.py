@@ -11,6 +11,7 @@ from controller.grey_box import GreyBoxPredictionAdapter
 from controller.model_learning.grey_runtime import GreyLearningProcessOwner
 from controller.mpc_model import GreyBoxEKF, GreyBoxKF
 from controller.runtime.model_fitting import CandidatePair, GreyFitWorker
+from tests.unit.common._model_challenger_helpers import _corpus
 from tests.unit.mpc._grey_learning_runtime_helpers import (
     _CorpusWorker,
     _frame,
@@ -84,16 +85,22 @@ def _reference(harness, candidate, frames):
 
 
 def test_first_long_forecast_uses_prior_observed_pulses_but_not_future_fuel(shadow, monkeypatch):
-    harness, learning, _ = shadow
+    harness, learning, candidate = shadow
     runtime = harness.runtime
     active = harness.active.estimator
     active.update(0.25, 100.0)
+    frames = tuple(
+        replace(_frame(sequence), realized_q=duty) for sequence, duty in enumerate((1.0, 0.25, 0.0, 0.5, 0.25, 0.0))
+    )
     with monkeypatch.context() as scoped:
         scoped.setattr(runtime, "_current_learning_candidate_pair", lambda: None)
-        for sequence, duty in enumerate((1.0, 0.25, 0.0, 0.5, 0.25)):
-            runtime.observe_frame(replace(_frame(sequence), realized_q=duty))
+        for frame in frames[:-1]:
+            runtime.observe_frame(frame)
 
-    runtime.observe_frame(replace(_frame(5), realized_q=0.0))
+    runtime.observe_frame(frames[-1])
+    assert {origin.origin_sequence for origin in learning.pending_origins} == {5}
+    assert learning.completed_horizon_seconds == ()
+    assert _forecast(learning, 5) == pytest.approx(_reference(harness, candidate, frames))
     origin = next(o for o in learning.pending_origins if o.horizon_seconds == 600)
     # Five contiguous frames, including the zero at the origin, averaged
     # 20% load. The oldest full-power frame has already fallen out.
@@ -103,6 +110,29 @@ def test_first_long_forecast_uses_prior_observed_pulses_but_not_future_fuel(shad
     assert origin.phase == "coasting"
     runtime.observe_frame(replace(_frame(6), realized_q=1.0))
     assert origin.incumbent_prediction_c == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("same_partition", [True, False])
+def test_replacement_shadow_replays_only_compatible_delivered_history(shadow, same_partition):
+    harness, learning, _ = shadow
+    frames = tuple(replace(_frame(i), realized_q=q) for i, q in enumerate((0.0, 0.6, 0.2, 0.0)))
+    for frame in frames[:-1]:
+        harness.runtime.observe_frame(frame)
+
+    corpus = learning.prepared.candidate.request.fit_corpus if same_partition else _corpus("other-grill")
+    preparation, _, components = _operator_candidate(harness, fit_corpus=corpus)
+    candidate = CandidatePair(harness.factory.build_estimator(components.controller.config), components.controller)
+    initial = candidate.estimator.x.copy()
+    learning.restore_persisted_challenger(
+        replace(preparation, candidate_pair=candidate), evaluation_epoch=1, consecutive_wins=0
+    )
+    harness.runtime.observe_frame(frames[-1])
+
+    expected = _reference(harness, candidate, frames if same_partition else frames[-1:])
+    assert _forecast(learning, 3) == pytest.approx(expected)
+    assert {origin.origin_sequence for origin in learning.pending_origins} == {3}
+    assert learning.completed_horizon_seconds == ()
+    np.testing.assert_array_equal(candidate.estimator.x, initial)
 
 
 def test_shadow_integrates_realized_load_for_elapsed_frames_without_touching_transfer_pair(shadow):

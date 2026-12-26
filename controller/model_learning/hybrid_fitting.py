@@ -82,7 +82,7 @@ def validate_profile(profile: CookProfile) -> None:
         and 120 <= profile.cool_s * profile.heat_c_s <= 2_500
         and profile.ambient_c == _AMBIENT
         and profile.initial_load == 0.25
-        and profile.fan_loss == 0
+        and 0 <= profile.fan_loss <= 1
     ):
         raise ValueError("unsupported Adaptive Hybrid dynamics or initial conditions")
 
@@ -115,9 +115,10 @@ def _eligible(frame: LearningTrajectoryFrame, segment: LearningTrajectorySegment
         and frame.monotonic_end_ms - frame.monotonic_start_ms == _FRAME * 1_000
         and frame.auger_delivery_certainty is FrameDeliveryCertainty.EXACT
         and frame.fan_delivery_certainty is FrameDeliveryCertainty.EXACT
-        and frame.mean_actual_fan_duty == 1.0
         and frame.delivered_fan_on_seconds == _FRAME
-        and frame.fan_duty_integral_seconds == _FRAME
+        and 0 < frame.mean_actual_fan_duty <= 1
+        # Before independent PWM readback, only full-on Hybrid was admissible.
+        and (frame.mean_actual_fan_duty == 1 or "physical_evidence_version" in provenance)
         and frame.ambient_source == "configured"
         and isinstance(ambient, (int, float))
         and not isinstance(ambient, bool)
@@ -238,6 +239,7 @@ def _matches(request: FitRequest, segments: tuple[LearningTrajectorySegment, ...
 class _Run:
     duty: FloatArray
     temperature: FloatArray
+    fan: FloatArray
     split: int
 
 
@@ -252,8 +254,11 @@ def _runs(segments: tuple[LearningTrajectorySegment, ...]) -> tuple[_Run, ...]:
         for eligible, frames in groupby(segment.scored_hold_frames, partial(_eligible, segment=segment)):
             if eligible:
                 samples = np.fromiter(
-                    ((frame.realized_auger_duty, frame.chamber_temperature_c) for frame in frames),
-                    dtype=(np.float64, 2),
+                    (
+                        (frame.realized_auger_duty, frame.chamber_temperature_c, frame.mean_actual_fan_duty)
+                        for frame in frames
+                    ),
+                    dtype=(np.float64, 3),
                 )
                 if len(samples) >= 2:
                     clean.append(samples)
@@ -261,12 +266,12 @@ def _runs(segments: tuple[LearningTrajectorySegment, ...]) -> tuple[_Run, ...]:
     runs = []
     for samples in clean:
         split = min(remaining, len(samples))
-        runs.append(_Run(samples[:, 0], samples[:, 1], split))
+        runs.append(_Run(samples[:, 0], samples[:, 1], samples[:, 2], split))
         remaining -= split
     return tuple(runs)
 
 
-def _fill_training_matrix(runs: tuple[_Run, ...], decay: float, data: FloatArray) -> None:
+def _fill_training_matrix(runs: tuple[_Run, ...], decay: float, data: FloatArray, *, pwm: bool) -> None:
     """Project out the unknown entry fire separately in each clean run."""
     offset = 0
     for run in runs:
@@ -283,9 +288,39 @@ def _fill_training_matrix(runs: tuple[_Run, ...], decay: float, data: FloatArray
         block[:, 0] = np.diff(above)
         block[:, 1] = -above[:-1]
         block[:, 2 : 3 + _MAX_LAG] = np.lib.stride_tricks.sliding_window_view(duty, _MAX_LAG + 1)[:, ::-1]
-        block[:, 3 + _MAX_LAG :] = np.lib.stride_tricks.sliding_window_view(fire, _MAX_LAG + 1)[:, ::-1]
+        fire_windows = np.lib.stride_tricks.sliding_window_view(fire, _MAX_LAG + 1)
+        block[:, 3 + _MAX_LAG : 4 + 2 * _MAX_LAG] = fire_windows[:, ::-1]
+        if pwm:
+            # Air cools the chamber *now*, unlike pellets still in transit.
+            # Integrate loss by the endpoint trapezoid, before projecting
+            # out this run's entry fire. The fan is centered as in CookGrillSim.
+            block[:, 1] -= 0.5 * block[:, 0]
+            block[:, -1] = block[:, 1] * (run.fan[_MAX_LAG : run.split] - 0.65)
         transient = transient[: len(block)]
         block -= np.outer(transient, (transient @ block) / (transient @ transient))
+
+
+def _full_speed_fit(
+    change: FloatArray, cooling: FloatArray, arrival: FloatArray, fire: FloatArray, decay: float, burn_s: float
+) -> tuple[float, float, FloatArray] | None:
+    """Refine the split between old fire and new fuel using the exact exponential integral."""
+    cool_s = 1_600.0
+    refinement = 0
+    while True:
+        cool = math.exp(-_FRAME / cool_s)
+        fire_gain = (cool - decay) / (1 / burn_s - 1 / cool_s)
+        heating = fire_gain * fire + ((1 - cool) * cool_s - fire_gain) * arrival
+        design = np.column_stack((cooling, heating))
+        coefficients, _, rank, _ = np.linalg.lstsq(design, change, rcond=None)
+        fraction, heat = coefficients
+        if rank != 2 or not 0 < fraction < 1:
+            return None
+        cool_s = -_FRAME / math.log1p(-fraction)
+        if not 250 <= cool_s <= 8_000 or heat <= 0:
+            return None
+        refinement += 1
+        if refinement == 3:
+            return cool_s, float(heat), change - design @ coefficients
 
 
 def _fit(runs: tuple[_Run, ...], rows: int) -> CookProfile | None:
@@ -293,40 +328,44 @@ def _fit(runs: tuple[_Run, ...], rows: int) -> CookProfile | None:
     best_error = math.inf
     lag_errors = [math.inf] * (_MAX_LAG + 1)
     best = None
-    data = np.empty((rows, 2 + 2 * (_MAX_LAG + 1)))
+    pwm = any(np.any(run.fan[: run.split] != 1.0) for run in runs)
+    data = np.empty((rows, 2 + 2 * (_MAX_LAG + 1) + int(pwm)))
     change, cooling = data[:, 0], data[:, 1]
     for burn_s in _BURN_GRID_S:
         decay = math.exp(-_FRAME / burn_s)
-        _fill_training_matrix(runs, decay, data)
+        _fill_training_matrix(runs, decay, data, pwm=pwm)
         for lag in range(_MAX_LAG + 1):
             arrival = data[:, 2 + lag]
             fire = data[:, 3 + _MAX_LAG + lag]
-            # At fixed burn/lag the chamber recurrence is linear in cooling
-            # fraction and integrated heat. Refine the small cooling correction
-            # to the split between old fire and new fuel using the same exact
-            # exponential integral as CoastController.
-            cool_s = 1_600.0
-            for refinement in range(3):
-                cool = math.exp(-_FRAME / cool_s)
-                fire_gain = (cool - decay) / (1 / burn_s - 1 / cool_s)
-                total_gain = (1 - cool) * cool_s
-                heating = fire_gain * fire + (total_gain - fire_gain) * arrival
-                design = np.column_stack((cooling, heating))
+            fan_loss = 0.0
+            if pwm:
+                # Integrated burning fuel is known up to the projected entry fire.
+                # Rank three is essential: one fixed partial speed cannot identify
+                # separate passive and forced convection terms.
+                tail = burn_s * (1 - decay)
+                heating = tail * fire + (_FRAME - tail) * arrival
+                design = np.column_stack((cooling, heating, data[:, -1]))
                 coefficients, _, rank, _ = np.linalg.lstsq(design, change, rcond=None)
-                fraction, heat = coefficients
-                if rank != 2 or not 0 < fraction < 1:
-                    break
-                cool_s = -_FRAME / math.log1p(-fraction)
+                fraction, heat, forced = coefficients
+                if rank != 3 or fraction <= 0 or not 0 <= forced <= fraction:
+                    continue
+                cool_s = float(_FRAME / fraction)
+                fan_loss = float(forced / fraction)
                 if not 250 <= cool_s <= 8_000 or heat <= 0:
-                    break
-                if refinement < 2:
                     continue
                 residual = change - design @ coefficients
-                error = float(residual @ residual)
-                lag_errors[lag] = min(lag_errors[lag], error)
-                if error < best_error:
-                    best_error = error
-                    best = CookProfile(dead_s=float(lag * _FRAME), burn_s=burn_s, heat_c_s=float(heat), cool_s=cool_s)
+            else:
+                fitted = _full_speed_fit(change, cooling, arrival, fire, decay, burn_s)
+                if fitted is None:
+                    continue
+                cool_s, heat, residual = fitted
+            error = float(residual @ residual)
+            lag_errors[lag] = min(lag_errors[lag], error)
+            if error < best_error:
+                best_error = error
+                best = CookProfile(
+                    dead_s=float(lag * _FRAME), burn_s=burn_s, heat_c_s=float(heat), cool_s=cool_s, fan_loss=fan_loss
+                )
     if best is not None:
         # Periodic pulses can make different delays indistinguishable. Never
         # resolve such aliases by floating-point noise or the validation set.
@@ -394,20 +433,19 @@ def _score(validation: tuple[tuple[_Run, dict[int, int]], ...], profile: CookPro
         )
         # A Hold-entry anchor may fall anywhere in the first interval. Start
         # with its first physical endpoint, never invent an opening sample.
-        model.prime_delivery(float(run.duty[0]))
+        model.prime_delivery(float(run.duty[0]), fan=float(run.fan[0]))
         for i in range(1, len(run.duty)):
-            predicted = model.predict_delivery(float(run.temperature[i - 1]), float(run.duty[i]))
-            if i < run.split:
-                continue
-            total_error += abs(predicted - float(run.temperature[i]))
-            frames += 1
+            measured, fan = float(run.temperature[i - 1]), float(run.fan[i])
             if i in cuts:
                 end = cuts[i]
-                # Freeze both observer and hypothesis weights at the actual
-                # cut. No later measured temperature enters this forecast.
-                forecast = model.coast_forecast(end - i)
+                predicted, forecast = model.predict_cut(measured, end - i, fan=fan)
                 coast_error += float(np.mean(np.abs(run.temperature[i:end] - forecast)))
                 windows += 1
+            else:
+                predicted = model.predict_delivery(measured, float(run.duty[i]), fan=fan)
+            if i >= run.split:
+                total_error += abs(predicted - float(run.temperature[i]))
+                frames += 1
     return _Scores(total_error / frames, coast_error / windows)
 
 

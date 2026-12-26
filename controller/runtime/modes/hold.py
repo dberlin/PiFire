@@ -3,7 +3,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from enum import IntEnum
 from hashlib import sha256
-from math import ceil, isfinite
+from math import ceil, inf, isfinite
 from typing import TYPE_CHECKING, Literal, Protocol, cast, runtime_checkable
 
 import controller.runtime.runner as _runner_mod
@@ -59,7 +59,13 @@ from controller.runtime.framed_pulse import (
     PulseControllerState,
 )
 from controller.runtime.learning_trajectory import LearningTrajectoryRuntime
-from controller.runtime.logic.fan import controller_fan_authority, start_fan
+from controller.runtime.logic.fan import (
+    clamp_duty,
+    controller_fan_authority,
+    hybrid_controller_config,
+    pwm_matches_request,
+    start_fan,
+)
 from controller.runtime.logic.pulse import PulseResetReason
 from controller.runtime.logic.pwm import hold_duty_cycle
 from controller.runtime.model_persistence import ModelPersistenceWorker
@@ -72,6 +78,7 @@ from controller.runtime.modes.hold_learning import (
 from controller.runtime.passive_learning import PassiveLearning
 
 if TYPE_CHECKING:
+    from controller.model_learning.contracts import FrameObservation
     from controller.mpc_model import EstimatorSeed
 
 
@@ -220,7 +227,7 @@ class HoldMode(ControlMode):
     most intricate mode: it owns a ControllerRunner (PID/MPC) built at setup
     and reconfigured on `control['controller_update']`, its own auger-cycle
     timing driven by the controller's cycle_ratio output (not the plain
-    elapsed-time toggle used by other cycling modes), a setup-time fan-ownership
+    elapsed-time toggle used by other cycling modes), a hardware-gated fan-ownership
     capability (`self.state.controller.controls_fan`, from the runner's
     `commands_fan()`), lid-open detection, and PWM-duty-from-temp-profile fan
     control paths.
@@ -394,6 +401,25 @@ class HoldMode(ControlMode):
         if completion.missing_observation_reason is not None and completion.result_revision > 0:
             self._trace_missing_frame_observation(completion)
 
+    def _manual_fan_overlaps(self, start_ms: int, end_ms: int) -> bool:
+        """Match the physical interval, not the asynchronous publication time."""
+        for takeover, release in reversed(self._manual_fan_windows):
+            if takeover < end_ms:
+                return release is None or release > start_ms
+        return False
+
+    def _fan_observation(self, observation: FrameObservation) -> FrameObservation:
+        """Only the active Hybrid controller rejects manual air as a native observation."""
+        if (
+            self._manual_fan_windows
+            and self._controller_name == ControllerType.ADAPTIVE_HYBRID.value
+            and self._manual_fan_overlaps(
+                round(observation.frame_start_s * 1_000), round(observation.frame_end_s * 1_000)
+            )
+        ):
+            return replace(observation, manual_override=True, continuous=False)
+        return observation
+
     def _deliver_framed_completion(self, completion: FramedPulseCompletion) -> None:
         trace = self._control_trace
         if completion.observation is not None and (
@@ -403,7 +429,7 @@ class HoldMode(ControlMode):
             learning = cast(HoldLearningRuntime, self._hold_learning)
             learning.submit_completed_observation(
                 completion.frame_key,
-                completion.observation,
+                self._fan_observation(completion.observation),
                 completion.applied,
             )
         elif completion.applied is not None:
@@ -425,7 +451,7 @@ class HoldMode(ControlMode):
                 learning = cast(HoldLearningRuntime, self._hold_learning)
                 learning.submit_completed_observation(
                     (round(observation.frame_start_s * 1_000), round(observation.frame_end_s * 1_000)),
-                    observation,
+                    self._fan_observation(observation),
                 )
             dispatch.observation_delivery_index += 1
         while dispatch.completion_delivery_index < len(result.completions):
@@ -589,6 +615,7 @@ class HoldMode(ControlMode):
         trajectory = self.ctx.learning_trajectory
         if isinstance(trajectory, LearningTrajectoryRuntime):
             trajectory.passive = None
+            trajectory.manual_fan_overlaps = None
         try:
             passive.close(durable=durable)
         except Exception as error:
@@ -622,6 +649,7 @@ class HoldMode(ControlMode):
                 logger=self.ctx.event_log,
             )
             trajectory.passive = self._passive_learning
+            trajectory.manual_fan_overlaps = self._manual_fan_overlaps
         except Exception as error:
             self._trace_warning(f"Background learning unavailable: {error}")
 
@@ -690,22 +718,51 @@ class HoldMode(ControlMode):
             return 0.0
         return 100.0 if status.pwm is None else float(status.pwm)
 
+    def on_settings_reload(self) -> None:
+        """A shared fan curve change must rebuild Hybrid even on a settings-only save."""
+        control = self.control
+        if self._hybrid_config is None or control is None or control["controller_update"]:
+            return
+        try:
+            updated = hybrid_controller_config(self.settings, control)
+        except TypeError, ValueError:
+            # Route rejected settings through the normal guarded runner rebuild.
+            control["controller_update"] = True
+        else:
+            control["controller_update"] = updated != self._hybrid_config
+
     def _configure_fan_authority(self) -> None:
-        """Grant fan ownership only when the configured controller can drive it."""
-        wants_fan = self._runner.commands_fan() if self._runner is not None else False
-        has_authority = controller_fan_authority(self.settings, self.control)
-        if wants_fan and not has_authority:
+        """Bind fan capability and trace settings to the installed generation."""
+        self._hybrid_config = (
+            hybrid_controller_config(self.settings, self.control)
+            if self._controller_name == ControllerType.ADAPTIVE_HYBRID.value and self._runner is not None
+            else None
+        )
+        self._controller_wants_fan = self._runner is not None and self._runner.commands_fan()
+        self._refresh_fan_authority()
+        if self._controller_wants_fan and not self.state.controller.controls_fan:
             self.ctx.event_log.error(
                 f"Controller '{self.settings['controller']['selected']}' is configured to command "
                 "the fan, but its duty cannot reach the hardware (PWM Control is off, or this is "
                 "not a DC-fan build). Enable Settings > PWM Fan > PWM Control. Fan commands from "
                 "the controller will be ignored; the non-controller fan paths stay active."
             )
-        self.state.controller.controls_fan = wants_fan and has_authority
         if not self.state.controller.controls_fan:
             self.state.controller.fan_duty = self._actual_fan_duty(
                 self._hold_output_status(self.grill.get_output_status())
             )
+
+    def _refresh_fan_authority(self) -> None:
+        assert self.control is not None
+        controller = self.state.controller
+        owns_fan = self._controller_wants_fan and controller_fan_authority(self.settings, self.control)
+        if self._hybrid_config is not None and owns_fan != (self._hybrid_config["coast_fan"] is not None):
+            # Retire the old forecast and its pulse at the normal generation boundary.
+            self.control["controller_update"] = True
+        if controller.controls_fan and not owns_fan:
+            # Do not carry the retired controller duty through a profile interval.
+            self.state.fan.update_time = -inf
+        controller.controls_fan = owns_fan
 
     def on_cook_identity_rotated(self, previous_cook_id, cook_id, now) -> None:
         """Close old cook evidence authority before opening the replacement session."""
@@ -756,9 +813,11 @@ class HoldMode(ControlMode):
             return None
         controller_settings = self.settings.get("controller", {})
         configs = controller_settings.get("config", {}) if isinstance(controller_settings, Mapping) else {}
-        config = configs.get(self._controller_name, {}) if isinstance(configs, Mapping) else {}
-        if not isinstance(config, Mapping):
-            config = {}
+        config = self._hybrid_config
+        if config is None:
+            config = configs.get(self._controller_name, {}) if isinstance(configs, Mapping) else {}
+            if not isinstance(config, Mapping):
+                config = {}
         globals_settings = self.settings.get("globals", {})
         temperature_unit = str(globals_settings.get("units", "F")) if isinstance(globals_settings, Mapping) else "F"
         ambient_celsius = self._controller_ambient_c(config)
@@ -942,6 +1001,9 @@ class HoldMode(ControlMode):
 
     def setup(self):
         self._teardown = _HoldTeardownState()
+        self._manual_fan_windows: list[tuple[int, int | None]] = []
+        self._manual_fan_trace_identity: TraceSessionIdentity | None = None
+        self._fan_readback_unavailable = False
         self._lid_open_end_wall_time = 0.0
         self._sear_duty: float | None = None
         self._hybrid_inhibited_revision = 0
@@ -1875,6 +1937,8 @@ class HoldMode(ControlMode):
             ptemp,
             current_output_status,
         )
+        if self._manual_fan_active(now):
+            self._track_manual_fan(True, now)
         if self._admit_clock() is None:
             return
         if (
@@ -1967,6 +2031,8 @@ class HoldMode(ControlMode):
             self._adopt_runner_configuration(now, current_output_status)
             runner_adopted = True
             current_output_status = self.grill.get_output_status()
+        else:
+            self._refresh_fan_authority()
         trace = self._control_trace
         if (
             self._controller_name == ControllerType.ADAPTIVE_HYBRID.value
@@ -2226,7 +2292,6 @@ class HoldMode(ControlMode):
         context: _HoldTickContext,
         runner_result: _HoldRunnerResult,
     ) -> _HoldInhibitionDecision:
-        ctx = self.ctx
         control = self.control
         settings = self.settings
         result = runner_result.result
@@ -2304,10 +2369,6 @@ class HoldMode(ControlMode):
                 controller.pulse_allocation_evidence_checked = not direct_pid
                 controller.pulse_allocation_result_revision = result.revision if result.allocation is not None else None
                 controller.pulse_requested_fan_duty = result.fan["duty"] if result.fan is not None else None
-                if result.fan is not None and controller_fan_authority(settings, control):
-                    controller.fan_duty = result.fan["duty"]
-                    control["duty_cycle"] = controller.fan_duty
-                    ctx.store.write_control_snapshot(control, origin="control")
             controller.pulse_stale_command = result.stale_state is ResultStaleState.STALE
 
         lid_will_open = (
@@ -2542,6 +2603,77 @@ class HoldMode(ControlMode):
                 if feedback is not None:
                     self._dispatch_framed_feedback(feedback)
 
+    def _manual_fan_active(self, now: float) -> bool:
+        deadline = max(self.state.manual_override["fan"], self.state.manual_override["pwm"])
+        return deadline > 0 and deadline >= now
+
+    def _track_manual_fan(self, active: bool, now: float) -> None:
+        windows = self._manual_fan_windows
+        was_active = bool(windows and windows[-1][1] is None)
+        if not active and not was_active:
+            return
+        # Foreign controllers retain their own telemetry and causal history.
+        # Only passive Hybrid readback attestation consults these windows.
+        trace = self._control_trace if self._controller_name == ControllerType.ADAPTIVE_HYBRID.value else None
+        identity = None if trace is None else trace.identity
+        if was_active and active and self._manual_fan_trace_identity == identity:
+            return
+        now_ms = round(now * 1_000)
+        if not was_active:
+            windows.append((now_ms, None))
+        elif not active:
+            windows[-1] = (windows[-1][0], now_ms)
+        # A takeover can precede the first session or outlive a cook rotation.
+        # Never publish a release without a matching takeover in that session.
+        announced = self._manual_fan_trace_identity == identity
+        self._manual_fan_trace_identity = identity if active else None
+        if trace is not None and identity is not None and (active or announced):
+            trace.record_safety(
+                TraceSafetyContext(
+                    event=SafetyEventType.MANUAL_TAKEOVER if active else SafetyEventType.MANUAL_RELEASE,
+                    inhibit_reason=InhibitReason.MANUAL_OVERRIDE if active else InhibitReason.NONE,
+                    result_revision=trace.update_state.result_revision,
+                    detail="manual fan or PWM override applied" if active else "manual fan or PWM override expired",
+                    timestamp_ms=int(self.ctx.clock.wall_time() * 1_000),
+                    monotonic_ms=now_ms,
+                    manual_fan=True,
+                )
+            )
+
+    def _controller_fan_status(self, status: _HoldOutputStatus, duty: float) -> _HoldOutputStatus:
+        """A matching command cache cannot prove a PWM write reached the device."""
+        readback = getattr(self.grill, "get_output_readback", None)
+        if not callable(readback) or not status.fan or status.pwm != duty:
+            return status
+        try:
+            observed = readback()
+        except Exception as error:
+            # An optional vendor read can fail independently of command I/O.
+            # Never mask a write failure or infer a stopped fan from a failed read.
+            if not self._fan_readback_unavailable:
+                self.ctx.event_log.warning(f"Fan readback unavailable: {error}")
+            observed = None
+        fan = observed.get("fan") if isinstance(observed, Mapping) else None
+        pwm = observed.get("pwm") if isinstance(observed, Mapping) else None
+        if fan is False:
+            return replace(status, fan=False)
+        if not isinstance(pwm, (int, float)) or isinstance(pwm, bool) or not 0 <= pwm <= 100:
+            journal = getattr(self.grill, "journal", None)
+            if isinstance(journal, ActuationDeliveryJournal) and not self._fan_readback_unavailable:
+                journal.mark_uncertain(
+                    "PWM readback unavailable",
+                    round(self.ctx.clock.monotonic() * 1_000),
+                    channel=ActuatorChannel.FAN_PWM,
+                )
+            self._fan_readback_unavailable = True
+            return status
+        if self._fan_readback_unavailable:
+            self._fan_readback_unavailable = False
+            observe_outputs = getattr(self.grill, "observe_outputs", None)
+            if callable(observe_outputs):
+                observe_outputs()
+        return status if pwm_matches_request(self.grill, duty, pwm) else replace(status, pwm=pwm)
+
     def _apply_hold_lid_fan_hardware_and_state(
         self,
         context: _HoldTickContext,
@@ -2553,6 +2685,7 @@ class HoldMode(ControlMode):
         ptemp = context.ptemp
         trace = context.trace
         control = self.control
+        assert control is not None
         settings = self.settings
 
         grill_platform = self.grill
@@ -2613,6 +2746,7 @@ class HoldMode(ControlMode):
             self._lid_open_end_wall_time = self.ctx.clock.wall_time() + settings["cycle_data"]["LidOpenPauseTime"]
             self.state.target_temp_achieved = False
 
+        fan_overridden = self._manual_fan_active(now)
         if self.state.lid.open_detected and now > self.state.lid.expires:
             self.state.lid.open_detected = False
             if trace is not None:
@@ -2626,7 +2760,8 @@ class HoldMode(ControlMode):
                         monotonic_ms=round(self.ctx.clock.monotonic() * 1_000),
                     )
                 )
-            start_fan(grill_platform, settings, control["duty_cycle"])
+            if not fan_overridden:
+                start_fan(grill_platform, settings, control["duty_cycle"])
         if control["lid_open_toggle"]:
             control["lid_open_toggle"] = False
             self.ctx.store.write_control_snapshot(control, origin="control")
@@ -2691,19 +2826,42 @@ class HoldMode(ControlMode):
                 self.state.lid.expires = now + settings["cycle_data"]["LidOpenPauseTime"]
                 self._lid_open_end_wall_time = self.ctx.clock.wall_time() + settings["cycle_data"]["LidOpenPauseTime"]
 
+        if self.state.lid.open_detected or fan_overridden:
+            return
+        self._track_manual_fan(False, now)
         if sear_active(control):
-            if not self.state.lid.open_detected and self.state.manual_override["fan"] < now:
-                status = grill_platform.get_output_status()
-                if not status["fan"]:
-                    start_fan(grill_platform, settings)
-                elif settings["platform"]["dc_fan"] and status["pwm"] != settings["pwm"]["max_duty_cycle"]:
-                    grill_platform.set_duty_cycle(settings["pwm"]["max_duty_cycle"])
+            status = grill_platform.get_output_status()
+            if not status["fan"]:
+                start_fan(grill_platform, settings)
+            elif settings["platform"]["dc_fan"] and status["pwm"] != settings["pwm"]["max_duty_cycle"]:
+                grill_platform.set_duty_cycle(settings["pwm"]["max_duty_cycle"])
             return
 
-        if (
+        controller = self.state.controller
+        fan_status = context.output_status
+        if controller.controls_fan:
+            # Refresh between solves as well: a manual PWM change or a lost
+            # write must not displace the command until the next revision.
+            duty = controller.pulse_requested_fan_duty
+            if controller.pulse_stale_command:
+                duty = settings["pwm"]["max_duty_cycle"]
+            if duty is not None:
+                controller.fan_duty = clamp_duty(duty, settings["pwm"])
+                if control["duty_cycle"] != controller.fan_duty:
+                    control["duty_cycle"] = controller.fan_duty
+                    self.ctx.store.write_control_snapshot(control, origin="control")
+                fan_status = self._controller_fan_status(fan_status, controller.fan_duty)
+                if controller.pulse_stale_command:
+                    # A stale solve inhibits fuel and requires maximum air, even
+                    # during the off portion of a Smoke Plus cycle.
+                    if not fan_status.fan:
+                        start_fan(grill_platform, settings)
+                    elif fan_status.pwm != controller.fan_duty:
+                        grill_platform.set_duty_cycle(controller.fan_duty)
+                    return
+        elif (
             settings["platform"]["dc_fan"]
             and control["pwm_control"]
-            and not self.state.controller.controls_fan
             and (now - self.state.fan.update_time) > settings["pwm"]["update_time"]
         ):
             self.state.fan.update_time = now
@@ -2712,7 +2870,7 @@ class HoldMode(ControlMode):
                 control["duty_cycle"] = duty
                 self.ctx.store.write_control_snapshot(control, origin="control")
 
-        self._smoke_plus_fan_tick(now, ptemp, context.output_status)
+        self._smoke_plus_fan_tick(now, ptemp, fan_status)
 
     def _flush_tick_trace(self, trace: ControlTraceSession | None) -> None:
         if trace is not None:
@@ -2752,6 +2910,9 @@ class HoldMode(ControlMode):
 
     def _on_manual_output(self, name, output):
         if self._teardown.discontinuity_reason is not None:
+            return
+        if name in ("fan", "pwm"):
+            self._track_manual_fan(True, self._last_now)
             return
         if name != "auger" or self._runner is None:
             return

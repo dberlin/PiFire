@@ -8,7 +8,7 @@ import { SettingsFieldErrorsProvider } from "../../../helpers/settings/fieldErro
 import {
   MPC_FAN_DISABLED_NOTE,
   MPC_FAN_PWM_NOTE,
-  mpcFanPending,
+  pendingFanController,
 } from "../../../helpers/settings/mpcFan";
 import { hasDcFan } from "../../../helpers/settings/platform";
 import { SETTINGS_DEFAULTS } from "../../../helpers/settings/settingsDefaults.gen";
@@ -73,13 +73,11 @@ export function PwmTab() {
   // Hooks — and the route stays registered so a bookmarked URL still resolves.
   const dcFan = hasDcFan(settings);
 
-  // The controller's own duty replaces the temperature profile entirely
-  // (controller/runtime/modes/hold.py gates that path on the controller NOT
-  // owning the fan), so those inputs describe settings nothing will read.
-  const mpcOwnsFan = mpcFanPending(settings, drafts);
-  // Read from the draft, not from `settings`, so flipping the toggle clears
-  // the warning before the user saves.
-  const mpcFanInert = mpcOwnsFan && !pwm.pwm_control;
+  // A controller curve replaces the temperature profile. With PWM off neither
+  // curve can run, so keep the profile locked but don't claim fan authority.
+  const fanController = pendingFanController(settings, drafts);
+  const hybrid = fanController === "adaptive_hybrid";
+  const profileDisabled = fanController !== null;
 
   // Column min/max come from the tab's CURRENT local values so a duty-cycle
   // edit clamps against whatever is on screen (including an un-saved
@@ -174,9 +172,12 @@ export function PwmTab() {
           onChange={(v) => set("pwm_control", v)}
           path="pwm.pwm_control"
         />
-        {mpcFanInert && (
+        {fanController && !pwm.pwm_control && (
           <p className="pf-settings-error-text" role="alert">
-            {MPC_FAN_PWM_NOTE}
+            {hybrid
+              ? "Adaptive Hybrid uses the saved MPC Controls Fan setting, but PWM Control is off. " +
+                "Enable PWM Control to let Adaptive Hybrid control the fan."
+              : MPC_FAN_PWM_NOTE}
           </p>
         )}
         <NumberField
@@ -186,7 +187,7 @@ export function PwmTab() {
           onChange={(v) => set("update_time", v)}
           min={1}
           suffix="s"
-          disabled={mpcOwnsFan}
+          disabled={profileDisabled}
           path="pwm.update_time"
         />
         <NumberField
@@ -218,9 +219,17 @@ export function PwmTab() {
           suffix="Hz"
           path="pwm.frequency"
         />
-        {mpcOwnsFan && <p className="pf-settings-hint">{MPC_FAN_DISABLED_NOTE}</p>}
+        {fanController && pwm.pwm_control && (
+          <p className="pf-settings-hint">
+            {hybrid
+              ? "With these settings, Adaptive Hybrid uses the saved MPC fan curve instead of " +
+                "the temperature profile below. On the Controller tab, select MPC to edit the " +
+                "curve or turn off MPC Controls Fan."
+              : MPC_FAN_DISABLED_NOTE}
+          </p>
+        )}
         <RangeProfileTable
-          disabled={mpcOwnsFan}
+          disabled={profileDisabled}
           boundaries={pwm.temp_range_list}
           profiles={pwm.profiles}
           columns={DUTY_COLUMNS}

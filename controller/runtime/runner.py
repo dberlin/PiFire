@@ -4,7 +4,7 @@
 set_target/submit/latest to run the control math, reconfigure() to rebuild the
 core on a settings change, control_period() for the mode's poll interval, and
 commands_fan() so the caller knows whether this controller issues its own fan
-command (MPC) or leaves fan control to the temperature-profile logic.
+command (MPC or Adaptive Hybrid) or leaves fan control to the temperature-profile logic.
 `SyncControllerRunner` runs the underlying controller module's `update()`
 synchronously on submit/latest -- control math and probe-read cadence are the
 same cadence. `ThreadedControllerRunner` runs the core on a background thread
@@ -52,6 +52,7 @@ from controller.base import (
 from controller.model_learning.contracts import CandidateOrigin
 from controller.mpc_allocator import AllocationResult
 from controller.runtime.clock import CallableClock, Clock, RealClock
+from controller.runtime.logic.fan import hybrid_controller_config
 from controller.runtime.model_lifecycle import ModelLifecycleRunner
 from controller.runtime.model_persistence import (
     DurableActivationReceipt,
@@ -709,6 +710,15 @@ def _capture_completed_result(
     diagnostics = core.trace_diagnostics()
     allocation = core.trace_allocation()
     cycle_ratio = allocation.auger_duty if allocation is not None else public_cycle_ratio
+    # Hybrid keeps the scalar update contract. Like fuel, its air command
+    # belongs to this exact solve's bounded allocation, not a later status read.
+    if (
+        not isinstance(raw, dict)
+        and allocation is not None
+        and allocation.fan_enabled
+        and allocation.fan_duty is not None
+    ):
+        fan = {"duty": allocation.fan_duty}
     baseline_allocation = core.trace_baseline_allocation()
     calibration = core.trace_calibration()
     result = ControllerUpdateResult(
@@ -2454,8 +2464,14 @@ def _build_core(
             controller_kwargs["grey_learning_process"] = grey_learning_process
         elif controller_type in {"pid_sp", "adaptive_hybrid"}:
             controller_kwargs["model_persistence"] = model_persistence
+        configs = settings["controller"]["config"]
+        config = (
+            hybrid_controller_config(settings, control)
+            if controller_type == "adaptive_hybrid"
+            else configs[controller_type]
+        )
         core = module.Controller(
-            settings["controller"]["config"][controller_type],
+            config,
             settings["globals"]["units"],
             settings["cycle_data"],
             **controller_kwargs,

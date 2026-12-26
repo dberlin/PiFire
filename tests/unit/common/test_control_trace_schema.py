@@ -1160,7 +1160,7 @@ def test_hybrid_observation_requires_passive_uninterrupted_delivery_to_be_eligib
         replace(observation, realized_auger_duty=0.4),
         replace(observation, probe_source=None),
         replace(observation, actual_fan_duty=None),
-        replace(observation, actual_fan_duty=0.8),
+        replace(observation, actual_fan_duty=0.0),
         replace(observation, requested_fan_duty=1.0),
     ):
         with pytest.raises(ValueError, match="Adaptive Hybrid"):
@@ -1170,6 +1170,75 @@ def test_hybrid_observation_requires_passive_uninterrupted_delivery_to_be_eligib
     rejected = replace(observation, eligible=False, rejection_reasons=("reset",), reset=True, model_digest=None)
     audit = record.model_copy(update={"payload": rejected})
     assert ControlTraceRecord.from_db_row(audit.to_db_row()) == audit
+
+
+@pytest.mark.parametrize("requested", [None, 0.0, 0.7, 1.0])
+def test_hybrid_observation_preserves_measured_pwm_independently_of_requested_fan(requested) -> None:
+    observation = replace(
+        _canonical_observation_payload(calibration=False),
+        delivered_on_seconds=4.0,
+        requested_fan_duty=requested,
+        actual_fan_duty=0.8,
+    )
+    allocation = AllocationPayload(
+        result_revision=observation.result_revision,
+        normalized_combustion_load=observation.requested_combustion_load,
+        requested_auger_duty=observation.requested_auger_duty,
+        requested_fan_duty=None if requested is None else requested * 100,
+        u_max=0.5,
+        fan_min_pct=0.0,
+        fan_max_pct=100.0,
+        fan_enabled=requested is not None,
+        mpc_has_fan_authority=False,
+        auger_clamp_reason=AllocationClampReason.NONE,
+        fan_clamp_reason=AllocationClampReason.NONE,
+        allocator_revision=observation.allocator_revision,
+    )
+    observation = replace(observation, baseline_allocation=allocation, combined_allocation=allocation)
+    record = ControlTraceRecord(
+        ts_ms=25_000,
+        session_id="trace-session-2",
+        cook_id="cook-1",
+        controller=ControllerType.ADAPTIVE_HYBRID,
+        event_kind=TraceEventKind.MODEL_OBSERVATION,
+        payload=observation,
+    )
+    assert ControlTraceRecord.from_db_row(record.to_db_row()) == record
+    for field in ("baseline_allocation", "combined_allocation"):
+        for invalid in (
+            replace(allocation, mpc_has_fan_authority=True),
+            replace(allocation, fan_enabled=True, requested_fan_duty=80.0),
+        ):
+            changed = replace(observation, **{field: invalid})
+            with pytest.raises(ValueError, match="Adaptive Hybrid"):
+                record.model_copy(update={"payload": changed}).to_db_row()
+    for value in (-0.1, 1.01, float("nan"), float("inf"), True):
+        with pytest.raises(ValidationError):
+            replace(observation, actual_fan_duty=value)
+
+
+def test_hybrid_fan_override_events_keep_legacy_safety_digests_and_reject_other_channels():
+    takeover = SafetyEventPayload(
+        SafetyEventType.MANUAL_TAKEOVER, InhibitReason.MANUAL_OVERRIDE, 1, "manual PWM", monotonic_ms=10
+    )
+    record = ControlTraceRecord(
+        ts_ms=20,
+        session_id="session",
+        controller=ControllerType.ADAPTIVE_HYBRID,
+        event_kind=TraceEventKind.SAFETY_EVENT,
+        payload=takeover,
+    )
+    assert "manual_fan" not in json.loads(record.to_db_row().payload)
+    assert "manual_fan" not in record.model_dump(mode="json")["payload"]
+    override = replace(takeover, manual_fan=True)
+    fan_record = record.model_copy(update={"payload": override})
+    assert ControlTraceRecord.from_db_row(fan_record.to_db_row()) == fan_record
+    with pytest.raises(ValidationError):
+        replace(takeover, manual_fan=1)
+    with pytest.raises(ValueError, match="manual fan"):
+        fan_record.model_copy(update={"controller": ControllerType.MPC}).to_db_row()
+    with pytest.raises(ValueError, match="manual fan"):
+        fan_record.model_copy(update={"payload": replace(override, event=SafetyEventType.STOP)}).to_db_row()
 
 
 def test_hybrid_session_authority_requires_a_complete_restored_checkpoint() -> None:

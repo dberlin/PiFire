@@ -545,12 +545,18 @@ def test_pid_family_hold_records_completed_framed_pulse(hold_cycle, monkeypatch,
     assert (replay := validate_records(recorder.records)).valid, [(issue.code, issue.detail) for issue in replay.issues]
 
 
-def test_real_adaptive_hybrid_hold_replays_delivery_and_cold_model_observations(hold_cycle, monkeypatch, request, ds):
+@pytest.mark.parametrize("enabled,pwm_control", [(False, False), (True, False), (True, True)])
+def test_real_adaptive_hybrid_hold_replays_delivery_and_cold_model_observations(
+    hold_cycle, monkeypatch, request, ds, enabled, pwm_control
+):
     import controller.runtime.runner as runner_module
 
     clock = ManualClock(wall_start=1_700_000_000.0, monotonic_start=100.0)
     recorder = _install_recorder(monkeypatch)
     mode = hold_cycle(None, controller="adaptive_hybrid", clock=clock, dc_fan=True)
+    mode.settings["controller"]["config"]["mpc"].update(enable_fan_input=enabled, fan_min_pct=40.0, fan_max_pct=80.0)
+    mode.control["pwm_control"] = pwm_control
+    mode.ctx.store._control["pwm_control"] = pwm_control
     monkeypatch.setattr(runner_module, "build_runner", build_runner)
     mode.control["cook_id"] = "cook-adaptive-hybrid"
     journal = ActuationDeliveryJournal(
@@ -578,6 +584,10 @@ def test_real_adaptive_hybrid_hold_replays_delivery_and_cold_model_observations(
     header = records[0].payload
     assert isinstance(header, SessionPayload)
     assert header.model_revision is None and header.model_provenance is None
+    assert header.fan_authority is (enabled and pwm_control)
+    config = {entry.key: entry.value for entry in header.controller_config}
+    assert config["enable_fan_input"] is enabled
+    assert (config["fan_min_pct"], config["fan_max_pct"]) == (40.0, 80.0)
     report = controller_learning_report(header.controller.value)
     assert report is not None and report.controller == "adaptive_hybrid"
     frames = [record.payload for record in records if isinstance(record.payload, FramedPulseFramePayload)]
@@ -585,6 +595,21 @@ def test_real_adaptive_hybrid_hold_replays_delivery_and_cold_model_observations(
     assert len(frames) >= 2
     for frame, observation in zip(frames, observations, strict=True):
         assert observation.eligible and observation.role_generation == 0, observation.rejection_reasons
+        allocation = observation.combined_allocation
+        assert allocation is not None and not allocation.mpc_has_fan_authority
+        assert allocation.fan_enabled is enabled
+        assert frame.requested_fan_duty == allocation.requested_fan_duty
+        if enabled:
+            assert frame.requested_fan_duty is not None and 40.0 <= frame.requested_fan_duty <= 80.0
+            assert observation.requested_fan_duty == pytest.approx(frame.requested_fan_duty / 100)
+        else:
+            assert frame.requested_fan_duty is observation.requested_fan_duty is None
+        assert frame.applied_fan_duty is not None
+        assert observation.actual_fan_duty == pytest.approx(frame.applied_fan_duty / 100)
+        if header.fan_authority:
+            assert 0 < frame.applied_fan_duty < 100
+        else:
+            assert frame.applied_fan_duty == 100.0
         assert observation.model_digest is not None
         assert observation.result_revision == frame.result_revision
         assert observation.realized_auger_duty == pytest.approx(frame.delivered_on_seconds / frame.frame_seconds)

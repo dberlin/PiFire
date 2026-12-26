@@ -14,6 +14,7 @@ from controller.model_learning.contracts import FrameObservation
 from controller.model_learning.evaluation import frame_rejection
 from controller.model_learning.hybrid_runtime import HybridLearner
 from controller.mpc_allocator import AllocationResult, allocate
+from controller.mpc_config import normalize_config
 from controller.runtime.clock import Clock
 
 if TYPE_CHECKING:
@@ -42,6 +43,13 @@ class Controller(ControllerBase):
         self._maximum = float(cycle_data["u_max"])
         if not 0 < self._maximum <= 1:
             raise ValueError("invalid maximum auger duty")
+        fan = normalize_config(config)
+        self._enable_fan = fan["enable_fan_input"]
+        self._fan_min = fan["fan_min_pct"] if self._enable_fan else 0.0
+        self._fan_max = fan["fan_max_pct"] if self._enable_fan else 0.0
+        self._coast_fan = config.get("coast_fan", self._fan_min / 100) if self._enable_fan else None
+        if not 0 <= self._fan_min <= self._fan_max <= 100:
+            raise ValueError("invalid Hybrid fan curve")
         self._policy = TrimmedHybridMPC if config.get("plateau_trim") is True else HybridMPC
         self.learner = HybridLearner(
             trajectory_repository=trajectory_repository,
@@ -56,6 +64,9 @@ class Controller(ControllerBase):
         self._ceiling_c = math.inf
         self._allocation: AllocationResult | None = None
         self.set_target(0.0)
+
+    def commands_fan(self) -> bool:
+        return self._enable_fan
 
     def get_control_period(self) -> float:
         # Hold latches a request only at the next physical pulse boundary.
@@ -79,7 +90,11 @@ class Controller(ControllerBase):
                 self._model = (
                     self._policy(default_profiles(), ambient_c=AMBIENT_C, maximum=self._maximum)
                     if profile is None
-                    else self._policy.from_profile(profile, maximum=self._maximum)
+                    else self._policy.from_profile(
+                        profile,
+                        maximum=self._maximum,
+                        coast_fan=self._coast_fan,
+                    )
                 )
             model = self._model
             if model.temperature is None:
@@ -91,9 +106,9 @@ class Controller(ControllerBase):
         self._allocation = allocate(
             duty / self._maximum,
             u_max=self._maximum,
-            fan_min_pct=0.0,
-            fan_max_pct=0.0,
-            enable_fan=False,
+            fan_min_pct=self._fan_min,
+            fan_max_pct=self._fan_max,
+            enable_fan=self._enable_fan,
         )
         return self._allocation.auger_duty
 
@@ -114,6 +129,8 @@ class Controller(ControllerBase):
             or applied.feedback_disposition is not FrameFeedbackDisposition.COMPLETE
             or not applied.sample_complete
             or not 0 <= applied.ratio <= 1
+            or (applied.actual_fan_duty is None and self._model is not None and self._model.fan_sensitive)
+            or (applied.actual_fan_duty is not None and not 0 <= applied.actual_fan_duty <= 1)
         ):
             # A takeover, lid pause or interrupted pulse is not a zero-duty frame.
             self._model = None
@@ -121,7 +138,7 @@ class Controller(ControllerBase):
             self._duties.clear()
             return
         if self._model is not None and self._model.temperature is not None:
-            self._model.observe_delivery(applied.ratio)
+            self._model.observe_delivery(applied.ratio, fan=applied.actual_fan_duty)
             self._delivered = applied.ratio
 
     def observe_frame(self, observation: FrameObservation) -> dict[str, object]:
@@ -131,10 +148,11 @@ class Controller(ControllerBase):
             reason = "calibration"
         if reason is None and observation.probe_source is None:
             reason = "invalid-probe"
-        if reason is None and (observation.result_revision <= 0 or observation.requested_fan_duty is not None):
+        requested = observation.requested_fan_duty
+        if reason is None and (observation.result_revision <= 0 or (requested is not None and not 0 <= requested <= 1)):
             reason = "unknown-actuation"
-        if reason is None and observation.actual_fan_duty != 1.0:
-            reason = "full-fan-delivery-unconfirmed"
+        if reason is None and (observation.actual_fan_duty is None or not 0 < observation.actual_fan_duty <= 1):
+            reason = "fan-delivery-unconfirmed"
         if reason is not None:
             return self._rejected(observation, reason)
         duty = observation.realized_auger_duty

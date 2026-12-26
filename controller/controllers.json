@@ -296,7 +296,7 @@
         {
           "hidden": false,
           "option_default": false,
-          "option_description": "If enabled, the MPC commands fan duty (PWM/DC-fan builds only). [Default=false]",
+          "option_description": "MPC and Adaptive Hybrid use this fan curve when selected (PWM/DC-fan builds only). [Default=false]",
           "option_friendly_name": "MPC Controls Fan",
           "option_name": "enable_fan_input",
           "option_type": "bool"
@@ -380,7 +380,7 @@
       "dependencies": {
         "modules": ["numpy"]
       },
-      "description": "Adapts to how your grill heats up and cuts back the pellet feed when it predicts an overshoot.",
+      "description": "Brakes during heat-up and learns from measured pellet and fan delivery across cooks. Shares the MPC Controls Fan setting and fan limits.",
       "friendly_name": "Adaptive Hybrid",
       "image": "pid.png",
       "link": "",

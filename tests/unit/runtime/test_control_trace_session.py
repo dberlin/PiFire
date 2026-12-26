@@ -434,7 +434,8 @@ def test_hybrid_session_waits_for_restore_and_ignores_unvalidated_snapshot_autho
     assert session.model_authority is None
 
 
-def test_adaptive_hybrid_requires_reproducible_allocations_without_model_authority(ds) -> None:
+@pytest.mark.parametrize("controls_fan", [False, True])
+def test_adaptive_hybrid_requires_reproducible_allocations_without_model_authority(ds, controls_fan) -> None:
     recorder = _Recorder()
     warnings: list[str] = []
     session = ControlTraceSession(recorder, warning=warnings.append)
@@ -443,7 +444,13 @@ def test_adaptive_hybrid_requires_reproducible_allocations_without_model_authori
             controller=ControllerType.ADAPTIVE_HYBRID,
             fallback_model=TraceModelAuthority({"revision": 9}, "runner"),
         ),
-        controller_config={"plateau_trim": True},
+        fan_authority=controls_fan,
+        controller_config={
+            "plateau_trim": True,
+            "enable_fan_input": True,
+            "fan_min_pct": 30.0,
+            "fan_max_pct": 100.0,
+        },
     )
     assert session.ensure_open(context, timestamp_ms=1_000) is not None
     allocation = allocate(0.625, u_max=0.8, fan_min_pct=30.0, fan_max_pct=100.0, enable_fan=True)
@@ -459,7 +466,7 @@ def test_adaptive_hybrid_requires_reproducible_allocations_without_model_authori
         solve_duration_seconds=0.5,
         completed_wall_time=1.5,
     )
-    update = _update_context(result)
+    update = replace(_update_context(result), controls_fan=controls_fan)
     assert session.record_update(update)
     assert not session.record_update(update)
     assert warnings == []
@@ -474,12 +481,19 @@ def test_adaptive_hybrid_requires_reproducible_allocations_without_model_authori
     assert isinstance(header.payload, SessionPayload)
     assert isinstance(command.payload, AdaptiveHybridUpdatePayload)
     assert isinstance(allocated.payload, AllocationPayload)
-    assert [(entry.key, entry.value) for entry in header.payload.controller_config] == [("plateau_trim", True)]
+    assert [(entry.key, entry.value) for entry in header.payload.controller_config] == [
+        ("enable_fan_input", True),
+        ("fan_max_pct", 100.0),
+        ("fan_min_pct", 30.0),
+        ("plateau_trim", True),
+    ]
+    assert header.payload.fan_authority is controls_fan
     assert header.payload.model_revision is None
     assert header.payload.model_provenance is None
     assert command.payload.measured_temperature == 216.5
     assert command.payload.requested_auger_duty == 0.5
     assert command.payload.requested_fan_duty == 73.75
+    assert allocated.payload.fan_enabled and allocated.payload.requested_fan_duty == 73.75
     assert not allocated.payload.mpc_has_fan_authority
     assert validate_records(diagnostics.control_trace.records).valid
 
@@ -489,6 +503,28 @@ def test_adaptive_hybrid_requires_reproducible_allocations_without_model_authori
         changed = command.model_copy(update={"payload": replace(command.payload, **change)})
         mismatch = validate_records([header, changed, allocated])
         assert [issue.code for issue in mismatch.issues] == [ReplayIssueCode.ALLOCATION_MISMATCH]
+
+
+def test_hybrid_session_round_trips_independent_manual_auger_and_pwm_takeovers() -> None:
+    recorder = _Recorder()
+    session = ControlTraceSession(recorder, warning=pytest.fail)
+    context = replace(_context(controller=ControllerType.ADAPTIVE_HYBRID), fan_authority=False)
+    assert session.ensure_open(context, timestamp_ms=1_000) is not None
+    for boundary, (event, fan) in enumerate(
+        (
+            (SafetyEventType.MANUAL_TAKEOVER, True),
+            (SafetyEventType.MANUAL_TAKEOVER, False),
+            (SafetyEventType.MANUAL_RELEASE, True),
+            (SafetyEventType.MANUAL_RELEASE, False),
+        ),
+        start=2_000,
+    ):
+        assert session.record_safety(
+            TraceSafetyContext(event, InhibitReason.NONE, None, "override", boundary, boundary, manual_fan=fan)
+        )
+    restored = [type(record).from_db_row(record.to_db_row()) for record in recorder.records]
+    assert [record.payload.manual_fan for record in restored[1:]] == [True, False, True, False]
+    assert (report := validate_records(restored)).valid, report.issues
 
 
 def test_record_failures_warn_once_until_successful_recovery() -> None:
@@ -813,6 +849,7 @@ def test_frame_and_terminal_applied_intervals_preserve_boundaries_and_identity()
     assert intervals[0].sample_complete
     assert intervals[1].realized_auger_duty == 0.5
     assert intervals[1].realized_combustion_load == 0.4
+    assert all(interval.actual_fan_duty is None for interval in intervals)  # No delivery journal.
     assert session.applied_state.result_revision == 5
 
 

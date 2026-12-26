@@ -7,8 +7,12 @@ import { readSelected } from "../../../helpers/settings/controllerSelection";
 import { setPath } from "../../../helpers/settings/delta";
 import { SettingsFieldErrorsProvider } from "../../../helpers/settings/fieldErrorContext";
 import { MPC_FAN_CONFLICT_MESSAGE, mpcFanConflict } from "../../../helpers/settings/mpcFan";
+import { hasDcFan } from "../../../helpers/settings/platform";
 import { settingsDelta } from "../../../helpers/settings/settingsDelta";
-import { useSettingsDraft } from "../../../helpers/settings/settingsDrafts";
+import {
+  type SettingsDraftContext,
+  useSettingsDraft,
+} from "../../../helpers/settings/settingsDrafts";
 import type { SaveStatus } from "../../../helpers/settings/useSaveSettings";
 import { useSaveSettings } from "../../../helpers/settings/useSaveSettings";
 import { NumberField } from "../fields/NumberField";
@@ -60,12 +64,34 @@ function deriveValues(
   return out;
 }
 
+function HybridFanHint({ settings, meta }: { settings: SettingsSchema; meta: ControllerCatalog }) {
+  const mpc = settings.controller?.config?.mpc;
+  let min = mpc?.fan_min_pct;
+  let max = mpc?.fan_max_pct;
+  if (min === undefined || max === undefined) {
+    for (const opt of meta.metadata.mpc?.config ?? []) {
+      if (opt.option_name === "fan_min_pct") min ??= opt.option_default;
+      if (opt.option_name === "fan_max_pct") max ??= opt.option_default;
+    }
+  }
+
+  return (
+    <p className="pf-settings-hint">
+      Adaptive Hybrid shares the saved MPC fan settings. MPC Controls Fan is{" "}
+      {mpc?.enable_fan_input ? "on" : "off"}.
+      {typeof min === "number" &&
+        typeof max === "number" &&
+        ` Fan duty: ${min}% at minimum fire and ${max}% at maximum fire.`}{" "}
+      To change these settings, select MPC, save your changes, then reselect and save Adaptive
+      Hybrid.
+    </p>
+  );
+}
+
 export function ControllerTab() {
-  const { settings, controllerMeta } = useOutletContext<{
-    settings: SettingsSchema;
-    mode: string;
-    controllerMeta: ControllerCatalog | null;
-  }>();
+  const { settings, controllerMeta, drafts } = useOutletContext<
+    SettingsDraftContext & { controllerMeta: ControllerCatalog | null }
+  >();
   const { save, saving, status, errors } = useSaveSettings();
 
   // Held on SettingsShell, so an unfinished edit survives a trip to another
@@ -111,8 +137,19 @@ export function ControllerTab() {
     settings,
   });
 
+  const hybridFan = selected === "adaptive_hybrid" && hasDcFan(settings);
+  const pwmDraft = drafts.pwm?.value;
+  const pendingPwmOff =
+    hybridFan &&
+    !!settings.controller?.config?.mpc?.enable_fan_input &&
+    !drafts.pwm?.saved &&
+    typeof pwmDraft === "object" &&
+    pwmDraft !== null &&
+    "pwm_control" in pwmDraft &&
+    pwmDraft.pwm_control === false;
+
   const onSave = async () => {
-    if (fanConflict) return; // do NOT call save(): the fan lever would be wired to nothing
+    if (fanConflict) return; // Controller and PWM settings are saved separately.
     let d: object = {};
     d = setPath(d, "controller.selected", selected);
     // Start from the full working bag so a name the selected controller does
@@ -185,6 +222,7 @@ export function ControllerTab() {
           path="controller.selected"
         />
         {entry?.description && <p className="pf-field-hint">{entry.description}</p>}
+        {hybridFan && <HybridFanHint settings={settings} meta={controllerMeta} />}
         {(entry?.config.length ?? 0) === 0 && (
           <p className="pf-field-hint">This controller has no configuration options.</p>
         )}
@@ -254,6 +292,12 @@ export function ControllerTab() {
         {fanConflict && (
           <p className="pf-settings-error-text" role="alert">
             {MPC_FAN_CONFLICT_MESSAGE}
+          </p>
+        )}
+        {!fanConflict && pendingPwmOff && (
+          <p className="pf-settings-error-text" role="alert">
+            Your unsaved change on the PWM Fan tab would prevent Adaptive Hybrid from controlling
+            the fan. Keep PWM Control on to use the shared curve.
           </p>
         )}
         {droppedNotice !== null && (

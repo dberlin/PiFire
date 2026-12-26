@@ -423,6 +423,8 @@ describe("PwmTab MPC fan interaction", () => {
   it("notes that MPC fan commands are inert while PWM control is off", () => {
     renderRoute(<PwmTab />, { settings: mpcFanSettings(false, true), mode: "Stop" });
     expect(screen.getByText(/fan commands will not be applied/i)).toBeInTheDocument();
+    expect(screen.queryByText(/commands the fan directly/i)).toBeNull();
+    expect(fieldInput("Update Time")).toBeDisabled();
   });
 
   it("drops the note as soon as PWM control is toggled on, without saving", () => {
@@ -463,6 +465,56 @@ describe("PwmTab MPC fan interaction", () => {
       },
     );
     expect(fieldInput("Update Time")).toBeDisabled();
+  });
+
+  it("names Hybrid, not MPC, when the saved selection uses the shared curve", () => {
+    const settings = mpcFanSettings(true, true);
+    settings.controller.selected = "adaptive_hybrid";
+    renderRoute(<PwmTab />, { settings, mode: "Stop" });
+    expect(fieldInput("Update Time")).toBeDisabled();
+    expect(screen.getByLabelText("Duty cycle row 1")).toBeDisabled();
+    expect(fieldInput("Min Duty Cycle")).not.toBeDisabled();
+    expect(screen.getByText(/Adaptive Hybrid.*MPC Controls Fan/i)).toBeInTheDocument();
+    expect(screen.queryByText(/MPC controller commands/i)).toBeNull();
+  });
+
+  it("previews a pending Hybrid selection with PWM off", () => {
+    const settings = mpcFanSettings(false, true);
+    settings.controller.selected = "pid";
+    renderRoute(
+      <PwmTab />,
+      { settings, mode: "Stop" },
+      {
+        drafts: {
+          controller: { value: { selected: "adaptive_hybrid", values: {} }, saved: false },
+        },
+      },
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent(/Adaptive Hybrid.*PWM Control is off/i);
+    expect(screen.queryByText(/instead of the temperature profile/i)).toBeNull();
+    expect(fieldInput("Update Time")).toBeDisabled();
+  });
+
+  it("previews an unsaved PWM change with Hybrid selected", () => {
+    const settings = mpcFanSettings(false, true);
+    settings.controller.selected = "adaptive_hybrid";
+    renderRoute(<PwmTab />, { settings, mode: "Stop" });
+    expect(screen.getByRole("alert")).toHaveTextContent(/PWM Control is off/i);
+    fireEvent.click(screen.getByRole("button", { name: "PWM Control" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByText(/Adaptive Hybrid.*MPC Controls Fan/i)).toBeInTheDocument();
+    expect(fieldInput("Update Time")).toBeDisabled();
+    expect(screen.getByLabelText("Duty cycle row 1")).toBeDisabled();
+    expect(saveMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps the profile editable when Hybrid inherits a disabled switch", () => {
+    const settings = mpcFanSettings(true, false);
+    settings.controller.selected = "adaptive_hybrid";
+    renderRoute(<PwmTab />, { settings, mode: "Stop" });
+    expect(fieldInput("Update Time")).not.toBeDisabled();
+    expect(screen.getByLabelText("Duty cycle row 1")).not.toBeDisabled();
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("keeps them editable when MPC does not command the fan", () => {

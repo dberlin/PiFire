@@ -267,6 +267,7 @@ class LearningTrajectoryRuntime:
     sample_age_limit_ms: int = _DEFAULT_SAMPLE_AGE_LIMIT_MS
     trajectory_session_id_factory: Callable[[], str] = field(default=lambda: str(uuid4()))
     passive: PassiveLearning | None = field(init=False, default=None, repr=False)
+    manual_fan_overlaps: Callable[[int, int], bool] | None = field(init=False, default=None, repr=False)
     _mode: ModeEntered | None = field(init=False, default=None)
     _trajectory_session_id: str = field(init=False)
     _trace_session_id: str | None = field(init=False, default=None)
@@ -894,7 +895,18 @@ class LearningTrajectoryRuntime:
                 self._finalize(TrajectoryBreakReason.PROBE_GAP)
                 self._last_break_reason = TrajectoryBreakReason.PROBE_GAP
                 return False
-            if hybrid and (not exact_auger or delivered.fan_duty_integral_seconds != _FRAME_MS / 1_000):
+            if hybrid and (
+                not exact_auger
+                or delivered.fan_on_seconds != _FRAME_MS / 1_000
+                or observation.actual_fan_duty is None
+                or observation.actual_fan_duty <= 0
+                or not math.isclose(
+                    delivered.fan_duty_integral_seconds,
+                    observation.actual_fan_duty * (_FRAME_MS / 1_000),
+                    rel_tol=0,
+                    abs_tol=1e-9,
+                )
+            ):
                 self._finalize(TrajectoryBreakReason.ACTUATION_UNKNOWN)
                 self._last_break_reason = TrajectoryBreakReason.ACTUATION_UNKNOWN
                 return False
@@ -993,7 +1005,10 @@ class LearningTrajectoryRuntime:
             # PID-SP's local allocation uses a unit ceiling. The shared model
             # coordinate, unlike feedback to that controller, uses the grill's.
             normalized_load=None if source in ("pid", "pid_sp") else float(observation.realized_q),
-            independent_readback=verified,
+            # Manual air disqualifies passive Hybrid training, not the native
+            # controller's measured trajectory or direct PID's passive MPC feed.
+            independent_readback=verified
+            and (self.manual_fan_overlaps is None or not self.manual_fan_overlaps(start_ms, end_ms)),
             calibration_origin=observation.calibration_fit,
             role_generation=observation.role_generation,
         )

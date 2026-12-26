@@ -72,19 +72,28 @@ def default_profiles() -> tuple[CookProfile, ...]:
 
 
 class CoastController:
-    """One observer bank, one fixed full fan, one delivered-duty sample per frame."""
+    """One observer bank and one measured fuel/air input per closed frame."""
 
     @classmethod
-    def from_profile(cls, profile: CookProfile, *, maximum: float) -> Self:
+    def from_profile(cls, profile: CookProfile, *, maximum: float, coast_fan: float | None = None) -> Self:
         """Use the identified delay, but infer the new Hold's initial fire from scratch."""
         if not 0 <= profile.dead_s <= MAX_TRANSPORT_LAG_S or profile.dead_s % _FRAME:
             raise ValueError("transport delay must be on the observer's physical frame grid")
-        return cls(
+        model = cls(
             tuple(replace(profile, initial_load=load) for load in (0.0, 0.25, 0.5)),
             ambient_c=profile.ambient_c,
             maximum=maximum,
             fixed_lag=int(profile.dead_s // _FRAME),
         )
+        if coast_fan is not None:
+            # When we own the fan, zero feed implies minimum airflow. Never
+            # assume today's high-fire cooling continues after a fuel cut.
+            if not 0 <= coast_fan <= 1:
+                raise ValueError("coast fan must be a duty fraction")
+            model._coast_fan = coast_fan
+            if model.fan_sensitive:
+                model._set_airflow(coast_fan)
+        return model
 
     def __init__(
         self,
@@ -102,27 +111,44 @@ class CoastController:
         lags = range(lag_frames + 1) if fixed_lag is None else (fixed_lag,)
         bank = [(p, lag) for p in profiles for lag in lags]
         self.lag = np.array([lag for _, lag in bank])
-        rate = np.array([1 / p.burn_s for p, _ in bank])
-        loss = np.array([(1 + 0.35 * p.fan_loss) / p.cool_s for p, _ in bank])
-        heat = np.array([p.heat_c_s for p, _ in bank])
+        self._burn_s = np.array([p.burn_s for p, _ in bank])
+        self._rate = 1 / self._burn_s
+        self._cool_s = np.array([p.cool_s for p, _ in bank])
+        self._fan_loss = np.array([p.fan_loss for p, _ in bank])
+        self.fan_sensitive = bool(self._fan_loss.any())
+        self._heat = np.array([p.heat_c_s for p, _ in bank])
+        self._coast_fan: float | None = None
         self.burning = np.array([p.initial_load for p, _ in bank], dtype=float)
         self.history = np.repeat(self.burning[:, None], lag_frames, axis=1)
         self.score = np.zeros(len(bank))
         self.expected = None
         self.temperature = None
-        self.decay = np.exp(-_FRAME * rate)
-        self.cool = np.exp(-_FRAME * loss)
-        self.fire_gain = heat * np.divide(
-            self.cool - self.decay,
-            rate - loss,
-            out=_FRAME * self.cool,
-            where=np.abs(rate - loss) > 1e-10,
-        )
-        self.feed_gain = heat * (1 - self.cool) / loss - self.fire_gain
+        self.decay = np.exp(-_FRAME * self._rate)
+        self._set_airflow(1.0)
+        self._last_fire_gain = self.fire_gain
 
+    def _gains(self, fan: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        loss = (1 + self._fan_loss * (fan - 0.65)) / self._cool_s
+        cool = np.exp(-_FRAME * loss)
+        fire_gain = self._heat * np.divide(
+            cool - self.decay,
+            self._rate - loss,
+            out=_FRAME * cool,
+            where=np.abs(self._rate - loss) > 1e-10,
+        )
+        return cool, fire_gain, self._heat * (1 - cool) / loss - fire_gain
+
+    def _set_airflow(self, fan: float) -> None:
+        self._forecast_fan = fan
+        self.cool, self.fire_gain, self.feed_gain = self._gains(fan)
+        self._response_dirty = True
+
+    def _prepare_response(self) -> None:
+        # Validation never solves a move. Only build the horizon for live requests.
+        self._response_dirty = False
         # Each future endpoint is affine in (chamber above ambient, fire,
         # next duty), with no further delivery. Precompute these coefficients.
-        shape = (COAST_HORIZON_S // _FRAME, len(bank))
+        shape = (COAST_HORIZON_S // _FRAME, len(self.lag))
         self.chamber = np.empty(shape)
         self.reserve = np.empty(shape)
         self.new_fuel = np.empty(shape)
@@ -146,16 +172,25 @@ class CoastController:
             residual = self.temperature - self.expected
             self.score *= math.exp(-_FRAME / COAST_HORIZON_S)
             self.score += residual**2
-            self.burning = np.clip(self.burning + _CORRECTION * residual / self.fire_gain, 0, 1)
+            self.burning = np.clip(self.burning + _CORRECTION * residual / self._last_fire_gain, 0, 1)
         best = self.score.min()
         weights = np.exp(-0.5 * (self.score - best) / (_NOISE_C**2 + best / 10))
         self._weights = weights / weights.sum()
 
-    def predict_delivery(self, measured_c: float, duty: float) -> float:
+    def predict_delivery(self, measured_c: float, duty: float, *, fan: float = 1.0) -> float:
         """Advance a replay by one measured input without seeing its endpoint."""
         self._open_frame(measured_c)
-        self.observe_delivery(duty)
+        self.observe_delivery(duty, fan=fan)
         return self.ambient_c + float(self.expected @ self._weights)
+
+    def predict_cut(self, measured_c: float, frames: int, *, fan: float) -> tuple[float, tuple[float, ...]]:
+        """Freeze a zero-feed forecast at the cut, then score the first measured input."""
+        if not 1 <= frames <= COAST_HORIZON_S // _FRAME:
+            raise ValueError("coast length outside the predictive horizon")
+        self._open_frame(measured_c)
+        forecast = self._coast_endpoints(measured_c - self.ambient_c, frames)
+        self.observe_delivery(0.0, fan=fan)
+        return self.ambient_c + float(self.expected @ self._weights), forecast
 
     def coast_forecast(self, frames: int) -> tuple[float, ...]:
         """Open-loop endpoints from the last delivery, assuming no further fuel."""
@@ -163,10 +198,13 @@ class CoastController:
             raise RuntimeError("complete a delivery before forecasting a coast")
         if not 1 <= frames <= COAST_HORIZON_S // _FRAME:
             raise ValueError("coast length outside the predictive horizon")
-        chamber = self.expected
+        first = self.ambient_c + float(self.expected @ self._weights)
+        return (first, *self._coast_endpoints(self.expected, frames - 1))
+
+    def _coast_endpoints(self, chamber, frames: int) -> tuple[float, ...]:
         fire = self.burning
-        forecast = [self.ambient_c + float(chamber @ self._weights)]
-        for step in range(1, frames):
+        forecast = []
+        for step in range(1, frames + 1):
             age = self.lag - step
             arriving = np.where(age >= 0, self.history[np.arange(len(age)), np.maximum(age, 0)], 0.0)
             chamber = self.cool * chamber + self.fire_gain * fire + self.feed_gain * arriving
@@ -176,6 +214,8 @@ class CoastController:
 
     def request(self, measured_c: float, target_c: float) -> float:
         self._open_frame(measured_c)
+        if self._response_dirty:
+            self._prepare_response()
         # Predict up to the point where a new command can first have any effect.
         chamber = np.full_like(self.burning, self.temperature)
         fire = self.burning
@@ -215,18 +255,33 @@ class CoastController:
         self.history[:, 0] = duty
         return arriving
 
-    def prime_delivery(self, duty: float) -> None:
-        """Replay known fuel before the first reliable temperature, without scoring it."""
+    def prime_delivery(self, duty: float, *, fan: float = 1.0) -> None:
+        """Replay measured inputs before the first reliable endpoint, without scoring it."""
         if self.temperature is not None or self.expected is not None:
             raise RuntimeError("cannot prime fuel after starting the observer")
+        if not 0 <= fan <= 1:
+            raise ValueError("expected measured fan delivery")
+        if self.fan_sensitive and self._coast_fan is None and fan != self._forecast_fan:
+            self._set_airflow(fan)
         self._advance_fuel(duty)
 
-    def observe_delivery(self, duty: float) -> None:
+    def observe_delivery(self, duty: float, *, fan: float | None = 1.0) -> None:
         if self.temperature is None:
             raise ValueError("expected a measured duty for the current frame")
+        if self.fan_sensitive and (fan is None or not 0 <= fan <= 1):
+            raise ValueError("expected measured fan delivery")
+        cool, fire_gain, feed_gain = self.cool, self.fire_gain, self.feed_gain
+        if self.fan_sensitive and fan is not None and fan != self._forecast_fan:
+            if self._coast_fan is None:
+                # No future PWM samples in replay: persist only the last measurement.
+                self._set_airflow(fan)
+                cool, fire_gain, feed_gain = self.cool, self.fire_gain, self.feed_gain
+            else:
+                cool, fire_gain, feed_gain = self._gains(fan)
         fire = self.burning
         arriving = self._advance_fuel(duty)
-        self.expected = self.cool * self.temperature + self.fire_gain * fire + self.feed_gain * arriving
+        self._last_fire_gain = fire_gain
+        self.expected = cool * self.temperature + fire_gain * fire + feed_gain * arriving
         self.temperature = None
 
 
@@ -239,15 +294,18 @@ class AdaptiveMPC(CoastController):
         first, tail = np.meshgrid(duties, duties, indexing="ij")
         self.first = first.ravel()
         self.tail = tail.ravel()
+        self.last = 0.0
+        self._previous_move = 0.0
+
+    def _prepare_response(self) -> None:
+        super()._prepare_response()
         response = self.new_fuel.cumsum(axis=0)
         self.maintenance = np.zeros_like(response)
         self.maintenance[5:] = response[:-5]
         self.move = response - self.maintenance
-        self.last = 0.0
-        self._previous_move = 0.0
 
-    def observe_delivery(self, duty: float) -> None:
-        super().observe_delivery(duty)
+    def observe_delivery(self, duty: float, *, fan: float | None = 1.0) -> None:
+        super().observe_delivery(duty, fan=fan)
         # Intermediate refreshes must not become additional moves in the cost.
         self._previous_move = self.last
 
@@ -264,6 +322,50 @@ class AdaptiveMPC(CoastController):
 
 class HybridMPC(AdaptiveMPC):
     """Let the predictive move reduce, never increase, a risky coast pulse."""
+
+    def __init__(self, profiles, *, ambient_c, maximum, fixed_lag=None):
+        super().__init__(profiles, ambient_c=ambient_c, maximum=maximum, fixed_lag=fixed_lag)
+        self._approach_target: float | None = None
+        self._heating = False
+        self._last_probe: float | None = None
+        self._last_rise = 0.0
+        self._runout_frames = self.lag + self._burn_s / _FRAME
+        self._brake_c = 0.0
+
+    def _optimization_target(self, measured_c: float, target_c: float) -> float:
+        return target_c
+
+    def request(self, measured_c: float, target_c: float) -> float:
+        duty = super().request(measured_c, self._optimization_target(measured_c, target_c))
+        gap = target_c - measured_c
+        if self._last_probe is None or self._approach_target != target_c:
+            self._approach_target = target_c
+            # A hot restart can be several bands under a high sear setpoint
+            # while already holding most of the target's thermal energy.
+            self._heating = gap > max(4 * _BAND_C, 0.2 * (target_c - self.ambient_c))
+            self._last_rise = 0.0
+        rise = 0.0 if self._last_probe is None else measured_c - self._last_probe
+        if gap <= _BAND_C and rise <= 0:
+            self._heating = False
+        # On a long heat-up the plateau fit can underestimate energy in flight.
+        # Require two consecutive rises and use the smaller, not a probe spike.
+        sustained = max(0.0, min(self._last_rise, rise))
+        self._brake_c = sustained * float(self._weights @ self._runout_frames) if self._heating else 0.0
+        self._last_probe = measured_c
+        self._last_rise = rise
+        return self._brake(duty, gap)
+
+    def refresh(self, measured_c: float, target_c: float) -> float:
+        duty = super().refresh(measured_c, self._optimization_target(measured_c, target_c))
+        if target_c != self._approach_target:
+            return duty
+        return self._brake(duty, target_c - measured_c)
+
+    def _brake(self, duty: float, gap: float) -> float:
+        if self._brake_c > 0:
+            # Taper over one control band. A refresh revises headroom, not time.
+            self.last = duty * min(1.0, max(0.0, (gap - self._brake_c) / _BAND_C))
+        return self.last
 
     def _choose(self, headroom, weights):
         coast = CoastController._choose(self, headroom, weights)
@@ -291,15 +393,14 @@ class TrimmedHybridMPC(HybridMPC):
         self._target_c = None
         self.trim_c = 0.0
 
+    def _optimization_target(self, measured_c: float, target_c: float) -> float:
+        return target_c if self._plateau_changed(measured_c, target_c) else target_c + self.trim_c
+
     def request(self, measured_c: float, target_c: float) -> float:
         # Don't integrate a duplicate request that the observer will reject.
         if self.temperature is None:
             self._update_trim(measured_c, target_c)
-        return super().request(measured_c, target_c + self.trim_c)
-
-    def refresh(self, measured_c: float, target_c: float) -> float:
-        trim = 0.0 if self._plateau_changed(measured_c, target_c) else self.trim_c
-        return super().refresh(measured_c, target_c + trim)
+        return super().request(measured_c, target_c)
 
     def _plateau_changed(self, measured_c: float, target_c: float) -> bool:
         return target_c != self._target_c or abs(measured_c - self._past[-1]) > 10 / 1.8

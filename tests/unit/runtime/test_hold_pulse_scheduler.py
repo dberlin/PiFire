@@ -634,6 +634,40 @@ def test_missed_frames_are_recorded_as_skipped_without_catchup(hold_cycle, monke
     assert terminal_feedback[-1].feedback_disposition is FrameFeedbackDisposition.DISCARDED
 
 
+@pytest.mark.parametrize("smoke_plus", [False, True])
+def test_stale_hybrid_command_restores_maximum_air_until_fresh_fuel_and_air_arrive(hold_cycle, request, smoke_plus):
+    first = _output(1, 0.9, fan_duty=60.0)
+    stale = replace(first, stale_state=ResultStaleState.STALE)
+    recovered = _output(2, 0.5, fan_duty=70.0)
+    runner = FakeControllerRunner(period=1.0, commands_fan=True).script([first, stale, recovered])
+    hold = hold_cycle(runner, controller="adaptive_hybrid", dc_fan=True)
+    hold.settings["controller"]["config"]["mpc"]["enable_fan_input"] = True
+    hold.settings["pwm"]["max_duty_cycle"] = 85
+    hold.control["pwm_control"] = True
+    hold.setup()
+    request.addfinalizer(lambda: hold.teardown(200.0, acquired_at_s=None))
+
+    hold.settings["smoke_plus"].update(on_time=1, off_time=30, min_temp=180, max_temp=230)
+    for now, expected in ((2.0, 60), (4.0, 85), (4.5, 85), (6.0, 70)):
+        if smoke_plus and now == 4.0:
+            hold.state.target_temp_achieved = True
+            hold.control["s_plus"] = True
+        if smoke_plus and now == 4.5:
+            hold.grill.fan_off()
+            hold.state.manual_override["fan"] = 4.25
+            hold.ctx.clock.advance(0.25)
+            hold.on_tick(4.25, 200.0, _status(hold))
+            assert not _status(hold)["fan"]
+        if now == 6.0:
+            hold.control["s_plus"] = False
+        hold.ctx.clock.advance(now - hold.ctx.clock.monotonic())
+        hold.on_tick(now, 200.0, _status(hold))
+        assert _status(hold)["fan"]
+        assert _status(hold)["pwm"] == expected
+        if expected == 85:
+            assert not _status(hold)["auger"]
+
+
 def test_auger_and_fan_adopt_together_from_one_result_revision(hold_cycle):
     first = _output(1, 0.1, fan_duty=25.0)
     replacement = _output(2, 0.9, fan_duty=75.0)

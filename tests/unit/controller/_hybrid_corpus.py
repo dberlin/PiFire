@@ -1,4 +1,4 @@
-"""Measured full-fan trajectories from an independently integrated chamber."""
+"""Measured trajectories from an independently integrated chamber."""
 
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ def _cook(
     pulse_duties: tuple[float, ...] = (0.36, 0.48, 0.25, 0.4),
     steady_after: int | None = None,
     noisy: bool = False,
+    fan_duties: tuple[float, ...] = (1.0,),
 ) -> LearningTrajectorySegment:
     # Integrate a delayed fire and chamber independently at 0.25 s resolution.
     duties: list[float] = []
@@ -39,8 +40,10 @@ def _cook(
             duty = 0.16
         duties.append(duty)
         arrival = duties[i - lag] if i >= lag else 0.16
+        fan = fan_duties[i // 4 % len(fan_duties)]
+        loss = (1 + plant.fan_loss * (fan - 0.65)) / plant.cool_s
         for _ in range(4 * _FRAME):
-            temperature += (plant.heat_c_s * fire - (temperature - 20) / plant.cool_s) / 4
+            temperature += (plant.heat_c_s * fire - (temperature - 20) * loss) / 4
             fire += (arrival - fire) / (4 * plant.burn_s)
         evidence.append(
             _frame(
@@ -51,8 +54,8 @@ def _cook(
                 realized_auger_duty=duty,
                 # A different coordinate: fitting against this biases the heat gain.
                 normalized_combustion_load=duty / 0.6,
-                mean_actual_fan_duty=1.0,
-                fan_duty_integral_seconds=float(_FRAME),
+                mean_actual_fan_duty=fan,
+                fan_duty_integral_seconds=fan * _FRAME,
                 ambient_temperature_c=20.0,
                 ambient_uncertainty_c=0.0,
                 chamber_temperature_c=temperature + (0.07 * math.sin(i * 1.3) if noisy else 0),

@@ -186,7 +186,7 @@ def validate_records(records: Sequence[ControlTraceRecord]) -> ReplayReport:
     safety_events: list[tuple[int, SafetyEventPayload]] = []
     scheduler_resets: dict[int, int] = {}
     last_revision = 0
-    lid_active = manual_active = safety_active = False
+    lid_active = manual_active = manual_fan_active = safety_active = False
     seed_seen = False
     seed_eligible = True
 
@@ -196,6 +196,11 @@ def validate_records(records: Sequence[ControlTraceRecord]) -> ReplayReport:
             add(ReplayIssueCode.RECORDER_GAP, "recorder explicitly dropped trace records", index)
         if isinstance(payload, SafetyEventPayload):
             safety_events.append((index, payload))
+            if payload.manual_fan:
+                _, manual_fan_active, _ = _advance_safety(
+                    payload, lid_active, manual_fan_active, safety_active, add, index
+                )
+                continue
             if payload.event is SafetyEventType.SCHEDULER_RESET and payload.result_revision is not None:
                 scheduler_resets[payload.result_revision] = scheduler_resets.get(payload.result_revision, 0) + 1
             lid_active, manual_active, safety_active = _advance_safety(
@@ -255,7 +260,7 @@ def validate_records(records: Sequence[ControlTraceRecord]) -> ReplayReport:
                 seed_seen = True
             seed_eligible = False
 
-    _validate_allocations(allocations, updates, add)
+    _validate_allocations(allocations, updates, session, add)
     _validate_framed_allocations(framed_frames, allocations, add)
     _validate_framed_timeline(framed_frames, add)
     for revision, (index, payload) in updates.items():
@@ -268,7 +273,9 @@ def validate_records(records: Sequence[ControlTraceRecord]) -> ReplayReport:
                 index,
             )
     eligible_frames = (
-        _validate_hybrid_observations(hybrid_observations, session, updates, allocations, framed_frames, add)
+        _validate_hybrid_observations(
+            hybrid_observations, session, updates, allocations, framed_frames, safety_events, add
+        )
         if hybrid_observations
         else None
     )
@@ -416,11 +423,44 @@ def _validate_output_source(source: OutputSource, lid: bool, manual: bool, add: 
         add(ReplayIssueCode.UNEXPLAINED_OUTPUT_SOURCE, "manual output lacks a manual-takeover event", index)
 
 
+def _hybrid_fan_setting(session: SessionPayload, add: IssueAdder) -> bool:
+    """A historical header without fan inputs can only support passive fan operation."""
+    settings: dict[str, str | int | float | bool] = {}
+    for item in session.controller_config:
+        if "fan" not in item.key.casefold():
+            continue
+        if item.key not in ("enable_fan_input", "fan_min_pct", "fan_max_pct", "coast_fan") or item.key in settings:
+            add(ReplayIssueCode.ALLOCATION_MISMATCH, "unknown or duplicate Hybrid fan setting", 0)
+            return False
+        settings[item.key] = item.value
+    if not settings and not session.fan_authority:
+        return False
+    enabled = settings.get("enable_fan_input")
+    low = settings.get("fan_min_pct")
+    high = settings.get("fan_max_pct")
+    coast = settings.get("coast_fan")
+    if (
+        not isinstance(enabled, bool)
+        or isinstance(low, bool)
+        or isinstance(high, bool)
+        or low != session.fan_min_duty
+        or high != session.fan_max_duty
+        or not 0 <= session.fan_min_duty <= session.fan_max_duty <= 100
+        or (session.fan_authority and (not enabled or not session.fan_pwm_capable))
+        or (coast is not None and (not session.fan_authority or not isinstance(coast, float) or not 0 <= coast <= 1))
+    ):
+        add(ReplayIssueCode.ALLOCATION_MISMATCH, "Hybrid fan configuration disagrees with session", 0)
+        return False
+    return enabled
+
+
 def _validate_allocations(
     allocations: dict[int, tuple[int, AllocationPayload]],
     updates: dict[int, tuple[int, UpdatePayload]],
+    session: SessionPayload,
     add: IssueAdder,
 ) -> None:
+    hybrid_fan = session.controller is ControllerType.ADAPTIVE_HYBRID and _hybrid_fan_setting(session, add)
     for revision, (index, payload) in allocations.items():
         update = updates.get(revision)
         if update is None:
@@ -445,8 +485,14 @@ def _validate_allocations(
             if isinstance(update_payload, MpcUpdatePayload):
                 command_matches = _close(payload.normalized_combustion_load, update_payload.bounded_firing_load)
             else:
-                command_matches = _close(payload.requested_auger_duty, update_payload.requested_auger_duty) and (
-                    _optional_close(payload.requested_fan_duty, update_payload.requested_fan_duty)
+                command_matches = (
+                    not payload.mpc_has_fan_authority
+                    and 0 <= payload.fan_min_pct <= payload.fan_max_pct <= 100
+                    and payload.fan_enabled is hybrid_fan
+                    and payload.fan_min_pct == (session.fan_min_duty if hybrid_fan else 0.0)
+                    and payload.fan_max_pct == (session.fan_max_duty if hybrid_fan else 0.0)
+                    and _close(payload.requested_auger_duty, update_payload.requested_auger_duty)
+                    and _optional_close(payload.requested_fan_duty, update_payload.requested_fan_duty)
                 )
             matches = (
                 command_matches
@@ -510,12 +556,40 @@ def _validate_framed_timeline(framed_frames: list[tuple[int, FramedPulseFramePay
         latest_end_ms = frame.frame_end_ms if latest_end_ms is None else max(latest_end_ms, frame.frame_end_ms)
 
 
+def _manual_overlap(frame: FramedPulseFramePayload, safety_events: list[tuple[int, SafetyEventPayload]]) -> bool:
+    """Check the physical interval, not the manual state when a delayed observation arrived."""
+    auger = fan = False
+    previous_ms = -1
+    for _, event in safety_events:
+        boundary = event.monotonic_ms
+        if event.event not in (SafetyEventType.MANUAL_TAKEOVER, SafetyEventType.MANUAL_RELEASE):
+            if event.inhibit_reason is InhibitReason.MANUAL_OVERRIDE and (
+                boundary is None or frame.frame_start_ms <= boundary < frame.frame_end_ms
+            ):
+                return True
+            continue
+        if boundary is None or boundary < previous_ms:
+            return True
+        previous_ms = boundary
+        if boundary >= frame.frame_end_ms:
+            continue
+        takeover = event.event is SafetyEventType.MANUAL_TAKEOVER
+        if boundary > frame.frame_start_ms or (takeover and boundary == frame.frame_start_ms):
+            return True
+        if event.manual_fan:
+            fan = takeover
+        else:
+            auger = takeover
+    return auger or fan
+
+
 def _validate_hybrid_observations(
     observations: list[tuple[int, ModelObservationPayload]],
     session: SessionPayload,
     updates: dict[int, tuple[int, UpdatePayload]],
     allocations: dict[int, tuple[int, AllocationPayload]],
     frames: list[tuple[int, FramedPulseFramePayload]],
+    safety_events: list[tuple[int, SafetyEventPayload]],
     add: IssueAdder,
 ) -> set[int]:
     """Join physical intervals, not merely revisions: one command can span several frames."""
@@ -569,12 +643,18 @@ def _validate_hybrid_observations(
             or not update[0] < allocation[0] < min(index, frame_index)
             or update[1].output_source is not OutputSource.CONTROLLER
             or update[1].inhibit_reason is not InhibitReason.NONE
+            or observation.manual_override is not False
+            or observation.output_source is not OutputSource.CONTROLLER
+            or _manual_overlap(frame, safety_events)
             or frame.inhibit_reason is not InhibitReason.NONE
             or frame.stale_command
             or frame.skipped
             or frame.reset_reason is not None
-            or fan != 100.0
-            or requested_fan is not None
+            or fan is None
+            or not 0 < fan <= 100
+            or observation.actual_fan_duty is None
+            or observation.actual_fan_duty <= 0
+            or (requested_fan is not None and observation.combined_allocation is None)
         ):
             add(ReplayIssueCode.OBSERVATION_MISMATCH, "Hybrid observation lacks an uninterrupted command", index)
             continue
@@ -748,6 +828,7 @@ def _replacement_partial(index: int, payload: AppliedOutputPayload, ordered: tup
             isinstance(event.payload, SafetyEventPayload)
             and (event.payload.monotonic_ms if current_clock else event.ts_ms) == payload.interval_end_ms
             and event.payload.event is SafetyEventType.MANUAL_TAKEOVER
+            and not event.payload.manual_fan
         )
     manual_release = False
     if payload.output_source is OutputSource.MANUAL_OVERRIDE and index:
@@ -756,6 +837,7 @@ def _replacement_partial(index: int, payload: AppliedOutputPayload, ordered: tup
             isinstance(event.payload, SafetyEventPayload)
             and (event.payload.monotonic_ms if current_clock else event.ts_ms) == payload.interval_end_ms
             and event.payload.event is SafetyEventType.MANUAL_RELEASE
+            and not event.payload.manual_fan
         )
     lid_replacement = False
     if payload.output_source in (OutputSource.CONTROLLER, OutputSource.LID_OPEN) and index:
@@ -780,7 +862,12 @@ def _validate_applied_source(
     events = safety_events if current_clock else sorted(safety_events, key=lambda item: ordered[item[0]].ts_ms)
     for event_index, event in events:
         boundary_ms = event.monotonic_ms if current_clock else ordered[event_index].ts_ms
-        if (current_clock and event_index >= index) or boundary_ms is None or boundary_ms > payload.interval_start_ms:
+        if (
+            event.manual_fan
+            or (current_clock and event_index >= index)
+            or boundary_ms is None
+            or boundary_ms > payload.interval_start_ms
+        ):
             continue
         if event.event is SafetyEventType.LID_DETECTED:
             lid = True
@@ -812,6 +899,7 @@ def _reconcile_framed_applied_outputs(
         incomplete = False
         fan_integral = 0.0
         fan_known = True
+        eligible_hybrid = eligible_frames is not None and frame_index in eligible_frames
         for _, payload in applied:
             if (
                 payload.result_revision != frame.result_revision
@@ -822,6 +910,11 @@ def _reconcile_framed_applied_outputs(
                 continue
             if payload.interval_start_ms > cursor_ms:
                 break
+            if eligible_hybrid and (
+                payload.interval_start_ms < frame.frame_start_ms or payload.interval_end_ms > frame.frame_end_ms
+            ):
+                # A mean spanning the boundary cannot identify delivery on either side.
+                break
             overlap_end_ms = min(payload.interval_end_ms, frame.frame_end_ms)
             overlap_seconds = (overlap_end_ms - cursor_ms) / 1000
             delivered_on_seconds += payload.realized_auger_duty * overlap_seconds
@@ -829,12 +922,14 @@ def _reconcile_framed_applied_outputs(
             if payload.actual_fan_duty is None:
                 fan_known = False
             else:
+                if eligible_hybrid and not 0 <= payload.actual_fan_duty <= 100:
+                    add(ReplayIssueCode.OBSERVATION_MISMATCH, "invalid Hybrid fan delivery percentage", frame_index)
                 fan_integral += payload.actual_fan_duty * overlap_seconds
             cursor_ms = overlap_end_ms
             if cursor_ms == frame.frame_end_ms:
                 break
         if incomplete:
-            if eligible_frames is not None and frame_index in eligible_frames:
+            if eligible_hybrid:
                 add(ReplayIssueCode.OBSERVATION_MISMATCH, "eligible Hybrid frame has partial delivery", frame_index)
             continue
         if cursor_ms != frame.frame_end_ms:
@@ -851,7 +946,9 @@ def _reconcile_framed_applied_outputs(
                 frame_index,
             )
         mean_fan_duty = fan_integral / ((frame.frame_end_ms - frame.frame_start_ms) / 1000) if fan_known else None
-        if not _optional_close(mean_fan_duty, frame.applied_fan_duty):
+        if (eligible_hybrid and (mean_fan_duty is None or mean_fan_duty <= 0)) or not _optional_close(
+            mean_fan_duty, frame.applied_fan_duty
+        ):
             add(
                 ReplayIssueCode.APPLIED_OUTPUT_MISMATCH,
                 "framed pulse mean fan disagrees with same-revision applied-output integral",

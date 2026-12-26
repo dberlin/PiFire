@@ -511,8 +511,9 @@ def _observation(index: int = 0, **changes) -> FrameObservation:
         ({"role_generation": 1}, "stale-generation"),
         ({"probe_valid": False}, "invalid-probe"),
         ({"probe_source": None}, "invalid-probe"),
-        ({"actual_fan_duty": None}, "full-fan-delivery-unconfirmed"),
-        ({"actual_fan_duty": 0.75}, "full-fan-delivery-unconfirmed"),
+        ({"actual_fan_duty": None}, "fan-delivery-unconfirmed"),
+        ({"actual_fan_duty": 0.0}, "fan-delivery-unconfirmed"),
+        ({"allocation_join_reason": "missing-allocation"}, "unknown-actuation"),
         ({"output_source": "seed"}, "non-controller-output"),
         ({"calibration_stage": "low", "calibration_fit": True}, "calibration"),
     ],
@@ -528,6 +529,16 @@ def test_adaptive_hybrid_excludes_untrusted_delivery_from_learning(changes, reas
     assert refused["rejection_reasons"] == (reason,)
     assert refused["effective_updates"] == 0
     assert refused["model_digest"] is None
+
+
+@pytest.mark.parametrize("requested", [None, 0.6, 1.0])
+def test_adaptive_hybrid_admits_verified_pwm_not_the_requested_fan(requested):
+    from controller.adaptive_hybrid import Controller
+
+    core = Controller({}, "F", {"u_max": 0.8})
+    sample = _observation(probe_source="chamber", requested_fan_duty=requested, actual_fan_duty=0.75)
+    assert core.observe_frame(sample)["eligible"]
+    assert not core.observe_frame(replace(sample, actual_fan_duty=None))["eligible"]
 
 
 def _outcome(*, role_generation: int = 0, evaluation: ModelEvaluationPayload | None = None):
