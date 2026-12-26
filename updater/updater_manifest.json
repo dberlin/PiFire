@@ -1,10 +1,10 @@
 {
   "metadata": {
     "versions": {
-      "server": "1.35.1",
+      "server": "1.36.0",
       "cookfile": "1.5.0",
       "recipe": "1.0.0",
-      "build": 146
+      "build": 147
     },
     "update_notes": "",
     "update_warnings": ""
