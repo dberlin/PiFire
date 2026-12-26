@@ -135,6 +135,51 @@ def test_origins_complete_once_at_the_exact_future_observation() -> None:
     assert len(evaluator.completed_origins) == count
 
 
+def test_completed_window_expires_at_600_seconds_even_when_no_more_forecasts_are_pending() -> None:
+    evaluator = CausalForecastEvaluator(role_generation=7, candidate_generation=11)
+    evaluator.register(_origin(0, 100))
+    for sequence in range(1, 35):
+        evaluator.observe(_frame(sequence))
+    assert evaluator.completed_origins[0].completion_time_s == _frame(5).frame_end_s
+    evaluator.observe(_frame(35))
+    assert evaluator.completed_origins == ()
+    assert evaluator.fresh_horizon_seconds == ()
+
+
+@pytest.mark.parametrize(
+    "interruption",
+    [
+        _frame(7),
+        _frame(6, continuous=False),
+        _frame(6, role_generation=8),
+        _frame(6, calibration_fit=True),
+        replace(_frame(6), frame_start_s=121.0, frame_end_s=141.0),
+    ],
+)
+def test_interruption_discards_completed_scores_alongside_unfinished_forecasts(interruption) -> None:
+    evaluator = CausalForecastEvaluator(role_generation=7, candidate_generation=11)
+    evaluator.register(_origin(0, 100))
+    evaluator.register(_origin(0, 600))
+    for sequence in range(1, 6):
+        evaluator.observe(_frame(sequence))
+    assert evaluator.completed_origins
+    evaluator.observe(interruption)
+    assert evaluator.pending_origins == ()
+    assert evaluator.completed_origins == ()
+    assert evaluator.fresh_horizon_seconds == ()
+
+
+def test_stale_role_cannot_advance_the_current_stream_clock() -> None:
+    evaluator = CausalForecastEvaluator(role_generation=7, candidate_generation=11)
+    evaluator.observe(_frame(500, role_generation=6))
+    evaluator.observe(_frame(0))
+    for horizon in MPC_FORECAST_HORIZONS:
+        evaluator.register(_origin(0, horizon.seconds))
+    for sequence in range(1, 31):
+        evaluator.observe(_frame(sequence))
+    assert {row.horizon_seconds for row in evaluator.take_ready_window()} == {100, 200, 300, 400, 600}
+
+
 def test_generation_fence_expires_old_forecasts_without_relabeling_them() -> None:
     evaluator = CausalForecastEvaluator(role_generation=7, candidate_generation=11)
     origin = _origin(0, 100)

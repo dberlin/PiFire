@@ -46,6 +46,7 @@ from controller.mpc_config import DEFAULT_MPC_CONFIG, MpcConfig
 from controller.mpc_core import MpcCore
 from controller.mpc_factory import MpcPairFactory, OwnedMpcPair
 from controller.mpc_model import EstimatorSeed
+from controller.runtime.clock import ManualClock
 from controller.runtime.model_fitting import CandidatePair
 from tests.unit.mpc._model_activation_helpers import _seed_qualified_challenger
 from tests.unit.mpc._solver_fixtures import (
@@ -542,6 +543,7 @@ def _bare_mpc_pair_owner(
     )
     incumbent.authorize_output()
     core = MpcController.__new__(MpcController)
+    core._clock = ManualClock()
     core._coast = MpcCoastGovernor(
         None, ambient_c=incumbent.core.config["T_amb"], period_s=incumbent.core.config["control_period"], coast_fan=None
     )

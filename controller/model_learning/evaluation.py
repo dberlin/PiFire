@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections import deque
 from dataclasses import dataclass
 from math import isfinite, sqrt
 
@@ -255,7 +256,9 @@ class CausalForecastEvaluator:
         self._role_generation = _generation(role_generation, "role_generation")
         self._candidate_generation = _generation(candidate_generation, "candidate_generation")
         self._pending: list[ForecastOrigin] = []
-        self._completed: list[CompletedForecastOrigin] = []
+        self._completed: deque[CompletedForecastOrigin] = deque()
+        self._fresh: dict[int, CompletedForecastOrigin] = {}
+        self._last_observation: tuple[int, int] | None = None
         self._next_sequence: dict[ForecastOrigin, int] = {}
 
     @property
@@ -266,13 +269,30 @@ class CausalForecastEvaluator:
     def completed_origins(self) -> tuple[CompletedForecastOrigin, ...]:
         return tuple(self._completed)
 
+    @property
+    def fresh_horizon_seconds(self) -> tuple[int, ...]:
+        """Horizons with a join still in the window since the last decision."""
+        return tuple(sorted(self._fresh))
+
+    def take_ready_window(self) -> tuple[CompletedForecastOrigin, ...]:
+        """Consume readiness, not the recent scores or outstanding forecasts."""
+        if len(self._fresh) != len(MPC_FORECAST_HORIZON_SECONDS):
+            return ()
+        self._fresh.clear()
+        return self.completed_origins
+
+    def _clear_window(self) -> None:
+        self._pending.clear()
+        self._next_sequence.clear()
+        self._completed.clear()
+        self._fresh.clear()
+
     def set_generations(self, *, role_generation: int, candidate_generation: int) -> None:
         role = _generation(role_generation, "role_generation")
         candidate = _generation(candidate_generation, "candidate_generation")
         if (role, candidate) != (self._role_generation, self._candidate_generation):
-            self._pending.clear()
-            self._completed.clear()
-            self._next_sequence.clear()
+            self._clear_window()
+            self._last_observation = None
         self._role_generation = role
         self._candidate_generation = candidate
 
@@ -295,13 +315,34 @@ class CausalForecastEvaluator:
     def observe(self, observation: FrameObservation) -> tuple[CompletedForecastOrigin, ...]:
         if not isinstance(observation, FrameObservation):
             raise TypeError("observation must be a FrameObservation")
-        if not self._pending:
+        if observation.role_generation != self._role_generation:
+            self._clear_window()
             return ()
-        eligible = causal_frame_eligible(observation, self._role_generation)
         sequence = observation.observation_sequence
+        previous = self._last_observation
+        if previous is not None and sequence <= previous[0]:
+            return ()
         start_ms = round(observation.frame_start_s * 1_000)
         end_ms = round(observation.frame_end_s * 1_000)
         frame_ms = MPC_OBSERVATION_FRAME_S * 1_000
+        self._last_observation = sequence, end_ms
+        if (
+            not causal_frame_eligible(observation, self._role_generation)
+            or end_ms - start_ms != frame_ms
+            or (previous is not None and (sequence != previous[0] + 1 or start_ms != previous[1]))
+        ):
+            self._clear_window()
+            return ()
+
+        # Age by completion, not by origin: even a 600s prediction gets a
+        # full horizon in the score after its exact target becomes known.
+        cutoff_ms = end_ms - MPC_FORECAST_HORIZON_SECONDS[-1] * 1_000
+        while self._completed and round(self._completed[0].completion_time_s * 1_000) <= cutoff_ms:
+            expired = self._completed.popleft()
+            if self._fresh.get(expired.horizon_seconds) is expired:
+                del self._fresh[expired.horizon_seconds]
+        if not self._pending:
+            return ()
         newly_completed: list[CompletedForecastOrigin] = []
         survivors: list[ForecastOrigin] = []
         for origin in self._pending:
@@ -314,9 +355,7 @@ class CausalForecastEvaluator:
                 survivors.append(origin)
                 continue
             valid = (
-                eligible
-                and sequence == expected
-                and end_ms - start_ms == frame_ms
+                sequence == expected
                 and end_ms == round(origin.origin_time_s * 1_000) + (sequence - origin.origin_sequence) * frame_ms
             )
             if not valid:
@@ -333,6 +372,7 @@ class CausalForecastEvaluator:
                     observed_temperature_c=observation.temp_c,
                 )
                 self._completed.append(completed)
+                self._fresh[origin.horizon_seconds] = completed
                 newly_completed.append(completed)
             self._next_sequence.pop(origin, None)
             # An observation after the target or a missed sequence invalidates
@@ -348,6 +388,7 @@ def evaluate_forecasts(
     candidate_generation: int,
     prior_consecutive_wins: int,
     config: EvaluationConfig,
+    decision_context: tuple[str, str | None, str, int] | None = None,
 ) -> EvaluationDecision:
     """Score one complete causal window without changing runtime ownership."""
 
@@ -398,10 +439,10 @@ def evaluate_forecasts(
         "candidate_generation": candidate,
         "incumbent_digest": incumbent_digest,
         "challenger_digest": challenger_digest,
+        "context": decision_context,
+        "origins": [(row.origin_sequence, row.horizon_seconds, row.completion_time_s) for row in rows],
         "scores": [
-            score.__dict__
-            if hasattr(score, "__dict__")
-            else [score.horizon_seconds, score.incumbent_rmse_c, score.challenger_rmse_c, score.sample_count]
+            [score.horizon_seconds, score.incumbent_rmse_c, score.challenger_rmse_c, score.sample_count]
             for score in scores
         ],
         "consecutive_wins": wins,

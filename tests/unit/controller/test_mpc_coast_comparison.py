@@ -81,6 +81,14 @@ def test_matched_residuals_reconstruct_recorded_delivery_without_pinning_other_p
             assert unfired.measured() < original.measured()
 
 
+def test_recovery_counts_only_post_arrival_cold_deficit_and_requires_a_return():
+    errors = np.array([-100, -4, 0, -10, -15, -7, -4, 1], dtype=float)
+    result = _metrics(errors, np.zeros(8), np.ones(8), 0.3)
+    assert result["cold_recovery_s"] == 2
+    assert result["cold_deficit_f_s"] == 17
+    assert _metrics(errors[:-2], np.zeros(6), np.ones(6), 0.3)["cold_recovery_s"] is None
+
+
 def test_hot_arrival_requires_band_entry_and_a_final_five_minutes_for_settling():
     errors = np.r_[9.0, 5.0, -6.0, np.zeros(300)]
     pulses = np.zeros_like(errors)
@@ -90,6 +98,12 @@ def test_hot_arrival_requires_band_entry_and_a_final_five_minutes_for_settling()
     assert scores["first_in_band_s"] == 1
     assert scores["settled_s"] == 3
     assert scores["overshoot_f"] == 9.0
+    assert scores["post_entry_undershoot_f"] == 6.0
+    assert scores["post_entry_within_5f_pct"] == pytest.approx(30100 / 302)
+    never = _metrics(np.full(3, -35.0), np.ones(3), np.ones(3), 0.3)
+    assert never["first_in_band_s"] is None
+    assert never["post_entry_undershoot_f"] is None
+    assert never["post_entry_within_5f_pct"] is None
     assert scores["undershoot_f"] == 6.0
     assert scores["pellet_proxy_g"] == pytest.approx(0.6)
     assert _metrics(errors[:-1], pulses[:-1], fans[:-1], 0.3)["settled_s"] is None
@@ -122,7 +136,7 @@ def probe(monkeypatch):
         set_output=reports.append,
         close=lambda: None,
     )
-    monkeypatch.setattr(mpc, "Controller", lambda *args: core)
+    monkeypatch.setattr(mpc, "Controller", lambda *args, clock: core)
     return reports, diagnostics
 
 

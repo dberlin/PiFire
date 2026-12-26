@@ -28,7 +28,7 @@ from common.model_evidence import (
     SchemaInvalidationEvidence,
     SessionSummaryEvidence,
 )
-from common.mpc_learning import MPC_FORECAST_HORIZON_SECONDS, MPC_OBSERVATION_FRAME_S
+from common.mpc_learning import MPC_EVALUATION_RETRY_ROUNDS, MPC_FORECAST_HORIZON_SECONDS, MPC_OBSERVATION_FRAME_S
 from common.web_contracts.learning import ModelEvidenceReport
 
 from .contracts import (
@@ -341,8 +341,18 @@ def _publishing_challenger(
             and payload.origin == state.origin.value
             and payload.policy == state.policy.value
         )
+    if not isinstance(payload, ChallengerRoundEvidence):
+        return False
+    if payload.accepted:
+        progress_matches = state.phase == "evaluating" and state.consecutive_wins > 0
+    else:
+        # Earlier releases also retired a challenger on its first loss.
+        progress_matches = state.consecutive_wins == 0 and (
+            (state.phase == "evaluating" and payload.evaluation_round <= MPC_EVALUATION_RETRY_ROUNDS)
+            or (state.phase == "retired" and state.retirement_reason == "evaluation-lost")
+        )
     return (
-        isinstance(payload, ChallengerRoundEvidence)
+        progress_matches
         and reference == {"challenger_id": state.challenger_id, "revision": state.revision - 1}
         and transition.timestamp_ms == state.updated_ms
         and transition.evidence_id == state.last_evidence_id
@@ -353,10 +363,6 @@ def _publishing_challenger(
         and payload.incumbent_digest == state.incumbent.model_digest
         and payload.candidate_digest == state.candidate.model_digest
         and payload.completed_horizon_seconds == MPC_FORECAST_HORIZON_SECONDS
-        and (
-            (payload.accepted and state.phase == "evaluating")
-            or (not payload.accepted and state.phase == "retired" and state.retirement_reason == "evaluation-lost")
-        )
     )
 
 

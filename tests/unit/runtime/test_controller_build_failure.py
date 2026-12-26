@@ -54,6 +54,7 @@ def test_selected_mpc_core_missing_ticket_consumption_is_inactive(
             trajectory_repository=None,
             fit_partition_digest=None,
             grey_learning_process=None,
+            clock=None,
             logger=None,
         ):
             del (
@@ -62,7 +63,7 @@ def test_selected_mpc_core_missing_ticket_consumption_is_inactive(
                 fit_partition_digest,
                 grey_learning_process,
             )
-            super().__init__(config, units, cycle_data, logger=logger)
+            super().__init__(config, units, cycle_data, logger=logger, clock=clock)
 
         def wants_async(self):
             return True
@@ -155,6 +156,7 @@ def test_complete_mpc_learning_capability_builds_active(monkeypatch) -> None:
             trajectory_repository=None,
             fit_partition_digest=None,
             grey_learning_process=None,
+            clock=None,
             logger=None,
         ):
             del (
@@ -163,7 +165,7 @@ def test_complete_mpc_learning_capability_builds_active(monkeypatch) -> None:
                 fit_partition_digest,
                 grey_learning_process,
             )
-            super().__init__(config, units, cycle_data, logger=logger)
+            super().__init__(config, units, cycle_data, logger=logger, clock=clock)
 
         def wants_async(self):
             return True

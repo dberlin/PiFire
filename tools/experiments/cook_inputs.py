@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import math
+import sqlite3
 from bisect import bisect_right
 from collections.abc import Iterator
+from contextlib import closing
 from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
@@ -51,6 +53,43 @@ def _member(archive: ZipFile, name: str, limit_mb: int) -> Any:
     ):
         raise ValueError(f"Ambiguous, oversized or unsupported cookfile member: {name}")
     return json.loads(archive.read(entry))
+
+
+def _check_corpus(corpus: Path, paths: list[Path]) -> None:
+    """Check archive membership against one grill's stable, read-only trajectory snapshot."""
+    partitions: set[str] = set()
+    with closing(sqlite3.connect(corpus.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        for path in paths:
+            with ZipFile(path) as archive:
+                data = _member(archive, "learning_diagnostics.json", 64)
+            if not isinstance(data, dict) or not data.get("cook_id") or not data.get("trajectory_segments"):
+                raise ValueError(f"{path.name}: no local corpus lineage")
+            sessions: set[str] = set()
+            for segment in data["trajectory_segments"]:
+                if not isinstance(segment, dict) or segment.get("cook_id") != data["cook_id"]:
+                    raise ValueError(f"{path.name}: mixed corpus identity")
+                partition = segment.get("fit_partition_digest")
+                keys = (segment.get("segment_id"), segment.get("content_digest"), partition)
+                if not isinstance(partition, str) or not all(isinstance(k, str) and k for k in keys):
+                    raise ValueError(f"{path.name}: invalid corpus segment")
+                row = db.execute(
+                    "SELECT header_json FROM learning_trajectory_segment WHERE segment_id=? AND content_digest=? "
+                    "AND fit_partition_digest=? AND json_extract(header_json, '$.cook_id')=?",
+                    (*keys, data["cook_id"]),
+                ).fetchone()
+                if not row:
+                    raise ValueError(f"{path.name}: segment not present in selected grill corpus")
+                sessions.update(json.loads(row[0])["trace_session_ids"])
+                partitions.add(partition)
+            trace = data.get("control_trace")
+            records = _rows(trace.get("records")) if isinstance(trace, dict) else []
+            if not records or any(
+                record.get("cook_id") != data["cook_id"] or record.get("session_id") not in sessions
+                for record in records
+            ):
+                raise ValueError(f"{path.name}: trace session outside selected grill corpus")
+    if len(partitions) != 1:
+        raise ValueError("incompatible grill corpus partitions")
 
 
 def _number(value: Any) -> float:

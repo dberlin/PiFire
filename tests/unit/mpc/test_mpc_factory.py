@@ -370,6 +370,20 @@ def test_generated_descriptor_digest_mismatch_closes_complete_candidate_in_order
     assert events == ["solver", "estimator"]
 
 
+@pytest.mark.parametrize("weight", [0.0, 1000.0, 12.5])
+def test_native_restore_keeps_the_original_penalty_even_when_new_fits_would_differ(weight):
+    pair_factory, _, _, _ = factory([])
+    native = GreyBoxMPCConfig(C_c=1500.0, K_Q=420.0, theta=260.0, residual_weight=weight)
+    config = pair_factory.native(native, estimator_kind="ekf", candidate_generation=1, role_generation=1)
+    original = pair_factory.descriptor(config)
+    restored = pair_factory.restore(original)
+    try:
+        assert restored.solver.config == native
+        assert restored.descriptor == original
+    finally:
+        restored.close()
+
+
 def test_restore_reconstructs_exact_descriptor_and_starts_unauthorized() -> None:
     events: list[str] = []
     pair_factory, _ekf, _kf, _solvers = factory(events)

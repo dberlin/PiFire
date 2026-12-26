@@ -824,6 +824,7 @@ class _RecordingMpcCoreWithoutObservationFailure(_RecordingCore):
         trajectory_repository=None,
         fit_partition_digest=None,
         grey_learning_process=None,
+        clock=None,
         logger=None,
     ):
         del (
@@ -834,6 +835,7 @@ class _RecordingMpcCoreWithoutObservationFailure(_RecordingCore):
             trajectory_repository,
             fit_partition_digest,
             grey_learning_process,
+            clock,
             logger,
         )
         super().__init__()

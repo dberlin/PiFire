@@ -27,7 +27,7 @@ from common.control_trace import (
 )
 from common.controller_model_state import ControllerModelStore
 from common.learning_trajectory import TrajectoryBreakReason
-from common.mpc_learning import MPC_FORECAST_HORIZON_SECONDS, forecast_horizon_spec
+from common.mpc_learning import MPC_EVALUATION_RETRY_ROUNDS, MPC_FORECAST_HORIZON_SECONDS, forecast_horizon_spec
 from common.persistence.control_trace import read_control_trace_cook
 from common.persistence.learning_trajectory import LearningTrajectoryRepository
 from common.persistence.model_challenger import read_model_challenger
@@ -702,9 +702,25 @@ def _attempt_production_qualification(
     challenger = wait_for_evaluating_challenger()
     candidate_ready = challenger is not None and challenger.phase == "evaluating"
     if candidate_ready:
+        initial = challenger
+        first_loss = None
         for _ in range(400):
             drive(10)
             challenger = read_model_challenger()
+            if not held_out_decision.accepted:
+                assert initial is not None and challenger is not None
+                assert challenger.challenger_id == initial.challenger_id
+                assert challenger.candidate == initial.candidate
+                assert challenger.evaluation_epoch == initial.evaluation_epoch
+                assert corpus.core.active_control_pair.descriptor.role_generation == 0
+                if challenger.evaluation_round == 1:
+                    assert challenger.phase == "evaluating"
+                    assert challenger.consecutive_wins == 0
+                    assert challenger.last_decision_id is not None
+                    first_loss = challenger.last_decision_id
+                elif challenger.evaluation_round > 1:
+                    assert first_loss is not None
+                    assert challenger.last_decision_id != first_loss
             if challenger is not None and challenger.phase == "activating":
                 break
             if challenger is not None and challenger.phase == "retired":
@@ -1201,12 +1217,18 @@ def _transplant_failure(
             and durable is not None
             and durable.phase == "retired"
             and durable.retirement_reason == "evaluation-lost"
+            and durable.evaluation_round > MPC_EVALUATION_RETRY_ROUNDS
+            and durable.consecutive_wins == 0
         )
         if not progressed:
             return (
                 "installation-mismatched checkpoint was discarded instead of retained "
                 "as an inert challenger for passive current-plant revalidation"
             )
+        if final_digest == checkpoint_identity[0] and (
+            durable is None or durable.consecutive_wins != durable.required_wins
+        ):
+            return "transplanted checkpoint became active without consecutive causal wins"
         if final_digest != checkpoint_identity[0] and not organically_rejected:
             return (
                 "passive transplant revalidation completed without either activating "
@@ -1271,7 +1293,11 @@ def test_production_gates_qualify_only_on_strict_held_out_prediction(
             assert not prediction.accepted, qualification.blocker
             assert qualification.blocker is not None
             blocker = json.loads(qualification.blocker)
+            assert blocker["challenger"]["phase"] == "retired"
             assert blocker["challenger"]["retirement_reason"] == "evaluation-lost"
+            assert blocker["challenger"]["round"] > MPC_EVALUATION_RETRY_ROUNDS
+            assert blocker["challenger"]["wins"] == 0
+            assert blocker["activation"] is None
             assert expected_blockers
             assert corpus.core.active_control_pair.descriptor.role_generation == 0
             assert ControllerModelStore().load("mpc") is None

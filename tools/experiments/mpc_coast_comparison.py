@@ -20,7 +20,7 @@ import json
 import math
 import os
 import re
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -32,9 +32,11 @@ import numpy as np
 from tools.experiments.cook_inputs import CookTrace, load_cook
 
 if TYPE_CHECKING:
+    from controller.grill_sim import MAKGrillSim
     from controller.hybrid_control import CookProfile
     from controller.mpc import Controller
     from tools.experiments.controller_matrix import Scenario
+    from tools.experiments.cook_sim import CookGrillSim
 
 _FAN = {"enable_fan_input": True, "fan_min_pct": 40.0, "fan_max_pct": 100.0}
 _MAX_DUTY = 0.9
@@ -113,13 +115,11 @@ def _disturbances(profile: CookProfile, trace: CookTrace) -> dict[int, float]:
     return offsets
 
 
-class _Plant:
-    def __init__(self, profile: CookProfile, trace: CookTrace, offsets: dict[int, float]):
-        from tools.experiments.cook_sim import CookGrillSim
-
-        self.sim = CookGrillSim(profile, T0=trace.temp_c[0])
+class _MeteredPlant:
+    def __init__(self, sim: CookGrillSim | MAKGrillSim, duration_s: int, offsets: dict[int, float]):
+        self.sim = sim
         self.offsets = offsets
-        self.fans = np.empty(int(trace.duration_s))
+        self.fans = np.empty(duration_s)
 
     def measured(self) -> float:
         return self.sim.measured()
@@ -132,6 +132,13 @@ class _Plant:
         self.sim.T_c += self.offsets.get(int(self.sim.t), 0.0)
 
 
+class _Plant(_MeteredPlant):
+    def __init__(self, profile: CookProfile, trace: CookTrace, offsets: dict[int, float]):
+        from tools.experiments.cook_sim import CookGrillSim
+
+        super().__init__(CookGrillSim(profile, T0=trace.temp_c[0]), int(trace.duration_s), offsets)
+
+
 def _metrics(errors: np.ndarray, pulses: np.ndarray, fans: np.ndarray, rate: float) -> dict:
     magnitude = np.abs(errors)
     inside = magnitude <= 5.0
@@ -140,14 +147,29 @@ def _metrics(errors: np.ndarray, pulses: np.ndarray, fans: np.ndarray, rate: flo
     runs = np.flatnonzero(np.diff(inside, prepend=False, append=False)).reshape(-1, 2)
     sustained = runs[runs[:, 1] - runs[:, 0] >= 300]
     fuel_s = float(pulses.sum())
+    arrival = int(runs[0, 0]) if runs.size else None
+    recovery = deficit = undershoot = None
+    if arrival is not None:
+        after = errors[arrival:]
+        trough = int(after.argmin())
+        undershoot = max(0.0, -float(after[trough]))
+        # Time back into band from the worst post-arrival dip. Integrate
+        # only degrees below the lower edge, not the initial cold start.
+        recovered = np.flatnonzero(inside[arrival + trough :])
+        recovery = int(recovered[0]) if recovered.size else None
+        deficit = float(np.maximum(-after - 5, 0).sum())
     return {
+        "cold_recovery_s": recovery,
+        "cold_deficit_f_s": deficit,
         "duration_s": len(errors),
         "bias_f": float(errors.mean()),
         "mae_f": float(magnitude.mean()),
         "overshoot_f": max(0.0, float(errors.max())),
         "undershoot_f": max(0.0, -float(errors.min())),
         "within_5f_pct": float(inside.mean() * 100),
-        "first_in_band_s": int(runs[0, 0]) if runs.size else None,
+        "first_in_band_s": arrival,
+        "post_entry_within_5f_pct": float(inside[arrival:].mean() * 100) if arrival is not None else None,
+        "post_entry_undershoot_f": undershoot,
         "first_sustained_s": int(sustained[0, 0]) if sustained.size else None,
         "settled_s": int(sustained[-1, 0]) if sustained.size and sustained[-1, 1] == len(errors) else None,
         "tail_600s_bias_f": float(errors[-600:].mean()),
@@ -158,8 +180,18 @@ def _metrics(errors: np.ndarray, pulses: np.ndarray, fans: np.ndarray, rate: flo
     }
 
 
+class _FailedSolve(RuntimeError):
+    """A failed native solve invalidates this entire policy run."""
+
+
 def _trial(
-    policy: str, scenario: Scenario, plant: _Plant, configs: dict, rate: float, *, interval_feedback: bool = False
+    policy: str,
+    scenario: Scenario,
+    plant: _MeteredPlant,
+    configs: dict,
+    rate: float,
+    *,
+    interval_feedback: bool = False,
 ) -> list[dict]:
     from common.control_trace import MpcFailureState
     from tools.experiments.controller_matrix import run_scenario
@@ -181,7 +213,10 @@ def _trial(
         # failures that would have recovered by the end of the plateau.
         diagnostics = mpc.trace_diagnostics()
         if diagnostics is None or diagnostics.failure_state is not MpcFailureState.SUCCESS:
-            raise RuntimeError(f"{policy}: native policy failed at {plant.sim.t}s; refusing fallback scores")
+            failure = diagnostics.failure_state.value if diagnostics else "no-diagnostics"
+            raise _FailedSolve(
+                f"{policy}: native policy failed at {plant.sim.t}s ({failure}); refusing fallback scores"
+            )
         # The matrix drives the core directly, bypassing the runner's miss counter.
         duration = diagnostics.solve_duration_seconds
         if not 0.0 <= duration <= mpc.get_control_period():
@@ -261,6 +296,19 @@ def _compare(
     }
 
 
+@contextmanager
+def _isolated_environment():
+    with TemporaryDirectory(prefix="pifire-coast-") as scratch, ExitStack() as cleanup:
+        # Isolate paths before importing any controller or persistence modules.
+        for key, value in (("PIFIRE_DB_PATH", str(Path(scratch) / "pifire.db")), ("PIFIRE_LOG_DIR", scratch)):
+            if key in os.environ:
+                cleanup.callback(os.environ.__setitem__, key, os.environ[key])
+            else:
+                cleanup.callback(os.environ.pop, key)
+            os.environ[key] = value
+        yield
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--train", required=True, action="append", type=Path, help="earlier cook on this grill")
@@ -271,14 +319,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     if not math.isfinite(args.auger_rate) or args.auger_rate <= 0:
         parser.error("--auger-rate must be finite and positive")
-    with TemporaryDirectory(prefix="pifire-coast-") as scratch, ExitStack() as cleanup:
-        # Isolate paths before importing any controller or persistence modules.
-        for key, value in (("PIFIRE_DB_PATH", str(Path(scratch) / "pifire.db")), ("PIFIRE_LOG_DIR", scratch)):
-            if key in os.environ:
-                cleanup.callback(os.environ.__setitem__, key, os.environ[key])
-            else:
-                cleanup.callback(os.environ.pop, key)
-            os.environ[key] = value
+    with _isolated_environment():
         try:
             configs = _configs(args.overrides)
             report = _compare(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -25,7 +26,7 @@ from common.model_evidence import (
     SchemaInvalidationEvidence,
     SessionSummaryEvidence,
 )
-from common.mpc_learning import MPC_FORECAST_HORIZON_SECONDS, MPC_OBSERVATION_FRAME_S
+from common.mpc_learning import MPC_EVALUATION_RETRY_ROUNDS, MPC_FORECAST_HORIZON_SECONDS, MPC_OBSERVATION_FRAME_S
 from common.persistence.control import write_control_snapshot
 from common.persistence.control_trace import read_control_trace_session
 from common.persistence.model_challenger import (
@@ -1096,7 +1097,7 @@ def test_missing_and_incompatible_authority_are_explicit_terminal_states() -> No
     assert incompatible["errors"] == ["checkpoint-schema-invalid"]
 
 
-@pytest.mark.parametrize("transition", ("fit", "win", "loss"))
+@pytest.mark.parametrize("transition", ("fit", "win", "loss", "retirement"))
 def test_live_hold_reports_only_ledger_proven_unpublished_transitions(ds, monkeypatch, transition) -> None:
     controller = Controller(dict(DEFAULT_MPC_CONFIG), "C", {"u_min": 0.1, "u_max": 0.9})
     try:
@@ -1104,11 +1105,21 @@ def test_live_hold_reports_only_ledger_proven_unpublished_transitions(ds, monkey
         checkpoint = controller.get_model_snapshot()
     finally:
         controller.close()
-    state = create_model_challenger(_stored_challenger(phase="evaluating", incumbent=incumbent))
+    prior_round = MPC_EVALUATION_RETRY_ROUNDS if transition == "retirement" else 0
+    state = create_model_challenger(
+        _stored_challenger(
+            phase="evaluating",
+            incumbent=incumbent,
+            revision=prior_round,
+            evaluation_round=prior_round,
+            last_decision_id="previous-decision" if prior_round else None,
+            last_evidence_id="previous-evidence" if prior_round else None,
+        )
+    )
     control = {"mode": "Hold", "cook_id": "hold-cook"}
     write_control_snapshot(control, origin="test")
     if transition != "fit":
-        checkpoint["challenger_authority"] = {"challenger_id": state.challenger_id, "revision": 0}
+        checkpoint["challenger_authority"] = {"challenger_id": state.challenger_id, "revision": state.revision}
     store = ControllerModelStore()
     assert store.save("mpc", checkpoint)
     status = {
@@ -1168,7 +1179,7 @@ def test_live_hold_reports_only_ledger_proven_unpublished_transitions(ds, monkey
     append_model_evidence((fit,))
     if transition != "fit":
         state = complete_model_challenger_round(
-            expected_revision=0,
+            expected_revision=state.revision,
             evidence=ModelEvidenceRecord(
                 **context,
                 evidence_id="round",
@@ -1179,7 +1190,7 @@ def test_live_hold_reports_only_ledger_proven_unpublished_transitions(ds, monkey
                 payload=ChallengerRoundEvidence(
                     challenger_id=state.challenger_id,
                     evaluation_epoch=0,
-                    evaluation_round=1,
+                    evaluation_round=prior_round + 1,
                     decision_id="decision",
                     accepted=transition == "win",
                     incumbent_digest=incumbent.model_digest,
@@ -1190,9 +1201,13 @@ def test_live_hold_reports_only_ledger_proven_unpublished_transitions(ds, monkey
             ),
         )
 
+    if transition == "loss":
+        assessment = _candidate_assessment(state, "decision", rejection="absolute-rmse-600")
+        append_model_evidence((assessment.model_copy(update={**context, "timestamp_ms": 1_501}),))
+
     report = backend_learning_report()[0].as_dict()
     assert report["errors"] == []
-    if transition == "loss":
+    if transition == "retirement":
         assert report["status"] == "collecting"
         assert report["candidate"] is None
         assert report["identities"]["candidate_digest"] is None
@@ -1201,6 +1216,10 @@ def test_live_hold_reports_only_ledger_proven_unpublished_transitions(ds, monkey
         assert report["fit"]["status"] == "succeeded"
         assert report["candidate"]["challenger_id"] == state.challenger_id
         assert report["evaluation"]["round"] == state.evaluation_round
+        if transition == "loss":
+            assert report["evaluation"]["wins"] == 0
+            assert report["candidate"]["assessment"]["decision_id"] == "decision"
+            assert report["blockers"] == ["absolute-rmse-600"]
     assert store.load_strict("mpc") == checkpoint
     write_control_snapshot({**control, "cook_id": "another-cook"}, origin="test")
     assert backend_learning_report()[0].as_dict()["errors"] == ["challenger-reference-mismatch"]
@@ -1217,7 +1236,7 @@ def test_live_hold_reports_only_ledger_proven_unpublished_transitions(ds, monkey
     checkpoint.update(
         revision=3,
         challenger_authority=(
-            None if transition == "loss" else {"challenger_id": state.challenger_id, "revision": state.revision}
+            None if transition == "retirement" else {"challenger_id": state.challenger_id, "revision": state.revision}
         ),
     )
     assert store.save("mpc", checkpoint)
@@ -1311,7 +1330,8 @@ def test_real_fit_submission_persists_queued_lifecycle_for_restart_report(ds) ->
 
     assert [payload.status for payload in fits] == ["queued"]
     assert fits[0].fit_corpus_digest == request.fit_corpus.corpus_digest
-    assert report.as_dict()["fit"]["fit_corpus_digest"] == request.fit_corpus.corpus_digest
+    fit = report.as_dict()["fit"]
+    assert isinstance(fit, dict) and fit["fit_corpus_digest"] == request.fit_corpus.corpus_digest
     assert [record.event_kind.value for record in trace] == ["fit_lifecycle"]
     assert artifact["report"] == report.as_dict()
 
@@ -1392,7 +1412,8 @@ def test_real_fit_completion_branches_persist_lifecycle_for_restart_report(
     trace = read_control_trace_session(f"session-{case}")
 
     assert fits[-1].status == expected_fit_status
-    assert report.as_dict()["fit"]["status"] == expected_fit_status
+    fit = report.as_dict()["fit"]
+    assert isinstance(fit, dict) and fit["status"] == expected_fit_status
     if case == "fit-error":
         assert report.as_dict()["status"] == "error"
         assert "native fitter crashed" in report.as_dict()["errors"]
@@ -1404,9 +1425,18 @@ def test_real_fit_completion_branches_persist_lifecycle_for_restart_report(
     assert artifact["report"] == report.as_dict()
 
 
-@pytest.mark.parametrize("retirement_hook", ["present", "missing"])
-def test_real_evaluation_blocker_persists_rejection_context_before_retirement(
+@pytest.mark.parametrize(
+    ("origin", "retirement_hook"),
+    [
+        (CandidateOrigin.PASSIVE_ONLINE, "missing"),
+        (CandidateOrigin.OPERATOR_CALIBRATION, "present"),
+        (CandidateOrigin.OPERATOR_CALIBRATION, "missing"),
+    ],
+)
+def test_real_evaluation_blocker_releases_only_a_durably_retired_candidate(
     ds,
+    monkeypatch,
+    origin: CandidateOrigin,
     retirement_hook: str,
 ) -> None:
     controller = Controller(dict(DEFAULT_MPC_CONFIG), "C", {"u_min": 0.1, "u_max": 0.9})
@@ -1414,11 +1444,12 @@ def test_real_evaluation_blocker_persists_rejection_context_before_retirement(
     incumbent = controller.active_control_pair.descriptor
     candidate_config = controller.mpc.config
     candidate_digest = grey_config_digest(candidate_config)
-    request = _fit_request(
-        "blocked-evaluation-request",
-        incumbent,
-        configuration_digest="d" * 64,
+    request = replace(
+        _fit_request("blocked-evaluation-request", incumbent, configuration_digest="d" * 64),
+        origin=origin,
     )
+    # The operator fixture lacks a calibration manifest; only that path is terminal.
+    terminal = origin is CandidateOrigin.OPERATOR_CALIBRATION
     candidate_descriptor = GreyControlPairDescriptor(
         model_digest=candidate_digest,
         configuration=dict(incumbent.configuration),
@@ -1490,22 +1521,31 @@ def test_real_evaluation_blocker_persists_rejection_context_before_retirement(
     checkpoint = controller.get_model_snapshot()
     assert ControllerModelStore().save("mpc", checkpoint) is True
     controller._grey_learning_runtime._learning = learning
-    controller._grey_learning_runtime._grey_evaluation_payload = lambda *_args, **_kwargs: SimpleNamespace()
-    if retirement_hook == "missing":
+    monkeypatch.setattr(
+        controller._grey_learning_runtime,
+        "_grey_evaluation_payload",
+        lambda decision, **_kwargs: SimpleNamespace(decision_id=decision.decision_id),
+    )
+    if terminal and retirement_hook == "missing":
         try:
             with pytest.raises(
                 AttributeError,
                 match="retire_evaluated_candidate",
             ):
-                controller.poll_learning_off_path(
-                    live_origin=CandidateOrigin.OPERATOR_CALIBRATION,
-                )
+                controller.poll_learning_off_path(live_origin=origin)
         finally:
             controller.close()
         return
-    controller.poll_learning_off_path(
-        live_origin=CandidateOrigin.OPERATOR_CALIBRATION,
-    )
+    controller.poll_learning_off_path(live_origin=origin)
+    state = read_model_challenger()
+    assert state is not None and state.phase == ("retired" if terminal else "evaluating")
+    if not terminal:
+        resumed = replace(state, evaluation_epoch=state.evaluation_epoch + 2, evaluation_round=0)
+        runtime = controller._grey_learning_runtime
+        assert runtime._durable_challenger_horizons(resumed) == (_REQUIRED_HORIZON_SECONDS, _REQUIRED_HORIZON_SECONDS)
+        with pytest.raises(RuntimeError, match="lineage changed"):
+            runtime._durable_challenger_horizons(replace(resumed, last_decision_id="wrong"))
+    assert learning.prepared is (None if terminal else preparation)
     assert (
         ControllerModelStore().save(
             "mpc",
@@ -1521,7 +1561,7 @@ def test_real_evaluation_blocker_persists_rejection_context_before_retirement(
     confidence = [record for record in records if record.kind is EvidenceKind.CONFIDENCE_DECISION]
     trace = read_control_trace_session("session-evaluation-blocker")
 
-    assert learning.retired == [evaluation]
+    assert learning.retired == ([evaluation] if terminal else [])
     assert len(assessments) == 1
     assert assessments[0].model_digest == candidate_digest
     assert assessments[0].provenance_digest == incumbent.model_digest
@@ -1532,7 +1572,11 @@ def test_real_evaluation_blocker_persists_rejection_context_before_retirement(
     assert confidence[0].payload.blocked is True
     assert confidence[0].payload.reason == "confidence-window"
     assert {record.event_kind.value for record in trace} >= {"candidate_assessment"}
-    assert report.as_dict()["candidate"] is None
+    if terminal:
+        assert report.as_dict()["candidate"] is None
+    else:
+        candidate = report.as_dict()["candidate"]
+        assert isinstance(candidate, dict) and candidate["assessment"]["decision_id"] == evaluation.decision_id
     assert any(
         row["kind"] == "candidate_assessment" and row["payload"]["rejection_reasons"] == ["confidence-window"]
         for row in artifact["records"]

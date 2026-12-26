@@ -21,6 +21,7 @@ from common.learning_trajectory import (
 )
 from controller.acados.contracts import GreyBoxMPCConfig
 from controller.model_learning.contracts import CandidateOrigin, FitRequest
+from controller.mpc_core import MpcCore
 from controller.runtime import model_fitting as fitting
 from controller.runtime.model_fitting import (
     FIT_VALUE_BOUNDS,
@@ -368,6 +369,23 @@ def test_one_shared_parameter_vector_is_optimized_across_every_segment() -> None
     assert result.config.C_c == pytest.approx(truth.C_c, rel=0.03)
     assert result.config.K_Q == pytest.approx(truth.K_Q, rel=0.03)
     assert result.config.theta == pytest.approx(truth.theta, rel=0.03)
+    fitted = result.config
+    pasted = MpcCore.native_configuration(
+        {
+            "C_c": fitted.C_c,
+            "K_Q": fitted.K_Q,
+            "theta": fitted.theta,
+            "T_amb": fitted.T_amb,
+            "h_amb": fitted.h_amb,
+            "sigma": fitted.sigma,
+            "n_delay": fitted.delay_states,
+            "n_horizon": fitted.horizon_steps,
+            "Q_w": fitted.temperature_weight,
+            "R_dQ": fitted.move_weight,
+        }
+    )
+    assert fitted.residual_weight > 0
+    assert fitted == pasted
     assert tuple(metric.segment_id for metric in result.metrics.by_segment) == ("shared-a", "shared-b")
     assert all(not hasattr(metric, "config") for metric in result.metrics.by_segment)
 
@@ -1349,7 +1367,7 @@ def test_warming_result_replay_reproduces_masks_exclusions_metrics_config_and_di
         for corpus_slice, mask in zip(job.request.fit_corpus.slices, replayed.effective_masks, strict=True)
         if not any(bool(value) for value in mask)
     )
-    assert replayed.config == first.config == config
+    assert replayed.config == first.config == replace(config, residual_weight=(420.0 / 900.0) ** 2 * (625.0 / 12))
     assert all(
         np.array_equal(first_mask, replayed_mask)
         for first_mask, replayed_mask in zip(first.effective_masks, replayed.effective_masks, strict=True)
@@ -1389,7 +1407,7 @@ def test_supplied_sequence_21_through_140_uses_warm_lineage_not_fabricated_zero_
 
     assert isinstance(result, GreyFitSuccess)
     mask = _oracle_effective_mask(segment, config.theta)
-    assert result.config == config
+    assert result.config == replace(config, residual_weight=(420.0 / 900.0) ** 2 * (625.0 / 12))
     assert tuple(result.effective_masks[0]) == (False,) * 8 + (True,) * 112
     assert result.metrics.pooled.sample_count == 112
     assert result.metrics.pooled.rmse_c == pytest.approx(0.0, abs=0.03)

@@ -1155,7 +1155,7 @@ def test_passive_online_learning_rejects_absolute_rmse_failure_and_restart_remai
                 if isinstance(record.payload, ChallengerRoundEvidence)
             )
             pytest.fail(
-                "the deterministic MAK simulation did not publish a terminal causal round; "
+                "the deterministic MAK simulation did not publish a failed causal round; "
                 f"challenger={read_model_challenger()!r}; "
                 f"completed_horizon_seconds={state.get('completed_horizon_seconds')!r}; "
                 f"pending_origins={state.get('pending_origins')!r}; "
@@ -1179,6 +1179,54 @@ def test_passive_online_learning_rejects_absolute_rmse_failure_and_restart_remai
                 description="the durable absolute-RMSE rejection",
             ),
         )
+        retained = read_model_challenger()
+        assert retained is not None
+        assert retained.phase == "evaluating"
+        assert retained.challenger_id == rejected_round.challenger_id == fit_challenger.challenger_id
+        assert retained.candidate == fit_challenger.candidate
+        assert retained.fit_lineage == fit_challenger.fit_lineage
+        assert retained.last_decision_id == rejected_round.decision_id
+        assert retained.evaluation_round == 1
+        assert retained.consecutive_wins == 0
+        assert retained.retirement_reason is None
+
+        retry_frame = _drive_frame(
+            plant=plant,
+            sequence=rejection_sequence + 1,
+            runner=runner,
+            gate=gate,
+            learning=learning,
+            low_pulse=low_pulse,
+        )
+        retry = cast(
+            ChallengerRoundEvidence,
+            _wait_until(
+                lambda: next(
+                    (
+                        record.payload
+                        for record in read_model_evidence(kind=EvidenceKind.CHALLENGER_ROUND)
+                        if isinstance(record.payload, ChallengerRoundEvidence)
+                        and record.payload.challenger_id == retained.challenger_id
+                        and record.payload.evaluation_epoch == retained.evaluation_epoch
+                        and record.payload.evaluation_round == 2
+                    ),
+                    None,
+                ),
+                timeout_s=30.0,
+                description="a fresh causal round on the retained challenger",
+            ),
+        )
+        assert retry.decision_id != rejected_round.decision_id
+        assert retry.candidate_digest == rejected_round.candidate_digest
+        assert retry.incumbent_digest == rejected_round.incumbent_digest
+        assert retry.completed_horizon_seconds == MPC_FORECAST_HORIZON_SECONDS
+        assert not retry.accepted
+        progressed = read_model_challenger()
+        assert progressed is not None
+        assert progressed.last_decision_id == retry.decision_id
+        assert progressed.revision == retained.revision + 1
+        assert progressed.phase == "evaluating"
+        assert progressed.consecutive_wins == 0
 
         assert _identity(cast(dict[str, Any], runner.get_model_snapshot())) == (
             initial_digest,
@@ -1259,8 +1307,16 @@ def test_passive_online_learning_rejects_absolute_rmse_failure_and_restart_remai
         and not forecast.calibration_fit
         for forecast in forecast_records
     )
+    retry_time_ms = round(retry_frame.frame_end_s * 1_000)
+    assert {
+        forecast.horizon_seconds
+        for forecast in forecast_records
+        if forecast.challenger_digest == retry.candidate_digest and forecast.completion_time_ms == retry_time_ms
+    } == _REQUIRED_HORIZON_SECONDS
     rejected_forecasts = [
-        forecast for forecast in forecast_records if forecast.challenger_digest == rejected_round.candidate_digest
+        forecast
+        for forecast in forecast_records
+        if forecast.challenger_digest == rejected_round.candidate_digest and forecast.completion_time_ms < retry_time_ms
     ]
     assert {forecast.horizon_seconds for forecast in rejected_forecasts} == _REQUIRED_HORIZON_SECONDS
     for horizon_seconds in MPC_FORECAST_HORIZON_SECONDS:
@@ -1283,7 +1339,7 @@ def test_passive_online_learning_rejects_absolute_rmse_failure_and_restart_remai
         record
         for record in read_model_evidence(kind=EvidenceKind.ACTIVATION_LIFECYCLE)
         if isinstance(record.payload, ActivationLifecycleEvidence)
-        and record.payload.decision_id == rejected_round.decision_id
+        and record.payload.decision_id in {rejected_round.decision_id, retry.decision_id}
     ]
 
     progress = [
@@ -1299,12 +1355,9 @@ def test_passive_online_learning_rejects_absolute_rmse_failure_and_restart_remai
         0,
         0,
     )
-    assert (
-        progress[-1].phase,
-        progress[-1].evaluation_round,
-        progress[-1].consecutive_wins,
-        progress[-1].reset_reason,
-    ) == ("retired", 1, 0, "evaluation-lost")
+    assert [
+        (entry.phase, entry.evaluation_round, entry.consecutive_wins, entry.reset_reason) for entry in progress[-2:]
+    ] == [("evaluating", 1, 0, None), ("evaluating", 2, 0, None)]
 
     activation_state = read_model_activation()
     assert activation_state is None or activation_state.phase != ActivationPhase.ACTIVE.value

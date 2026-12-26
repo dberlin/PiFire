@@ -223,6 +223,7 @@ def _observe_frame(
     lid_open,
     manual_override,
     revision,
+    u_max,
 ):
     """Hand a completed pulse frame to the controller's corpus repository.
 
@@ -240,7 +241,8 @@ def _observe_frame(
     if duration_ms <= 0:
         return
     realized_auger_duty = frame.delivered_on_s / (duration_ms / 1_000)
-    u_max = float(getattr(core, "pulse_frame_maximum_duty", None) or 1.0)
+    if u_max is None:
+        u_max = float(getattr(core, "pulse_frame_maximum_duty", None) or 1.0)
     observe(
         FrameObservation(
             frame_start_s=frame.nominal_start_s,
@@ -250,7 +252,7 @@ def _observe_frame(
             temp_c=temp_c,
             setpoint_c=setpoint_c,
             ambient_c=float(getattr(core, "cfg", {}).get("T_amb", 0.0)),
-            requested_q=frame.latched_request,
+            requested_q=normalized_load_from_auger_duty(frame.latched_request, u_max=u_max),
             realized_q=normalized_load_from_auger_duty(realized_auger_duty, u_max=u_max),
             requested_auger_duty=frame.latched_request,
             delivered_on_s=frame.delivered_on_s,
@@ -362,7 +364,7 @@ def run_scenario(
     ``mpc_frame_feedback`` replaces MPC's solve-interval reports with
     completed pulse frames; the estimator never receives both for one interval.
 
-    PID-family controllers and the scheduler share explicit simulated monotonic
+    MPC, PID-family controllers and the scheduler share explicit simulated monotonic
     time. Frame wall provenance is sampled independently from the same clock;
     no process-global time source is replaced.
     """
@@ -373,7 +375,7 @@ def run_scenario(
     mod = importlib.import_module(f"controller.{controller}")
     hybrid = controller == "adaptive_hybrid"
     mpc_frames = controller == "mpc" and mpc_frame_feedback
-    clock_options = {"clock": clock} if controller in {"pid", "pid_sp", "adaptive_hybrid"} else {}
+    clock_options = {"clock": clock} if controller in {"pid", "pid_sp", "adaptive_hybrid", "mpc"} else {}
     core = mod.Controller(dict(core_config), "F", dict(cycle_data), **clock_options)
     if core_setup is not None:
         core_setup(core)
@@ -577,6 +579,7 @@ def run_scenario(
                     lid_open=lid_open,
                     manual_override=manual_inhibit,
                     revision=0 if latest_result is None else latest_result.revision,
+                    u_max=effective_max if controller == "mpc" else None,
                 )
             if decision.completed_frames:
                 frame_wall_start_ms = wall_now_ms

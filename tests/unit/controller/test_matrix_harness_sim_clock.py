@@ -41,6 +41,41 @@ def test_controller_observes_the_intended_control_period(controller, scenario_na
     assert all(math.isfinite(out) for out in observed_outputs)
 
 
+def test_mpc_plan_and_delivered_load_share_the_simulated_frame(monkeypatch):
+    observations = []
+    owners = []
+
+    def capture(core):
+        owners.append(core)
+        observe = core.observe_frame
+
+        def capture_frame(frame):
+            plan = core.active_control_pair.core.fuel_plan
+            assert plan is not None
+            observations.append((frame, plan[0]))
+            return observe(frame)
+
+        monkeypatch.setattr(core, "observe_frame", capture_frame)
+
+    try:
+        run_scenario(
+            "mpc",
+            Scenario("cold", 61, [(0, 375.0)]),
+            seed=0,
+            core_setup=capture,
+            cycle_config={"u_max": 0.9},
+            mpc_frame_feedback=True,
+        )
+    finally:
+        for owner in owners:
+            owner.close()
+    assert [when for _, when in observations] == [20.0, 40.0, 60.0]
+    assert any(frame.delivered_on_s > 0 for frame, _ in observations)
+    for frame, _ in observations:
+        assert frame.realized_q == pytest.approx(min(1.0, frame.delivered_on_s / 18.0))
+        assert frame.requested_q == pytest.approx(frame.requested_auger_duty / 0.9)
+
+
 def test_frame_wall_endpoints_are_sampled_independently(monkeypatch):
     class WallJumpClock(ManualClock):
         @override

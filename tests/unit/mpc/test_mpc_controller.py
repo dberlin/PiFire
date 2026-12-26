@@ -15,6 +15,7 @@ from common.learning_trajectory import (
     canonical_trajectory_digest,
 )
 from common.model_evidence import ForecastOriginEvidence
+from common.mpc_learning import MPC_EVALUATION_RETRY_ROUNDS, MPC_FORECAST_HORIZONS
 from controller.acados import SolverDiagnostics, SolverError
 from controller.applied_output import AppliedOutput, FrameFeedbackDisposition, OutputSource
 from controller.base import ControllerLearningDiagnostics, MpcFailureState
@@ -734,7 +735,7 @@ def test_identity_rebind_fences_and_discards_an_inflight_old_generation_candidat
     assert controller._grey_learning_runtime._learning_candidate_pair is new_pair
 
 
-def test_rejected_real_fit_candidate_is_released_and_a_later_fit_can_prepare(monkeypatch):
+def test_failed_rounds_retain_real_candidate_until_durable_retirement_allows_a_later_fit(monkeypatch):
     controller, estimator, solver = _make(monkeypatch)
 
     class ImmediateWorker:
@@ -890,22 +891,52 @@ def test_rejected_real_fit_candidate_is_released_and_a_later_fit_can_prepare(mon
     assert learning.submit_corpus_fit(first_job) is FitSubmission.ACCEPTED
     controller._grey_learning_runtime._learning_pending_origin = first_job.request.origin
     first_delivery, _ = controller.poll_learning_off_path()
+    assert first_delivery is not None and first_delivery.preparation is not None
+    assert first_delivery.preparation.candidate_pair is not None
     first_candidate = first_delivery.preparation.candidate_pair.controller
     assert first_delivery.preparation.accepted is True
 
-    origin_frame = _frame(sequence=10)
-    learning.observe_completed_frame(origin_frame, identifiability=1.0)
-    learning.register_causal_forecasts(
-        origin_frame,
-        incumbent_predict=lambda _origin: 80.0,
-        challenger_predict=lambda _origin: 0.0,
-    )
-    for sequence in range(11, 191):
-        learning.observe_completed_frame(_frame(sequence=sequence), identifiability=1.0)
+    runtime = controller._grey_learning_runtime
+    digest = first_delivery.preparation.candidate_digest
+    runtime._restore_revalidation_candidate_digest = digest
+    first_decision = 10 + MPC_FORECAST_HORIZONS[-1].observation_frames
+    terminal = first_decision + MPC_EVALUATION_RETRY_ROUNDS
+    decision_ids = set()
+    evaluation = None
+    for sequence in range(10, terminal + 1):
+        frame = _frame(sequence=sequence)
+        learning.observe_completed_frame(frame, identifiability=1.0)
+        learning.register_causal_forecasts(
+            frame,
+            incumbent_predict=lambda _origin: 80.0,
+            challenger_predict=lambda _origin: 0.0,
+        )
+        if sequence < first_decision:
+            continue
+        _delivery, evaluation = controller.poll_learning_off_path()
+        assert isinstance(evaluation, ModelEvaluationPayload)
+        assert evaluation.decision_id not in decision_ids
+        decision_ids.add(evaluation.decision_id)
+        assert runtime._challenger_state is not None
+        assert runtime._challenger_state.evaluation_round == len(decision_ids)
+        assert runtime._challenger_state.consecutive_wins == 0
+        assert controller.poll_learning_off_path() == (None, None)
+        if sequence < terminal:
+            assert runtime._challenger_state.phase == "evaluating"
+            assert runtime._learning_candidate_pair is first_delivery.preparation.candidate_pair
+            assert runtime._restore_revalidation_candidate_digest == digest
+            assert learning.prepared is first_delivery.preparation
+            assert learning.pending_origins
+            assert not first_candidate.closed
 
-    _delivery, evaluation = controller.poll_learning_off_path()
-
-    assert isinstance(evaluation, ModelEvaluationPayload)
+    assert runtime._challenger_state is not None
+    assert evaluation is not None
+    assert runtime._challenger_state.phase == "retired"
+    assert runtime._challenger_state.retirement_reason == "evaluation-lost"
+    assert runtime._learning_candidate_pair is None
+    assert runtime._restore_revalidation_candidate_digest is None
+    assert evaluation.sample_count == len(MPC_FORECAST_HORIZONS) * MPC_FORECAST_HORIZONS[-1].observation_frames
+    assert min(origin.completion_time_ms for origin in evaluation.completed_origins) == (terminal - 29) * 20_000
     assert evaluation.rejection_reasons == tuple(
         reason
         for horizon in (100, 200, 300, 400, 600)
@@ -921,6 +952,7 @@ def test_rejected_real_fit_candidate_is_released_and_a_later_fit_can_prepare(mon
     assert learning.submit_corpus_fit(later_job) is FitSubmission.ACCEPTED
     controller._grey_learning_runtime._learning_pending_origin = later_job.request.origin
     later_delivery, _ = controller.poll_learning_off_path()
+    assert later_delivery is not None and later_delivery.preparation is not None
     assert later_delivery.preparation.accepted is True
 
 

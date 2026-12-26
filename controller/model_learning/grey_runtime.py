@@ -17,6 +17,7 @@ from itertools import islice
 from typing import Literal, Protocol
 
 import numpy as np
+import numpy.typing as npt
 
 from common.control_trace import (
     ChallengerProgressTracePayload,
@@ -51,7 +52,7 @@ from common.model_evidence import (
     ForecastOriginEvidence,
     ModelEvidenceRecord,
 )
-from common.mpc_learning import MPC_FORECAST_HORIZONS, MPC_OBSERVATION_FRAME_S
+from common.mpc_learning import MPC_FORECAST_HORIZONS, MPC_OBSERVATION_FRAME_S, MPC_PREDICTION_STEP_S
 from common.persistence.learning_trajectory import FitCorpusEmptyError, FitCorpusSnapshot
 from common.persistence.model_challenger import (
     ModelChallengerConflictError,
@@ -710,15 +711,29 @@ class GreyLearningRuntime:
             challenger_model_kind="grey-box",
         )
 
-    @staticmethod
-    def _forecast_from_adapter(adapter, origin, projected_load):
-        prediction_steps = origin.prediction_steps
-        frame = origin.frame
-        predicted = adapter.forecast(
-            np.full(prediction_steps, projected_load, dtype=np.float64),
-            np.full(prediction_steps, frame.ambient_c, dtype=np.float64),
-        )
-        return float(predicted[-1])
+    def _forecast_loads(
+        self, observation: FrameObservation, plan: tuple[float, npt.NDArray[np.float64]] | None
+    ) -> npt.NDArray[np.float64]:
+        count = min(len(self._forecast_history), MPC_FORECAST_HORIZONS[0].observation_frames)
+        recent = islice(reversed(self._forecast_history), count)
+        mean = math.fsum(frame.realized_q for frame in recent) / count
+        loads = np.full(MPC_FORECAST_HORIZONS[-1].prediction_steps, mean)
+        if plan is None:
+            return loads
+        completed, sequence = plan
+        if not observation.frame_start_s <= completed <= observation.frame_end_s:
+            return loads
+
+        # The runner delivers this frame before solving again. A plan from
+        # this 20s frame is less than one 25s prediction step old. Integrate
+        # the overlap, using the measured mean only beyond the native horizon.
+        n = len(sequence)
+        np.clip(sequence, 0.0, 1.0, out=loads[:n])
+        elapsed = (observation.frame_end_s - completed) / MPC_PREDICTION_STEP_S
+        if elapsed:
+            loads[: n - 1] += elapsed * np.diff(loads[:n])
+            loads[n - 1] += elapsed * (mean - loads[n - 1])
+        return loads
 
     def _current_learning_candidate_pair(self) -> CandidatePair | None:
         owner = self._process_owner
@@ -808,20 +823,25 @@ class GreyLearningRuntime:
         else:
             shadow.estimator.update(observation.realized_q, observation.temp_c)
 
-        incumbent = GreyBoxPredictionAdapter.from_estimator(
-            self._active_components().estimator, config=self._configuration()
-        )
+        active = self._active_pair().core
+        incumbent = GreyBoxPredictionAdapter.from_estimator(active.estimator, config=active.config)
         challenger = GreyBoxPredictionAdapter.from_estimator(shadow.estimator, config=shadow.config)
-        # Freeze a single causal assumption for both models. Observation,
-        # phase, actuator evidence and estimator corrections remain unsmoothed.
-        count = min(len(self._forecast_history), MPC_FORECAST_HORIZONS[0].observation_frames)
-        recent = islice(reversed(self._forecast_history), count)
-        projected_load = math.fsum(frame.realized_q for frame in recent) / count
+        loads = self._forecast_loads(observation, active.fuel_plan)
+        ambient = np.full(loads.size, observation.ambient_c)
+        incumbent_c = incumbent.forecast(loads, ambient)
+        challenger_c = challenger.forecast(loads, ambient)
         return learning.register_causal_forecasts(
             observation,
-            incumbent_predict=lambda origin: self._forecast_from_adapter(incumbent, origin, projected_load),
-            challenger_predict=lambda origin: self._forecast_from_adapter(challenger, origin, projected_load),
+            incumbent_predict=lambda origin: float(incumbent_c[origin.prediction_steps - 1]),
+            challenger_predict=lambda origin: float(challenger_c[origin.prediction_steps - 1]),
         )
+
+    def _clear_pending_evaluation(self) -> bool:
+        """Remove the confidence marker with its one-shot runner projection."""
+        evaluation = self._learning_pending_evaluation
+        self._learning_pending_evaluation = None
+        self._learning_pending_confidence_accepted = None
+        return evaluation is not None and self._activation_runtime.consume_confidence_persisted(evaluation.decision_id)
 
     def observe_frame(self, observation):
         """Dispatch completed frames without materializing fit data on this worker."""
@@ -861,14 +881,8 @@ class GreyLearningRuntime:
             else:
                 self._learning_rejected_updates += 1
             evaluation = self._learning_pending_evaluation
-            self._learning_pending_evaluation = None
             confidence_accepted = self._learning_pending_confidence_accepted
-            self._learning_pending_confidence_accepted = None
-            evaluation_decision_id = getattr(evaluation, "decision_id", None)
-            confidence_already_persisted = isinstance(
-                evaluation_decision_id,
-                str,
-            ) and self._activation_runtime.consume_confidence_persisted(evaluation_decision_id)
+            confidence_already_persisted = self._clear_pending_evaluation()
         if result.history.accepted and not operator_frame and not restore_revalidation:
             self.request_corpus_fit(CandidateOrigin.PASSIVE_ONLINE)
         forecasts = tuple(self._completed_forecast_evidence(value) for value in result.completed_forecasts)
@@ -915,10 +929,16 @@ class GreyLearningRuntime:
     def bind_learning_identity(self, session_id, cook_id, role_generation):
         """Fence learning work to the runner's current cook/configuration identity."""
         with self._learning_lifecycle_lock:
-            self._learning_session_id = session_id
-            self._learning_cook_id = cook_id
-            self._rotate_learning_role_generation(role_generation)
             with self._learning_lock:
+                if (
+                    self._learning_session_id != session_id
+                    or self._learning_cook_id != cook_id
+                    or self._learning_role_generation != role_generation
+                ):
+                    self._clear_pending_evaluation()
+                self._learning_session_id = session_id
+                self._learning_cook_id = cook_id
+                self._rotate_learning_role_generation(role_generation)
                 learning = self._learning
             if learning is not None:
                 components = self._active_components()
@@ -1882,6 +1902,7 @@ class GreyLearningRuntime:
         payload = evidence.payload
         if (
             payload.challenger_id != state.challenger_id
+            or payload.decision_id != state.last_decision_id
             or payload.incumbent_digest != state.incumbent.model_digest
             or payload.candidate_digest != state.candidate.model_digest
             or evidence.role_generation != state.incumbent.role_generation
@@ -1891,7 +1912,9 @@ class GreyLearningRuntime:
         current_round = (
             payload.evaluation_epoch == state.evaluation_epoch and payload.evaluation_round == state.evaluation_round
         )
-        resumed_round = state.evaluation_round == 0 and state.evaluation_epoch == payload.evaluation_epoch + 1
+        # Each restart creates an empty epoch. The exact last decision can
+        # predate several of them if no new horizon has completed.
+        resumed_round = state.evaluation_round == 0 and state.evaluation_epoch > payload.evaluation_epoch
         if not current_round and not resumed_round:
             raise RuntimeError("durable challenger round progress changed")
         assert payload.completed_horizon_seconds is not None
@@ -2076,7 +2099,7 @@ class GreyLearningRuntime:
         self,
         evaluation: EvaluationDecision,
         preparation: CandidatePreparation | None,
-    ) -> ModelChallengerState:
+    ) -> ModelChallengerState | None:
         state = self._challenger_state
         if state is None:
             state = read_model_challenger()
@@ -2114,16 +2137,16 @@ class GreyLearningRuntime:
                 or evaluation.challenger_digest != state.candidate.model_digest
             ):
                 raise RuntimeError("durable challenger evaluation lineage changed")
-            gates = qualification_gates(state)
-            if state.phase == "evaluating" and gates.accepted:
-                state = qualify_model_challenger(
-                    expected_revision=state.revision,
-                    qualified_ms=timestamp_ms,
-                )
-                with self._learning_lock:
-                    self._challenger_state = state
-                    self._model_revision += 1
-                self._trace_durable_challenger(state)
+            if state.phase != "evaluating" or not gates.accepted:
+                return None
+            state = qualify_model_challenger(
+                expected_revision=state.revision,
+                qualified_ms=timestamp_ms,
+            )
+            with self._learning_lock:
+                self._challenger_state = state
+                self._model_revision += 1
+            self._trace_durable_challenger(state)
             return state
         round_number = state.evaluation_round + 1
         evidence = ModelEvidenceRecord(
@@ -2763,49 +2786,35 @@ class GreyLearningRuntime:
             return delivery, None
         evaluation_started = self._monotonic()
         with self._learning_evaluation_lock:
-            evaluation = learning.evaluate_ready_off_path()
             durable = self._challenger_state
-            if (
-                evaluation is not None
-                and durable is not None
-                and durable.phase != "evaluating"
-                and (durable.phase == "retired" or durable.last_decision_id != evaluation.decision_id)
-            ):
-                evaluation = None
-            blockers = () if evaluation is None else tuple(evaluation.blockers)
+            if durable is not None and durable.phase != "evaluating":
+                return delivery, None
+            evaluation = learning.evaluate_ready_off_path()
+            if evaluation is None:
+                return delivery, None
             preparation = getattr(learning, "prepared", None)
-            if evaluation is not None:
-                durable = self._persist_durable_evaluation_round(
-                    evaluation,
-                    preparation,
-                )
-                self._persist_candidate_evaluation(evaluation, preparation)
-            if blockers:
+            durable = self._persist_durable_evaluation_round(evaluation, preparation)
+            if durable is None:
+                return delivery, None
+            self._persist_candidate_evaluation(evaluation, preparation)
+            if durable.phase == "retired":
                 learning.retire_evaluated_candidate(evaluation)
+                self._shadow = None
         evaluation_duration_ms = (self._monotonic() - evaluation_started) * 1_000
-        payload = (
-            None
-            if evaluation is None
-            else self._grey_evaluation_payload(
-                evaluation,
-                evaluation_duration_ms=evaluation_duration_ms,
-            )
-        )
+        payload = self._grey_evaluation_payload(evaluation, evaluation_duration_ms=evaluation_duration_ms)
         preparation_origin = getattr(
             getattr(getattr(preparation, "candidate", None), "request", None),
             "origin",
             None,
         )
         if (
-            evaluation is not None
-            and not blockers
-            and bool(getattr(evaluation, "accepted", False))
+            not evaluation.blockers
+            and evaluation.accepted
             and preparation_origin
             in {
                 CandidateOrigin.PASSIVE_ONLINE,
                 CandidateOrigin.OPERATOR_CALIBRATION,
             }
-            and durable is not None
             and durable.phase == "qualified"
             and durable.last_decision_id == evaluation.decision_id
             and qualification_gates(durable).accepted
@@ -2818,12 +2827,14 @@ class GreyLearningRuntime:
             with self._learning_lock:
                 self._restore_revalidation_candidate_digest = None
         with self._learning_lock:
-            if learning is self._learning and payload is not None:
+            if learning is self._learning:
+                if self._learning_pending_evaluation is not None:
+                    self._clear_pending_evaluation()
                 self._learning_pending_evaluation = payload
                 self._learning_pending_confidence_accepted = (
-                    bool(getattr(evaluation, "accepted", False)) and not blockers
+                    evaluation.accepted and not evaluation.blockers and durable.phase == "qualified"
                 )
-                if blockers:
+                if durable.phase == "retired":
                     self._learning_candidate_pair = None
                     self._restore_revalidation_candidate_digest = None
         return delivery, payload
@@ -3273,6 +3284,12 @@ class GreyLearningRuntime:
         match replayed:
             case GreyFitError():
                 raise ValueError(f"durable challenger fit replay failed ({replayed.code.value}: {replayed.detail})")
+        # Older fits inherited the incumbent's objective. Accept only that
+        # exact alternative, never a weight taken from an unchecked payload.
+        if grey_config_digest(replayed.config) != state.candidate.model_digest:
+            inherited = replace(replayed.config, residual_weight=incumbent_pair.controller.config.residual_weight)
+            if grey_config_digest(inherited) == state.candidate.model_digest:
+                replayed = replace(replayed, config=inherited)
         replayed_descriptor = self._pair_factory.descriptor(
             self._pair_factory.native(
                 replayed.config,

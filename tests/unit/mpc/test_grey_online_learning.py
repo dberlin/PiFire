@@ -472,7 +472,7 @@ def test_orchestrator_carries_both_origins_through_causal_evaluation_and_handoff
         )
         == 5
     )
-    for sequence in range(10, 190):
+    for sequence in range(10, 40):
         orchestrator.observe_completed_frame(_frame(sequence), identifiability=0.8)
     first = orchestrator.evaluate_ready_off_path()
     assert first.consecutive_wins == 1
@@ -481,16 +481,21 @@ def test_orchestrator_carries_both_origins_through_causal_evaluation_and_handoff
     assert (
         len(
             orchestrator.register_causal_forecasts(
-                _frame(190),
+                _frame(39),
                 incumbent_predict=incumbent_predict,
                 challenger_predict=challenger_predict,
             )
         )
         == 5
     )
-    for sequence in range(191, 371):
+    for sequence in range(40, 69):
         orchestrator.observe_completed_frame(_frame(sequence), identifiability=0.8)
+    assert orchestrator.completed_horizon_seconds == (100, 200, 300, 400)
+    assert orchestrator.evaluate_ready_off_path() is None
+    orchestrator.observe_completed_frame(_frame(69), identifiability=0.8)
     second = orchestrator.evaluate_ready_off_path()
+    assert second is not None
+    assert all(score.sample_count == 1 for score in second.scores)
     assert second.accepted is True
     assert second.incumbent_digest == _INCUMBENT
     assert second.challenger_digest == delivery.preparation.candidate_digest
@@ -568,6 +573,48 @@ def test_off_path_build_solve_and_timing_failures_reject_only_the_candidate(fail
     assert prepared.candidate_pair is None
 
 
+def test_rolling_scores_keep_the_failed_forecast_and_require_two_fresh_wins(tmp_path) -> None:
+    orchestrator, _, _, preparation, _ = _prepared_supersession_harness(tmp_path)
+    with orchestrator:
+        decisions = []
+        for sequence in range(34):
+            frame = _frame(sequence)
+            orchestrator.observe_completed_frame(frame, identifiability=0.8)
+            orchestrator.register_causal_forecasts(
+                frame,
+                incumbent_predict=lambda origin: origin.frame.temp_c + origin.observation_frames + 3.0,
+                challenger_predict=lambda origin: (
+                    origin.frame.temp_c
+                    + origin.observation_frames
+                    + (4.0 if origin.frame.observation_sequence == 0 and origin.horizon_seconds == 600 else 0.0)
+                ),
+            )
+            decision = orchestrator.evaluate_ready_off_path()
+            if sequence < 30:
+                assert decision is None
+                continue
+            decisions.append(decision)
+            assert orchestrator.evaluate_ready_off_path() is None
+            assert orchestrator.completed_horizon_seconds == ()
+            assert orchestrator.prepared is preparation
+            assert orchestrator.pending_origins
+
+        assert [d.consecutive_wins for d in decisions] == [0, 0, 1, 2]
+        assert [d.accepted for d in decisions] == [False, False, False, True]
+        assert decisions[0].blockers == ("challenger-horizon-600", "absolute-rmse-600")
+        assert decisions[1].blockers == ("absolute-rmse-600",)
+        assert decisions[1].scores[-1].challenger_rmse_c == pytest.approx(8**0.5)
+        assert decisions[-1].scores[-1].sample_count == 4
+        assert decisions[-1].scores[-1].challenger_rmse_c == 2.0
+        handed = []
+        orchestrator.handoff_if_ready(
+            confidence_accepted=True,
+            online_enabled=True,
+            prepare=lambda exact, policy: handed.append((exact, policy)) or "prepared-id",
+        )
+        assert handed == [(preparation, ActivationPolicy.CAUSAL_AUTO)]
+
+
 def test_rejected_intermediate_frame_invalidates_every_pending_horizon(tmp_path) -> None:
     orchestrator, _, _, _, _ = _prepared_supersession_harness(tmp_path)
     try:
@@ -586,7 +633,35 @@ def test_rejected_intermediate_frame_invalidates_every_pending_horizon(tmp_path)
         orchestrator.close()
 
 
-def test_cook_change_keeps_complete_wins_but_not_partial_windows(tmp_path) -> None:
+def test_restored_epoch_cannot_reuse_scores_or_collide_on_an_identical_clock(tmp_path) -> None:
+    orchestrator, _, _, preparation, _ = _prepared_supersession_harness(tmp_path)
+    with orchestrator:
+
+        def lose_round():
+            orchestrator.register_causal_forecasts(
+                _frame(0),
+                incumbent_predict=lambda origin: origin.frame.temp_c + origin.observation_frames,
+                challenger_predict=lambda _: -100.0,
+            )
+            for sequence in range(1, 31):
+                orchestrator.observe_completed_frame(_frame(sequence), identifiability=0.8)
+            return orchestrator.evaluate_ready_off_path()
+
+        first = lose_round()
+        orchestrator.restore_persisted_challenger(preparation, evaluation_epoch=1, consecutive_wins=0)
+        assert orchestrator.evaluate_ready_off_path() is None
+        second = lose_round()
+        assert first is not None and second is not None
+        assert first.scores == second.scores
+        assert first.decision_id != second.decision_id
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"cook_id": "next-cook"}, {"session_id": "next-session"}, {}],
+    ids=["cook", "session", "incumbent-rebuilt"],
+)
+def test_stream_change_keeps_complete_wins_but_not_partial_windows(tmp_path, change) -> None:
     orchestrator, _, identity, prepared, _ = _prepared_supersession_harness(tmp_path)
     try:
 
@@ -597,12 +672,8 @@ def test_cook_change_keeps_complete_wins_but_not_partial_windows(tmp_path) -> No
                 challenger_predict=lambda origin: origin.frame.temp_c + origin.observation_frames,
             )
 
-        def rebind(current):
-            orchestrator.rebind_process(
-                current,
-                config=orchestrator.config,
-                incumbent_pair=orchestrator.incumbent_pair,
-            )
+        def rebind(current, incumbent):
+            orchestrator.rebind_process(current, config=orchestrator.config, incumbent_pair=incumbent)
 
         register(0)
         for sequence in range(1, 31):
@@ -611,17 +682,19 @@ def test_cook_change_keeps_complete_wins_but_not_partial_windows(tmp_path) -> No
         register(30)
         for sequence in range(31, 36):
             orchestrator.observe_completed_frame(_frame(sequence), identifiability=0.8)
-        rebind(identity)
+        rebind(identity, orchestrator.incumbent_pair)
         assert orchestrator.completed_horizon_seconds == (100,)
         assert orchestrator.pending_origins
-        rebind(replace(identity, cook_id="new-cook", session_id="new-session"))
+        rebind(replace(identity, **change), orchestrator.incumbent_pair if change else object())
         assert orchestrator.prepared is prepared
         assert orchestrator.completed_horizon_seconds == ()
         assert orchestrator.pending_origins == ()
         register(0)
         for sequence in range(1, 31):
             orchestrator.observe_completed_frame(_frame(sequence), identifiability=0.8)
-        assert orchestrator.evaluate_ready_off_path().accepted
+        second = orchestrator.evaluate_ready_off_path()
+        assert second is not None and second.accepted
+        assert all(score.sample_count == 1 for score in second.scores)
     finally:
         orchestrator.close()
 

@@ -298,7 +298,7 @@ class MpcPairFactory:
             ekf_factory=self._ekf_factory,
             kf_factory=self._kf_factory,
             solver_factory=self._solver_factory,
-            model_identified=configuration.model_identified,
+            native_config=expected_native,
         )
         pair = self._finish(core, gate, configuration, settings, expected_native)
         if authorized:
@@ -327,7 +327,6 @@ class MpcPairFactory:
                 model_authority=self._model_authority,
                 on_policy_failure=self._on_policy_failure,
                 components=(estimator, solver),
-                model_identified=configuration.model_identified,
             )
         except BaseException:
             self.close_components(estimator, solver)

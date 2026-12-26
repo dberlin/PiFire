@@ -7,9 +7,11 @@ import numpy as np
 import pytest
 
 from common.mpc_learning import MPC_OBSERVATION_FRAME_S
+from controller.acados import GreyBoxSolve, SolverDiagnostics
 from controller.grey_box import GreyBoxPredictionAdapter
 from controller.model_learning.grey_runtime import GreyLearningProcessOwner
 from controller.mpc_model import GreyBoxEKF, GreyBoxKF
+from controller.runtime.clock import ManualClock
 from controller.runtime.model_fitting import CandidatePair, GreyFitWorker
 from tests.unit.common._model_challenger_helpers import _corpus
 from tests.unit.mpc._grey_learning_runtime_helpers import (
@@ -55,7 +57,7 @@ def _forecast(learning, sequence):
     )
 
 
-def _reference(harness, candidate, frames):
+def _reference(harness, candidate, frames, future=None):
     """One correction per observed endpoint, followed by four 25-second projections."""
     model = candidate.controller.config
     settings = harness.active.core.config
@@ -80,8 +82,79 @@ def _reference(harness, candidate, frames):
     adapter = GreyBoxPredictionAdapter.from_estimator(
         observer, config={**params, "sigma": model.sigma, "control_period": MPC_OBSERVATION_FRAME_S}
     )
-    projected_q = float(np.mean([frame.realized_q for frame in frames[-5:]]))
-    return adapter.forecast(np.full(4, projected_q), np.full(4, frames[-1].ambient_c))[-1]
+    if future is None:
+        future = np.full(4, np.mean([frame.realized_q for frame in frames[-5:]]))
+    return adapter.forecast(future, np.full(len(future), frames[-1].ambient_c))[-1]
+
+
+def _solve_at(monkeypatch, core, when, loads):
+    result = GreyBoxSolve(
+        sequence_q=loads,
+        sequence_residual=np.zeros(len(loads)),
+        objective=1.0,
+        diagnostics=SolverDiagnostics(0, 0, 1, 0.01, 1.0, 0.0, 0.0, False),
+    )
+    core.set_target(120.0)
+    with monkeypatch.context() as patch:
+        patch.setattr(core, "forecast_clock", ManualClock(monotonic_start=when))
+        patch.setattr(core.solver, "solve", lambda *_args, **_kwargs: result)
+        return core.update(75.0)
+
+
+def test_both_forecasts_use_the_remaining_plan_but_correct_from_delivered_fuel(shadow, monkeypatch):
+    harness, learning, candidate = shadow
+    core = harness.active.core
+    first = replace(_frame(0), realized_q=0.1)
+    harness.runtime.observe_frame(first)
+    plan = np.resize([1.0 + 1e-9, -1e-9, 0.25, 0.75], 24)
+    step = _solve_at(monkeypatch, core, 35.0, plan)
+    assert step.cycle_ratio == pytest.approx(core.u_max)
+    second = replace(_frame(1), realized_q=0.3)
+    harness.runtime.observe_frame(second)
+
+    # Five seconds already elapsed: the next 25s contain 20s of full fuel
+    # and 5s of zero. Only the uncovered tail uses the delivered mean (0.2).
+    future = np.resize([0.8, 0.05, 0.35, 0.8], 24)
+    future[-1] = 0.64
+    adapter = GreyBoxPredictionAdapter.from_estimator(core.estimator, config=core.config)
+    predictions = adapter.forecast(future, np.full(24, second.ambient_c))
+    origins = [o for o in learning.pending_origins if o.origin_sequence == 1]
+    assert {o.horizon_seconds for o in origins} == {100, 200, 300, 400, 600}
+    for origin in origins:
+        assert origin.incumbent_prediction_c == pytest.approx(predictions[origin.prediction_steps - 1])
+        expected = _reference(harness, candidate, [first, second], future[: origin.prediction_steps])
+        assert origin.challenger_prediction_c == pytest.approx(expected)
+
+    # A new solve cannot rewrite an origin, and actual pulses, not the old
+    # projection, must advance the next observer state.
+    before = _forecast(learning, 1)
+    _solve_at(monkeypatch, core, 60.0, np.full(24, 0.4))
+    third = replace(_frame(2), realized_q=0.0)
+    harness.runtime.observe_frame(third)
+    assert _forecast(learning, 1) == before
+    expected = _reference(harness, candidate, [first, second, third], np.full(4, 0.4))
+    assert _forecast(learning, 2) == pytest.approx(expected)
+
+
+def test_short_plan_only_replaces_the_covered_loads(shadow, monkeypatch):
+    harness, learning, candidate = shadow
+    core = harness.active.core
+    monkeypatch.setitem(core.config, "n_horizon", 5)
+    _solve_at(monkeypatch, core, 20.0, np.full(5, 0.9))
+    frame = replace(_frame(0), realized_q=0.1)
+    harness.runtime.observe_frame(frame)
+    origin = next(o for o in learning.pending_origins if o.horizon_seconds == 600)
+    expected = _reference(harness, candidate, [frame], np.array([0.9] * 5 + [0.1] * 19))
+    assert origin.challenger_prediction_c == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("when", [19.99, 40.01])
+def test_solve_outside_the_completed_frame_cannot_supply_a_plan(shadow, monkeypatch, when):
+    harness, learning, candidate = shadow
+    _solve_at(monkeypatch, harness.active.core, when, np.ones(24))
+    frame = replace(_frame(1), realized_q=0.1)
+    harness.runtime.observe_frame(frame)
+    assert _forecast(learning, 1) == pytest.approx(_reference(harness, candidate, [frame]))
 
 
 def test_first_long_forecast_uses_prior_observed_pulses_but_not_future_fuel(shadow, monkeypatch):

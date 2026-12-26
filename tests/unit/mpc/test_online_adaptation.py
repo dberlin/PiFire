@@ -169,6 +169,23 @@ def test_challenger_must_meet_absolute_rmse_limit_at_every_horizon() -> None:
     assert decision.blockers == tuple(f"absolute-rmse-{horizon.seconds}" for horizon in MPC_FORECAST_HORIZONS)
 
 
+def test_equal_errors_in_distinct_forecast_windows_have_distinct_stable_decisions() -> None:
+    def evaluate(sequence):
+        return evaluate_forecasts(
+            tuple(_origin(sequence, spec.seconds, challenger_error=4.0) for spec in MPC_FORECAST_HORIZONS),
+            role_generation=4,
+            candidate_generation=9,
+            prior_consecutive_wins=0,
+            config=EvaluationConfig(),
+        )
+
+    first = evaluate(0)
+    second = evaluate(1)
+    assert first.scores == second.scores
+    assert first.decision_id != second.decision_id
+    assert first.decision_id == evaluate(0).decision_id
+
+
 def test_two_complete_causal_windows_create_a_decision_without_transferring_ownership() -> None:
     first = evaluate_forecasts(
         _winning_window(),
@@ -178,7 +195,7 @@ def test_two_complete_causal_windows_create_a_decision_without_transferring_owne
         config=EvaluationConfig(required_consecutive_wins=2),
     )
     second = evaluate_forecasts(
-        _winning_window(),
+        tuple(_origin(sequence, horizon.seconds) for horizon in MPC_FORECAST_HORIZONS for sequence in range(4, 8)),
         role_generation=4,
         candidate_generation=9,
         prior_consecutive_wins=first.consecutive_wins,

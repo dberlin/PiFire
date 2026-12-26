@@ -275,6 +275,38 @@ def test_restore_model_retires_durably_corrupted_inner_mask_without_changing_act
         source.activation.close()
 
 
+def test_restore_replays_historical_inherited_fuel_cost_without_repricing_the_challenger(
+    ds, tmp_path, monkeypatch
+) -> None:
+    repository, partition = _reopened_replayable_passive_corpus(tmp_path)
+
+    def harness():
+        return _harness(
+            trajectory_repository=_CorpusRepositoryProbe(repository),
+            fit_partition_digest=lambda: partition,
+            learning_enabled=True,
+        )
+
+    source = harness()
+    with monkeypatch.context() as historical:
+        historical.setattr("controller.mpc_config.learned_residual_weight", lambda **_kwargs: 0.0)
+        preparation, durable, fitted = _seed_replayable_unchanged_challenger(source, repository, partition)
+    target = harness()
+    try:
+        assert fitted.config.residual_weight == 0.0
+        assert target.runtime.restore_model(source.runtime.get_model_snapshot())
+        recovered = read_model_challenger()
+        assert recovered is not None and recovered.phase == "evaluating"
+        assert recovered.candidate == durable.candidate
+        assert recovered.evaluation_epoch == durable.evaluation_epoch + 1
+    finally:
+        _close_prepared_candidate(preparation)
+        target.runtime.close()
+        target.activation.close()
+        source.runtime.close()
+        source.activation.close()
+
+
 def test_restore_model_retires_same_shape_mask_bit_corruption_without_changing_active_descriptor(
     ds,
     tmp_path,
@@ -2162,16 +2194,28 @@ def test_rejected_evaluation_persists_causal_blocker_and_projects_once(
     assert harness.persistence.confidence_preceding[-1][0].schema_version == MODEL_EVIDENCE_SCHEMA_VERSION
     assessment = harness.persistence.confidence_preceding[-1][0].payload
     assert assessment.rejection_reasons == ("candidate-confidence-low",)
-    assert components.estimator.closed
-    assert components.controller.closed
+    retained = read_model_challenger()
+    assert retained is not None and retained.phase == "evaluating"
+    assert instances[0].prepared is preparation
+    assert not components.estimator.closed
+    assert not components.controller.closed
     assert harness.persistence.confidence[-1].payload.reason == "candidate-confidence-low"
     assert harness.runtime.observation_failure(_frame(), RuntimeError("boom"))["rejection_reasons"] == (
         "learner-exception",
     )
-    evaluation = replace(evaluation, decision_id="d" * 64)
     assert harness.runtime.poll_learning_off_path() == (None, None)
+    assert len(harness.persistence.confidence) == 1
+    assert retained.evaluation_round == 1
+    assert read_model_challenger() == retained
     assert harness.runtime._corpus_fit_failure is None
+    evaluation = replace(evaluation, decision_id="d" * 64)
+    assert harness.runtime.poll_learning_off_path()[1] is not None
+    assert harness.activation.confidence_persisted(evaluation.decision_id)
     harness.runtime.bind_learning_identity("next", "cook", 1)
+    assert not harness.activation.confidence_persisted(evaluation.decision_id)
+    assert harness.runtime.observe_frame(replace(_frame(), role_generation=1))["evaluation_payload"] is None
+    assert components.estimator.closed
+    assert components.controller.closed
     harness.runtime.close()
     harness.activation.close()
 
@@ -2255,10 +2299,13 @@ def test_candidate_assessment_uses_activation_fifo_when_unrelated_evidence_is_re
     assert len(harness.persistence.confidence_preceding) == 1
     assert harness.persistence.confidence_preceding[0][0].schema_version == MODEL_EVIDENCE_SCHEMA_VERSION
     assert harness.persistence.confidence_preceding[0][0].payload.decision_id == evaluation.decision_id
-    assert components.estimator.closed
-    assert components.controller.closed
+    assert instances[0].prepared is preparation
+    assert not components.estimator.closed
+    assert not components.controller.closed
     assert harness.activation.active_pair is harness.active
     harness.runtime.close()
+    assert components.estimator.closed
+    assert components.controller.closed
     harness.activation.close()
 
 
@@ -2320,8 +2367,8 @@ def test_successful_poll_hands_off_once_and_deduplicates_confidence(
     second = harness.runtime.poll_learning_off_path()
 
     assert first[1] is not None
-    assert second[1].decision_id == first[1].decision_id
-    assert len(instances[0].handoffs) == 2
+    assert second == (None, None)
+    assert len(instances[0].handoffs) == 1
     assert len(harness.persistence.confidence) == 1
     assert harness.activation.active_pair is harness.active
     harness.runtime.close()
@@ -2399,7 +2446,7 @@ def test_trace_projection_failure_terminates_activation_without_losing_evidence(
     harness.activation.close()
 
 
-def test_operator_two_complete_wins_prepare_durable_causal_auto_activation(
+def test_operator_can_recover_from_a_loss_with_two_complete_wins_before_handoff(
     monkeypatch,
     ds,
 ) -> None:
@@ -2470,6 +2517,13 @@ def test_operator_two_complete_wins_prepare_durable_causal_auto_activation(
         fit_partition_digest=lambda: "f" * 64,
     )
     preparation, winning, components = _operator_candidate(harness)
+    loss = replace(
+        winning,
+        decision_id="0" * 64,
+        accepted=False,
+        consecutive_wins=0,
+        blockers=("absolute-rmse-600",),
+    )
     first = replace(
         winning,
         decision_id="1" * 64,
@@ -2483,21 +2537,34 @@ def test_operator_two_complete_wins_prepare_durable_causal_auto_activation(
         consecutive_wins=2,
     )
     instances[0].prepared = preparation
-    instances[0].evaluations = [first, second]
+    instances[0].evaluations = [loss, first, second]
     _seed_durable_challenger(
         harness,
         preparation,
         phase="evaluating",
     )
     incumbent = harness.activation.active_pair
+    harness.runtime._restore_revalidation_candidate_digest = preparation.candidate_digest
 
+    harness.runtime.poll_learning_off_path()
+
+    after_loss = read_model_challenger()
+    assert after_loss is not None
+    assert after_loss.phase == "evaluating"
+    assert after_loss.evaluation_round == 1
+    assert after_loss.consecutive_wins == 0
+    assert harness.runtime._restore_revalidation_candidate_digest == preparation.candidate_digest
+    assert not instances[0].handoffs
+    assert not components.estimator.closed
+    assert not components.controller.closed
     harness.runtime.poll_learning_off_path()
 
     after_first = read_model_challenger()
     assert after_first is not None
     assert after_first.phase == "evaluating"
-    assert after_first.evaluation_round == 1
+    assert after_first.evaluation_round == 2
     assert after_first.consecutive_wins == 1
+    assert not harness.activation.confidence_persisted(loss.decision_id)
     assert not harness.activation.activation_pending
     assert harness.activation.active_pair is incumbent
     assert incumbent.authorized
@@ -2507,8 +2574,9 @@ def test_operator_two_complete_wins_prepare_durable_causal_auto_activation(
     activating = read_model_challenger()
     assert activating is not None
     assert activating.phase == "activating"
-    assert activating.evaluation_round == 2
+    assert activating.evaluation_round == 3
     assert activating.consecutive_wins == 2
+    assert harness.runtime._restore_revalidation_candidate_digest is None
     assert activating.activation_transaction_id is not None
     assert activating.origin is CandidateOrigin.OPERATOR_CALIBRATION
     assert activating.policy is ActivationPolicy.CAUSAL_AUTO
@@ -2831,15 +2899,15 @@ def test_real_orchestrator_detaches_raw_owner_after_queued_lifecycle_abort(
         incumbent_predict=incumbent_predict,
         challenger_predict=challenger_predict,
     )
-    for sequence in range(10, 190):
+    for sequence in range(10, 40):
         orchestrator.observe_completed_frame(_frame(sequence), identifiability=0.8)
     assert not orchestrator.evaluate_ready_off_path().accepted
     orchestrator.register_causal_forecasts(
-        _frame(190),
+        _frame(39),
         incumbent_predict=incumbent_predict,
         challenger_predict=challenger_predict,
     )
-    for sequence in range(191, 371):
+    for sequence in range(40, 70):
         orchestrator.observe_completed_frame(_frame(sequence), identifiability=0.8)
     evaluation = orchestrator.evaluate_ready_off_path()
     assert evaluation.accepted
@@ -2971,6 +3039,7 @@ def test_restore_preserves_each_supported_checkpoint_state(
 def test_restore_rejects_crossed_active_identity_without_replacing_owner() -> None:
     harness = _harness()
     snapshot = harness.runtime.get_model_snapshot()
+    assert snapshot is not None
     snapshot["identities"]["active_digest"] = "f" * 64
     incumbent = harness.activation.active_pair
 

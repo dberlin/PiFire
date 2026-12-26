@@ -29,6 +29,7 @@ from controller.mpc_config import (
     MODEL_PARAMETER_KEYS,
     JsonValue,
     ModelMetadata,
+    learned_residual_weight,
     model_is_identified,
     normalize_config,
     to_celsius,
@@ -39,10 +40,10 @@ from controller.mpc_model import (
     GreyBoxKF,
     steady_combustion_load,
 )
+from controller.runtime.clock import Clock
 from controller.runtime.context import EVENT_LOG_NAME
 
 _NATIVE_BOUND_TOLERANCE = 1e-6
-_LEARNED_RESIDUAL_WEIGHT = 1_000.0
 
 
 class NativeDiagnostics(Protocol):
@@ -290,7 +291,7 @@ class MpcCore:
         kf_factory: KfFactory | None = None,
         solver_factory: SolverFactory | None = None,
         components: tuple[MpcEstimator, MpcSolver] | None = None,
-        model_identified: bool | None = None,
+        native_config: GreyBoxMPCConfig | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         #: No ControllerContext reaches the core; the context's logger is
@@ -306,10 +307,13 @@ class MpcCore:
 
         revision, metadata = model_authority()
         if components is None:
-            identified = model_is_identified(self.config, metadata) if model_identified is None else model_identified
+            if native_config is None:
+                native_config = self.native_configuration(
+                    self.config, model_identified=model_is_identified(self.config, metadata)
+                )
             self._estimator, self._solver = self.build_components(
                 self.config,
-                model_identified=identified,
+                native_config=native_config,
                 ekf_factory=ekf_factory,
                 kf_factory=kf_factory,
                 solver_factory=solver_factory,
@@ -327,6 +331,8 @@ class MpcCore:
         self._coast: MpcCoastGovernor | None = None
         self._applied_combustion_load = 0.0
         self._last_combustion_load = 0.0
+        self.forecast_clock: Clock | None = None
+        self._fuel_plan: tuple[float, npt.NDArray[np.float64]] | None = None
         self._last_raw_combustion_load: float | None = 0.0
         self._last_equilibrium_load: float | None = None
         self._last_residual_load: float | None = None
@@ -352,21 +358,31 @@ class MpcCore:
         if n_delay != 8:
             raise ValueError("the generated grey-box controller requires exactly eight delay states")
         identified = model_is_identified(config) if model_identified is None else model_identified
+        capacity = _float_setting(config, "C_c")
+        delay = _float_setting(config, "theta")
+        gain = _float_setting(config, "K_Q")
+        horizon = _int_setting(config, "n_horizon")
+        tracking = _float_setting(config, "Q_w")
+        weight = 0.0
+        if identified:
+            weight = learned_residual_weight(
+                capacity=capacity, heat_gain=gain, delay_s=delay, horizon_steps=horizon, temperature_weight=tracking
+            )
         return GreyBoxMPCConfig(
-            C_c=_float_setting(config, "C_c"),
+            C_c=capacity,
             h_amb=_float_setting(config, "h_amb"),
             T_amb=_float_setting(config, "T_amb"),
-            theta=_float_setting(config, "theta"),
-            K_Q=_float_setting(config, "K_Q"),
+            theta=delay,
+            K_Q=gain,
             sigma=_float_setting(config, "sigma"),
-            horizon_steps=_int_setting(config, "n_horizon"),
+            horizon_steps=horizon,
             delay_states=8,
             state_size=10,
             timestep_s=25.0,
-            temperature_weight=_float_setting(config, "Q_w"),
-            terminal_weight=_float_setting(config, "Q_w"),
+            temperature_weight=tracking,
+            terminal_weight=tracking,
             move_weight=_float_setting(config, "R_dQ"),
-            residual_weight=_LEARNED_RESIDUAL_WEIGHT if identified else 0.0,
+            residual_weight=weight,
             max_iterations=10,
         )
 
@@ -375,17 +391,15 @@ class MpcCore:
         cls,
         config: Mapping[str, JsonValue],
         *,
-        model_identified: bool | None = None,
+        native_config: GreyBoxMPCConfig | None = None,
         ekf_factory: EkfFactory | None = None,
         kf_factory: KfFactory | None = None,
         solver_factory: SolverFactory | None = None,
     ) -> tuple[MpcEstimator, MpcSolver]:
         """Build a complete numerical pair, closing a partial build on failure."""
 
-        native_config = cls.native_configuration(
-            config,
-            model_identified=model_identified,
-        )
+        if native_config is None:
+            native_config = cls.native_configuration(config)
         estimator = cls.build_estimator(
             config,
             native_config.delay_states,
@@ -468,6 +482,7 @@ class MpcCore:
 
         if self._closed:
             raise RuntimeError("cannot bind resources to a closed MPC core")
+        self._fuel_plan = None
         self._estimator = estimator
         self._solver = solver
         self._close_resources = _RetryableResourceClose((close_resources,))
@@ -497,6 +512,7 @@ class MpcCore:
             if replayed_states:
                 raise ValueError("non-replayable trajectory seed cannot contain delay state")
             delay_states = None
+        self._fuel_plan = None
         self._x_hat = self._estimator.reset(
             self._applied_combustion_load,
             seed.chamber_temperature_c,
@@ -527,7 +543,15 @@ class MpcCore:
             self._coast.retire()
 
     def set_target(self, set_point: float) -> None:
-        self._set_point_c = to_celsius(set_point, self.units)
+        target = to_celsius(set_point, self.units)
+        if target != self._set_point_c:
+            self._fuel_plan = None
+        self._set_point_c = target
+
+    @property
+    def fuel_plan(self) -> tuple[float, npt.NDArray[np.float64]] | None:
+        """Last successful non-calibration solve: monotonic completion and native loads."""
+        return self._fuel_plan
 
     def set_output(self, applied: AppliedOutput) -> None:
         self._applied_combustion_load = normalized_load_from_auger_duty(
@@ -561,7 +585,7 @@ class MpcCore:
             raise ValueError("MPC estimator normalized delay state must be between 0 and 1")
         return state
 
-    def _validated_native_command(self, solve: NativeSolve) -> float:
+    def _validated_native_plan(self, solve: NativeSolve) -> npt.NDArray[np.float64]:
         horizon = _int_setting(self.config, "n_horizon")
         sequence = np.asarray(solve.sequence_q, dtype=float)
         residual = np.asarray(solve.sequence_residual, dtype=float)
@@ -590,7 +614,7 @@ class MpcCore:
         ):
             raise ValueError("native grey-box result is malformed")
         self._native_failure_diagnostics = None
-        return float(np.clip(sequence[0], 0.0, 1.0))
+        return sequence
 
     def update(self, current: float) -> MpcStep:
         if not self._output_authorized():
@@ -604,6 +628,8 @@ class MpcCore:
         model_provenance = "adopted" if metadata is not None else "configured"
         identified = model_is_identified(self.config, metadata)
 
+        self._fuel_plan = None
+        plan = None
         solve_start = time.monotonic()
         failure_state = MpcFailureState.SUCCESS
         failure_error: BaseException | None = None
@@ -644,7 +670,8 @@ class MpcCore:
                 q_previous=applied_load,
                 equilibrium_q=equilibrium,
             )
-            combustion_load = self._validated_native_command(solve)
+            plan = self._validated_native_plan(solve)
+            combustion_load = float(np.clip(plan[0], 0.0, 1.0))
             raw_firing_load = combustion_load
             residual_move = combustion_load - equilibrium
         except Exception as error:
@@ -714,6 +741,19 @@ class MpcCore:
             if failure_state is MpcFailureState.SUCCESS
             else _INACTIVE_CALIBRATION
         )
+        if (
+            plan is not None
+            and failure_state is MpcFailureState.SUCCESS
+            and not calibration.active
+            and not calibration.probe_q
+        ):
+            # Native results already own read-only storage. Snapshot only mutable solver buffers.
+            if plan.flags.writeable:
+                plan = plan.copy()
+                plan.setflags(write=False)
+            # Frames use the runtime clock, while solve duration always measures real elapsed time.
+            completed = solve_end if self.forecast_clock is None else self.forecast_clock.monotonic()
+            self._fuel_plan = completed, plan
         requested_load = float(np.clip(combustion_load + calibration.probe_q, 0.0, 1.0))
         allocation = (
             baseline_allocation
@@ -808,6 +848,7 @@ class MpcCore:
         n_delay = _int_setting(self.config, "n_delay")
         delay_states = None if estimate is None else tuple(float(value) for value in estimate[:n_delay])
         disturbance = 0.0 if estimate is None else float(estimate[-1])
+        self._fuel_plan = None
         self._set_point_c = state.set_point_c
         self._applied_combustion_load = state.applied_combustion_load
         self._last_combustion_load = state.last_safe_combustion_load
@@ -832,6 +873,7 @@ class MpcCore:
         n_delay = _int_setting(self.config, "n_delay")
         if state.delay_states is not None and len(state.delay_states) != n_delay:
             raise ValueError("operating state delay chain does not match configured MPC model")
+        self._fuel_plan = None
         self._set_point_c = state.set_point_c
         self._applied_combustion_load = state.applied_combustion_load
         self._last_combustion_load = state.last_safe_combustion_load
@@ -851,6 +893,7 @@ class MpcCore:
         self._native_failure_diagnostics = None
 
     def clear_estimate(self) -> None:
+        self._fuel_plan = None
         self._x_hat = None
         self._trajectory_seed = None
         self._seed_anchor_pending = False

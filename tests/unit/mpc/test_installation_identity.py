@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -313,6 +314,17 @@ def test_reused_fit_corpus_revalidation_challenger_survives_second_restart(
     )
     source_snapshot = source.runtime.get_model_snapshot()
     assert source_snapshot is not None
+    # The fit reproduced the incumbent physics, but has its own solver
+    # objective. Transfer the learned pair, not the uncalibrated descriptor.
+    incumbent = source.activation.active_pair.descriptor
+    learned = replace(
+        source_durable.candidate,
+        role_generation=incumbent.role_generation,
+        candidate_generation=incumbent.candidate_generation,
+        ownership_digest="",
+    )
+    source_snapshot["active_pair"] = learned.to_dict()
+    source_snapshot["identities"]["active_digest"] = learned.model_digest
     source_snapshot["active"]["metadata"] = {
         "rmse": replayed.rmse_c,
         "samples": replayed.sample_count,

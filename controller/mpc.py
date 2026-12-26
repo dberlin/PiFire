@@ -60,6 +60,7 @@ if TYPE_CHECKING:
     from controller.acados import SolverDiagnostics
     from controller.mpc_calibration import CalibrationCommand, CompletedCalibrationResult
     from controller.mpc_model import EstimatorSeed
+    from controller.runtime.clock import Clock
 
 
 class Controller(ControllerBase):
@@ -74,10 +75,11 @@ class Controller(ControllerBase):
         fit_partition_digest: Callable[[], str | None] | None = None,
         coast_fan: float | None = None,
         grey_learning_process: GreyLearningProcessOwner | None = None,
+        clock: Clock | None = None,
         logger=None,
         installation_identity_provider: InstallationIdentityProvider = os_installation_identity,
     ):
-        super().__init__(config, units, cycle_data, logger=logger)
+        super().__init__(config, units, cycle_data, logger=logger, clock=clock)
 
         cfg = normalize_config(config)
         self.cfg = cfg
@@ -231,6 +233,7 @@ class Controller(ControllerBase):
     def _sync_learning_configuration(self) -> None:
         core = self.active_control_pair.core
         self.cfg = core.config
+        core.forecast_clock = self._clock
         core.bind_coast(self._coast)
 
     def _synchronize_active_core(self) -> None:

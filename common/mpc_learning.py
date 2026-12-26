@@ -49,6 +49,8 @@ MPC_FORECAST_HORIZONS = tuple(
     )
 )
 MPC_FORECAST_HORIZON_SECONDS = tuple(horizon.seconds for horizon in MPC_FORECAST_HORIZONS)
+# A failed first round leaves one longest forecast horizon of fresh opportunities.
+MPC_EVALUATION_RETRY_ROUNDS = MPC_FORECAST_HORIZONS[-1].observation_frames
 _HORIZONS_BY_SECONDS = {horizon.seconds: horizon for horizon in MPC_FORECAST_HORIZONS}
 
 

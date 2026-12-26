@@ -99,6 +99,7 @@ def test_native_construction_failure_falls_back_to_pid_with_guidance_without_rew
             fit_partition_digest=None,
             activation_persistence=None,
             grey_learning_process=None,
+            clock=None,
         ):
             raise RuntimeError(f"{detail}. Run {REBUILD}")
 

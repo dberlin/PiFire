@@ -19,7 +19,7 @@ from common.model_evidence import (
     EvidenceKind,
     ModelEvidenceRecord,
 )
-from common.mpc_learning import MPC_FORECAST_HORIZON_SECONDS
+from common.mpc_learning import MPC_EVALUATION_RETRY_ROUNDS, MPC_FORECAST_HORIZON_SECONDS
 from common.persistence.model_challenger import (
     ModelChallengerConflictError,
     ModelChallengerState,
@@ -47,7 +47,7 @@ from tests.unit.common._model_challenger_helpers import (
 )
 
 
-def _round_evidence(state: ModelChallengerState, *, round_number: int) -> ModelEvidenceRecord:
+def _round_evidence(state: ModelChallengerState, *, round_number: int, accepted: bool = True) -> ModelEvidenceRecord:
     return ModelEvidenceRecord(
         evidence_id=f"challenger-round-{state.evaluation_epoch}-{round_number}",
         kind=EvidenceKind.CHALLENGER_ROUND,
@@ -62,7 +62,7 @@ def _round_evidence(state: ModelChallengerState, *, round_number: int) -> ModelE
             evaluation_epoch=state.evaluation_epoch,
             evaluation_round=round_number,
             decision_id=f"decision-{state.evaluation_epoch}-{round_number}",
-            accepted=True,
+            accepted=accepted,
             required_horizon_seconds=MPC_FORECAST_HORIZON_SECONDS,
             completed_horizon_seconds=MPC_FORECAST_HORIZON_SECONDS,
             incumbent_digest=state.incumbent.model_digest,
@@ -279,6 +279,86 @@ def test_complete_round_appends_current_evidence_and_progress_atomically(
         )
         == progressed
     )
+
+
+def test_loss_retains_exact_challenger_but_requires_two_new_wins(database_path: Path) -> None:
+    initial = create_model_challenger(_state(phase="evaluating"), database_path=database_path)
+    current = initial
+    records = []
+    for number, (accepted, wins) in enumerate(((True, 1), (False, 0), (True, 1), (True, 2)), start=1):
+        evidence = _round_evidence(current, round_number=number, accepted=accepted)
+        assert isinstance(evidence.payload, ChallengerRoundEvidence)
+        records.append(evidence)
+        current = complete_model_challenger_round(
+            expected_revision=current.revision, evidence=evidence, database_path=database_path
+        )
+        assert current == replace(
+            initial,
+            revision=number,
+            evaluation_round=number,
+            consecutive_wins=wins,
+            last_decision_id=evidence.payload.decision_id,
+            last_evidence_id=evidence.evidence_id,
+            updated_ms=evidence.timestamp_ms,
+        )
+        assert read_model_challenger(database_path=database_path) == current
+        if wins < current.required_wins:
+            with pytest.raises(ModelChallengerConflictError, match="lacks required wins"):
+                qualify_model_challenger(
+                    expected_revision=current.revision, qualified_ms=3_000, database_path=database_path
+                )
+
+    assert read_model_evidence(database_path=database_path) == records
+    qualified = qualify_model_challenger(
+        expected_revision=current.revision, qualified_ms=3_000, database_path=database_path
+    )
+    assert qualified.phase == "qualified"
+
+
+@pytest.mark.parametrize("wins_after_limit", [False, True])
+def test_retry_limit_retires_only_a_loss_after_the_last_retry(database_path: Path, wins_after_limit: bool) -> None:
+    limit = MPC_EVALUATION_RETRY_ROUNDS
+    current = create_model_challenger(
+        _state(
+            phase="evaluating",
+            revision=limit - 1,
+            evaluation_round=limit - 1,
+            last_decision_id="previous-decision",
+            last_evidence_id="previous-evidence",
+        ),
+        database_path=database_path,
+    )
+    retained = complete_model_challenger_round(
+        expected_revision=current.revision,
+        evidence=_round_evidence(current, round_number=limit, accepted=False),
+        database_path=database_path,
+    )
+    assert retained.phase == "evaluating"
+    evidence = _round_evidence(retained, round_number=limit + 1, accepted=wins_after_limit)
+    progressed = complete_model_challenger_round(
+        expected_revision=retained.revision, evidence=evidence, database_path=database_path
+    )
+    assert read_model_challenger(database_path=database_path) == progressed
+    assert progressed.evaluation_round == limit + 1
+    assert progressed.last_evidence_id == evidence.evidence_id
+    if wins_after_limit:
+        assert progressed.phase == "evaluating"
+        assert progressed.consecutive_wins == 1
+        second = complete_model_challenger_round(
+            expected_revision=progressed.revision,
+            evidence=_round_evidence(progressed, round_number=limit + 2),
+            database_path=database_path,
+        )
+        qualified = qualify_model_challenger(
+            expected_revision=second.revision, qualified_ms=3_000, database_path=database_path
+        )
+        assert qualified.phase == "qualified"
+    else:
+        assert progressed.phase == "retired"
+        assert progressed.retirement_reason == "evaluation-lost"
+        assert progressed.retired_ms == evidence.timestamp_ms
+        assert progressed.consecutive_wins == 0
+        assert read_model_evidence(database_path=database_path)[-1] == evidence
 
 
 @pytest.mark.parametrize("failing_table", ["model_evidence", "model_challenger_state"])

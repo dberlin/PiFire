@@ -1479,7 +1479,7 @@ def test_real_hold_sqlite_runner_recovery_converges_every_crash_boundary(
     candidate_controller_config["theta"] = float(candidate_controller_config["theta"]) + 1.0
     candidate_estimator, candidate_solver = _mpc_core.MpcCore.build_components(
         candidate_controller_config,
-        model_identified=True,
+        native_config=_mpc_core.MpcCore.native_configuration(candidate_controller_config, model_identified=True),
     )
     candidate_configuration = first_core._pair_factory.configured(
         candidate_controller_config,

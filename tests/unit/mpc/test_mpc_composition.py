@@ -16,6 +16,7 @@ from controller.mpc_coast import MpcCoastGovernor
 from controller.mpc_config import DEFAULT_MPC_CONFIG, MpcConfig
 from controller.mpc_factory import MpcPairFactory, OwnedMpcPair
 from controller.mpc_model import EstimatorSeed
+from controller.runtime.clock import ManualClock
 from controller.runtime.model_fitting import CandidatePair
 from controller.runtime.model_persistence import (
     DurableActivationReceipt,
@@ -214,6 +215,7 @@ def _activation_composition() -> _ActivationComposition:
     )
     grey.sync_activation_generation(exact=True)
     controller = object.__new__(mpc_module.Controller)
+    controller._clock = ManualClock()
     controller.cfg = incumbent.core.config
     controller._coast = MpcCoastGovernor(
         None, ambient_c=controller.cfg["T_amb"], period_s=controller.cfg["control_period"], coast_fan=None
@@ -708,6 +710,7 @@ def test_restore_retirement_failure_synchronizes_installed_owner_identity(
 
 def test_successful_authorization_synchronizes_generation_and_public_configuration():
     controller = object.__new__(mpc_module.Controller)
+    controller._clock = ManualClock()
     active_config = {"control_period": 3.0}
     controller.cfg = {"control_period": 2.0}
     controller._coast = MpcCoastGovernor(None, ambient_c=_CONFIG["T_amb"], period_s=2.0, coast_fan=None)

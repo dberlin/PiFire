@@ -23,7 +23,7 @@ from common.model_evidence import (
     EvidenceKind,
     ModelEvidenceRecord,
 )
-from common.mpc_learning import MPC_FORECAST_HORIZON_SECONDS
+from common.mpc_learning import MPC_EVALUATION_RETRY_ROUNDS, MPC_FORECAST_HORIZON_SECONDS
 from common.persistence.model_evidence import (
     ModelActivationState,
     _activation_state_row,
@@ -557,29 +557,19 @@ def complete_model_challenger_round(
         ):
             raise ModelChallengerConflictError("challenger round lineage changed")
         append_model_evidence_in_transaction(transaction, [validated_evidence])
-        if payload.accepted:
-            progressed = replace(
-                current,
-                revision=current.revision + 1,
-                evaluation_round=payload.evaluation_round,
-                consecutive_wins=current.consecutive_wins + 1,
-                last_decision_id=payload.decision_id,
-                last_evidence_id=validated_evidence.evidence_id,
-                updated_ms=validated_evidence.timestamp_ms,
-            )
-        else:
-            progressed = replace(
-                current,
-                revision=current.revision + 1,
-                phase="retired",
-                evaluation_round=payload.evaluation_round,
-                consecutive_wins=0,
-                last_decision_id=payload.decision_id,
-                last_evidence_id=validated_evidence.evidence_id,
-                retirement_reason="evaluation-lost",
-                updated_ms=validated_evidence.timestamp_ms,
-                retired_ms=validated_evidence.timestamp_ms,
-            )
+        retire = not payload.accepted and payload.evaluation_round > MPC_EVALUATION_RETRY_ROUNDS
+        progressed = replace(
+            current,
+            revision=current.revision + 1,
+            phase="retired" if retire else "evaluating",
+            evaluation_round=payload.evaluation_round,
+            consecutive_wins=current.consecutive_wins + 1 if payload.accepted else 0,
+            last_decision_id=payload.decision_id,
+            last_evidence_id=validated_evidence.evidence_id,
+            retirement_reason="evaluation-lost" if retire else None,
+            updated_ms=validated_evidence.timestamp_ms,
+            retired_ms=validated_evidence.timestamp_ms if retire else None,
+        )
         _write_state(
             transaction,
             progressed,

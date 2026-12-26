@@ -7,7 +7,7 @@ import pytest
 import controller.mpc as mpc_module
 import controller.mpc_core as mpc_core_module
 from controller.acados import GreyBoxMPCConfig
-from controller.mpc_config import DEFAULT_MPC_CONFIG
+from controller.mpc_config import DEFAULT_MPC_CONFIG, normalize_config
 from tests.unit.mpc._solver_fixtures import CYCLE, _config, _Estimator, _Solver
 
 
@@ -21,6 +21,8 @@ def test_live_build_maps_every_native_configuration_value(monkeypatch, horizon):
 
     assert len(_Solver.created) == 1
     native = _Solver.created[0].config
+    unresolved_s = max(0.0, 62.0 - horizon * 25.0 / 3.0)
+    weight = 2.25 * (390.0 / 410.0) ** 2 * (25.0**2 / 12.0 + unresolved_s**2)
     assert native == GreyBoxMPCConfig(
         C_c=410.0,
         h_amb=0.65,
@@ -35,7 +37,7 @@ def test_live_build_maps_every_native_configuration_value(monkeypatch, horizon):
         temperature_weight=2.25,
         terminal_weight=2.25,
         move_weight=0.35,
-        residual_weight=1000.0,
+        residual_weight=weight,
         max_iterations=10,
     )
     assert controller.estimator.kwargs == {
@@ -70,6 +72,26 @@ def test_kf_is_the_only_alternate_estimator_and_keeps_control_cadence(monkeypatc
     assert seen[0]["n_delay"] == 8
     assert "sigma" not in seen[0]
     controller.close()
+
+
+def test_transport_delay_beyond_the_prediction_window_increases_reliance_on_equilibrium():
+    def penalty(theta, gain):
+        settings = _config(C_c=2000.0, K_Q=gain, theta=theta, n_horizon=24, Q_w=1.0)
+        return mpc_core_module.MpcCore.native_configuration(normalize_config(settings)).residual_weight
+
+    covered = penalty(180.0, 400.0)
+    assert 0 < covered < penalty(270.0, 400.0) < penalty(270.0, 600.0)
+    assert penalty(180.0, 800.0) == pytest.approx(4 * covered)
+    assert penalty(600.0, 800.0) == penalty(700.0, 800.0)
+
+
+@pytest.mark.parametrize("move_weight", [0.0, 0.1])
+def test_equilibrium_still_tracks_the_target_without_a_temperature_cost(move_weight):
+    settings = normalize_config(_config(Q_w=0.0, R_dQ=move_weight))
+    native = mpc_core_module.MpcCore.native_configuration(settings)
+    assert native.temperature_weight == native.terminal_weight == 0.0
+    assert native.move_weight == move_weight
+    assert native.residual_weight == pytest.approx((390.0 / 410.0) ** 2 * 25.0**2 / 12.0)
 
 
 def test_fresh_default_model_has_no_residual_regularization(monkeypatch):

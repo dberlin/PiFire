@@ -7,6 +7,7 @@ import math
 from collections.abc import Mapping
 from typing import Literal, overload
 
+from common.mpc_learning import MPC_PREDICTION_STEP_S
 from controller.runtime.context import EVENT_LOG_NAME
 
 type JsonValue = None | bool | int | float | str | list[JsonValue] | dict[str, JsonValue]
@@ -193,6 +194,28 @@ def sanitized_copy(mapping: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
     """Return a caller-owned JSON-safe copy of a settings mapping."""
 
     return {key: finite_float(value) if isinstance(value, float) else value for key, value in mapping.items()}
+
+
+def learned_residual_weight(
+    *, capacity: float, heat_gain: float, delay_s: float, horizon_steps: int, temperature_weight: float
+) -> float:
+    """Price a fuel deviation in equivalent squared degrees for this fit.
+
+    Use the same three-delay response span as trajectory replay. When the
+    horizon cannot see that response, give equilibrium more weight. Even
+    with full coverage, within-step timing has variance dt²/12 for uniform
+    arrival. Delays beyond the horizon are indistinguishable to this solve.
+    """
+    if capacity <= 0:
+        raise ValueError("C_c must be positive")
+    step = MPC_PREDICTION_STEP_S
+    horizon_s = horizon_steps * step
+    unresolved = max(0.0, min(delay_s, horizon_s) - horizon_s / 3.0)
+    rate = heat_gain / capacity
+    # With tracking disabled, equilibrium is the only setpoint-dependent
+    # objective. Keep its units at the default price per squared degree.
+    price = DEFAULT_MPC_CONFIG["Q_w"] if temperature_weight == 0 else temperature_weight
+    return price * rate**2 * (step**2 / 12.0 + unresolved**2)
 
 
 def model_is_identified(

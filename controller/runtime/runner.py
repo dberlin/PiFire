@@ -2466,7 +2466,7 @@ def _build_core(
         return None, "Inactive"
     try:
         controller_kwargs = {"logger": event_logger}
-        if controller_type in {"pid", "pid_sp", "adaptive_hybrid"}:
+        if controller_type in {"pid", "pid_sp", "adaptive_hybrid", "mpc"}:
             controller_kwargs["clock"] = clock
         if controller_type in {"mpc", "pid_sp", "adaptive_hybrid"}:
             controller_kwargs["trajectory_repository"] = trajectory_repository

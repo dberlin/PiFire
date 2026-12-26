@@ -281,6 +281,28 @@ def make_core(
     return core, estimator_factory.estimator, solver_factory.solver
 
 
+@pytest.mark.parametrize("change", ["failure", "target", "clear", "transfer", "rebind", "calibration"])
+def test_an_obsolete_solve_cannot_supply_learning_fuel(change):
+    core, estimator, solver = make_core()
+    core.update(98.0)
+    assert core.fuel_plan is not None
+    if change == "failure":
+        solver.results.append(solve_result(5, float("nan")))
+        core.update(99.0)
+    elif change == "target":
+        core.set_target(112.0)
+    elif change == "clear":
+        core.clear_estimate()
+    elif change == "transfer":
+        core.adopt_operating_state(core.capture_operating_state())
+    elif change == "rebind":
+        core.bind_resources(estimator, solver, lambda: None)
+    else:
+        core._advance_calibration = lambda *_: CalibrationDecision(True, 0.05, None, CalibrationProgress())
+        core.update(99.0)
+    assert core.fuel_plan is None
+
+
 def test_config_helpers_cover_absent_invalid_nonfinite_and_warning_branches(caplog):
     supplied: dict[str, JsonValue] = {
         "control_period": 2.0,

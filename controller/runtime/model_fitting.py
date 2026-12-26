@@ -1238,9 +1238,19 @@ def fit_segmented_grey(job: GreyFitJob) -> GreyFitSuccess | GreyFitError:
         )
     )
 
+    from controller.mpc_config import learned_residual_weight
+
+    fitted = dict(zip(FITTED_PARAMETERS, parameters, strict=True))
     candidate = replace(
         job.config,
-        **dict(zip(FITTED_PARAMETERS, parameters, strict=True)),
+        **fitted,
+        residual_weight=learned_residual_weight(
+            capacity=fitted["C_c"],
+            heat_gain=fitted["K_Q"],
+            delay_s=fitted["theta"],
+            horizon_steps=job.config.horizon_steps,
+            temperature_weight=job.config.temperature_weight,
+        ),
     )
     try:
         comparison = compare_segmented_grey(
@@ -2130,7 +2140,6 @@ class GreyLearningOrchestrator:
         self._candidate_lock = threading.RLock()
         self._prepared: CandidatePreparation | None = None
         self._evaluator: Any | None = None
-        self._evaluation_cursor = 0
         self._consecutive_wins = 0
         self._evaluation_epoch = 0
         self._last_evaluation: Any | None = None
@@ -2162,11 +2171,7 @@ class GreyLearningOrchestrator:
 
     @property
     def completed_horizon_seconds(self) -> tuple[int, ...]:
-        if self._evaluator is None:
-            return ()
-        completed = self._evaluator.completed_origins[self._evaluation_cursor :]
-        present = {origin.horizon_seconds for origin in completed}
-        return tuple(horizon for horizon in self.evaluation_config.required_horizon_seconds if horizon in present)
+        return () if self._evaluator is None else self._evaluator.fresh_horizon_seconds
 
     @property
     def pending_origins(self) -> tuple[Any, ...]:
@@ -2217,7 +2222,6 @@ class GreyLearningOrchestrator:
 
     def _reset_prepared_evaluation(self) -> None:
         self._evaluator = None
-        self._evaluation_cursor = 0
         self._consecutive_wins = 0
         self._evaluation_epoch = 0
         self._last_evaluation = None
@@ -2283,13 +2287,7 @@ class GreyLearningOrchestrator:
         self.identity = identity
         self.config = replacement_config
         self.incumbent_pair = replacement_pair
-        self._evaluator = None
-        self._evaluation_cursor = 0
-        self._consecutive_wins = 0
-        self._evaluation_epoch = 0
-        self._last_evaluation = None
-        self._handoff = None
-        self._resumed_from_previous_cook = False
+        self._reset_prepared_evaluation()
 
     def rebind_process(
         self,
@@ -2303,7 +2301,20 @@ class GreyLearningOrchestrator:
     ) -> None:
         """Rebind a new cook while retaining a compatible prepared candidate."""
 
-        cook_changed = identity.cook_id != self.identity.cook_id
+        # The runtime can wrap the same active components in a new pair on
+        # each bind. A rebuilt observer, unlike a new wrapper, starts a stream.
+        previous = self.incumbent_pair
+        same_components = incumbent_pair is previous or (
+            isinstance(previous, CandidatePair)
+            and isinstance(incumbent_pair, CandidatePair)
+            and incumbent_pair.estimator is previous.estimator
+            and incumbent_pair.controller is previous.controller
+        )
+        stream_changed = (
+            not same_components
+            or identity.cook_id != self.identity.cook_id
+            or identity.session_id != self.identity.session_id
+        )
         compatible = (
             identity.configuration_digest == self.identity.configuration_digest
             and identity.incumbent_digest == self.identity.incumbent_digest
@@ -2325,7 +2336,7 @@ class GreyLearningOrchestrator:
             self.controller_factory = controller_factory
         if timing_probe is not None:
             self.timing_probe = timing_probe
-        if compatible and cook_changed and self._prepared is not None and self._prepared.accepted:
+        if compatible and stream_changed and self._prepared is not None and self._prepared.accepted:
             from controller.model_learning.evaluation import CausalForecastEvaluator
 
             # Only complete wins belong to the challenger. Pending targets and
@@ -2334,7 +2345,7 @@ class GreyLearningOrchestrator:
                 role_generation=identity.role_generation,
                 candidate_generation=identity.candidate_generation,
             )
-            self._evaluation_cursor = 0
+            self._last_evaluation = None
             self._resumed_from_previous_cook = True
 
     def observe_completed_frame(
@@ -2429,6 +2440,7 @@ class GreyLearningOrchestrator:
         )
         with self._candidate_lock:
             self._release_candidate_locked()
+            self._reset_prepared_evaluation()
             self._prepared = prepared
             if prepared.accepted:
                 from controller.model_learning.evaluation import CausalForecastEvaluator
@@ -2437,10 +2449,6 @@ class GreyLearningOrchestrator:
                     role_generation=request.parent_incumbent_generation,
                     candidate_generation=request.candidate_generation,
                 )
-                self._evaluation_cursor = 0
-                self._evaluation_epoch = 0
-                self._consecutive_wins = 0
-                self._resumed_from_previous_cook = False
         return GreyLearningDelivery(message, (), prepared)
 
     def restore_persisted_challenger(
@@ -2473,7 +2481,6 @@ class GreyLearningOrchestrator:
             role_generation=request.parent_incumbent_generation,
             candidate_generation=request.candidate_generation,
         )
-        self._evaluation_cursor = 0
         self._evaluation_epoch = evaluation_epoch
         self._consecutive_wins = consecutive_wins
         self._last_evaluation = None
@@ -2490,13 +2497,7 @@ class GreyLearningOrchestrator:
         if self._prepared is not preparation or self._ownership_transferred:
             return False
         self._release_prepared()
-        self._evaluator = None
-        self._evaluation_cursor = 0
-        self._evaluation_epoch = 0
-        self._consecutive_wins = 0
-        self._last_evaluation = None
-        self._handoff = None
-        self._resumed_from_previous_cook = False
+        self._reset_prepared_evaluation()
         return True
 
     def register_causal_forecasts(
@@ -2530,21 +2531,25 @@ class GreyLearningOrchestrator:
     def evaluate_ready_off_path(self) -> Any | None:
         from controller.model_learning.evaluation import evaluate_forecasts
 
-        if self._evaluator is None or self._prepared is None:
+        if self._evaluator is None or self._prepared is None or self._ownership_transferred:
             return None
-        rows = self._evaluator.completed_origins[self._evaluation_cursor :]
-        horizons = {row.horizon_seconds for row in rows}
-        if not set(self.evaluation_config.required_horizon_seconds) <= horizons:
+        rows = self._evaluator.take_ready_window()
+        if not rows:
             return None
         request = self._prepared.candidate.request
         decision = evaluate_forecasts(
-            tuple(rows),
+            rows,
             role_generation=request.parent_incumbent_generation,
             candidate_generation=request.candidate_generation,
             prior_consecutive_wins=self._consecutive_wins,
             config=self.evaluation_config,
+            decision_context=(
+                self.identity.session_id,
+                self.identity.cook_id,
+                request.request_id,
+                self._evaluation_epoch,
+            ),
         )
-        self._evaluation_cursor = len(self._evaluator.completed_origins)
         self._consecutive_wins = decision.consecutive_wins
         self._last_evaluation = decision
         return decision
@@ -2580,19 +2585,11 @@ class GreyLearningOrchestrator:
         return self._handoff
 
     def retire_evaluated_candidate(self, decision: Any) -> bool:
-        """Release one terminally rejected candidate so a later fit may proceed."""
-        if (
-            decision is not self._last_evaluation
-            or bool(getattr(decision, "accepted", False))
-            or not tuple(getattr(decision, "blockers", ()))
-        ):
+        """Release the exact candidate after the store has retired its authority."""
+        if decision is None or decision is not self._last_evaluation or self._ownership_transferred:
             return False
         self._release_prepared()
-        self._evaluator = None
-        self._evaluation_cursor = 0
-        self._consecutive_wins = 0
-        self._last_evaluation = None
-        self._handoff = None
+        self._reset_prepared_evaluation()
         return True
 
     def close(self) -> None:
