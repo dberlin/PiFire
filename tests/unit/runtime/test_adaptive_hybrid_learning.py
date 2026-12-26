@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 import controller.runtime.runner as runner_module
-from common.control_trace import ModelObservationPayload, SessionPayload
+from common.control_trace import FramedPulseFramePayload, ModelObservationPayload, SessionPayload
 from common.controller_model_state import ControllerModelStore
 from common.learning_trajectory import TrajectoryBreakReason
 from common.model_evidence import FitLifecycleEvidence
@@ -348,6 +348,24 @@ def test_hybrid_partition_tracks_primary_sensor_hardware_but_not_live_reader_sta
     assert mode._trajectory_mode_event(1, 1).fit_partition_digest == initial
     reader["config"]["address"] = "another-sensor"
     assert mode._trajectory_mode_event(2, 2).fit_partition_digest != initial
+
+
+@pytest.mark.parametrize("hardware", [True, False])
+def test_only_independent_readback_closes_delivery_between_polls(ds, hold_cycle, monkeypatch, hardware):
+    mode = _start(hold_cycle, monkeypatch, "irregular-polls")
+    if hardware:
+        mode.grill.get_output_readback = mode.grill.get_output_status
+    try:
+        mode.control["primary_setpoint"] = 425
+        for elapsed in (0.0, 0.1, 8.0, 8.35, 20.0):
+            mode.ctx.clock.advance(100.0 + elapsed - mode.ctx.clock.monotonic())
+            _tick(mode, 85.0)
+        session = mode._control_trace.identity.session_id
+    finally:
+        _finish(mode, 85.0)
+    frames = [r.payload for r in read_control_trace_session(session) if isinstance(r.payload, FramedPulseFramePayload)]
+    # Status alone observes [0.1, 8.35); independent relay edges [0, 8).
+    assert frames[0].delivered_on_seconds == pytest.approx(8.0 if hardware else 8.25)
 
 
 def test_hybrid_does_not_reuse_a_manual_command_when_the_override_expires(ds, hold_cycle, monkeypatch):

@@ -2474,7 +2474,11 @@ class HoldMode(ControlMode):
             return
         transition = result.decision.transition
         if not framed_pulse.lid_will_open and transition is not None:
-            journal = getattr(self.grill, "journal", None)
+            # A status-only driver may echo the write immediately. Preserve
+            # poll-based feedback unless a distinct hardware readback witnessed
+            # the edge; never advance the scheduler on a command echo.
+            readback = getattr(self.grill, "get_output_readback", None)
+            journal = getattr(self.grill, "journal", None) if callable(readback) else None
             previous = journal.latest_edge if isinstance(journal, ActuationDeliveryJournal) else None
             if transition.command_on:
                 self.grill.auger_on()
