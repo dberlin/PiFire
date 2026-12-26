@@ -234,11 +234,11 @@ pifire_build_web_ui() {
 	# pipeline's status is TEE's, so a failed install or build reports success
 	# and the only thing that notices is the artifact check below.
 	#
-	# --frozen-lockfile: bun.lock is committed, and a build that silently
-	# resolved different versions than were tested is not the tested build.
+	# Keep the install step in the web source tree so older updaters also
+	# notice changes to it when deciding whether a rebuild is needed.
 	if ! (
 		set -o pipefail
-		cd "$web" && "$PIFIRE_BUN" install --frozen-lockfile 2>&1 | tee -a "$LOG"
+		cd "$repo" && bash web-react/scripts/install-dependencies.sh "$PIFIRE_BUN" 2>&1 | tee -a "$LOG"
 	); then
 		log " !! Web UI dependency install failed."
 		return 1

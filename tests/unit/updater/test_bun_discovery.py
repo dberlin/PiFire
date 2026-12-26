@@ -24,6 +24,7 @@ real downloads are opt-in via PIFIRE_TEST_BUN_DOWNLOAD=1.
 
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -73,8 +74,16 @@ def fake_bun(path, version=BUN_VERSION):
 @pytest.fixture
 def repo(tmp_path):
     """A checkout, with the web-react directory the toolchain lives under."""
-    (tmp_path / "web-react").mkdir()
+    scripts = tmp_path / "web-react" / "scripts"
+    scripts.mkdir(parents=True)
+    shutil.copyfile(
+        PACKAGE_JSON.parent / "web-react/scripts/install-dependencies.sh", scripts / "install-dependencies.sh"
+    )
     (tmp_path / "package.json").write_bytes(PACKAGE_JSON.read_bytes())
+    (tmp_path / "bun.lock").touch()
+    core = tmp_path / "packages" / "pifire-core"
+    core.mkdir(parents=True)
+    (core / "package.json").write_text("{}")
     return tmp_path
 
 
@@ -241,6 +250,56 @@ def _download_env(repo, installer):
     return {"PATH": f"{tools}:{SERVICE_PATH}"}
 
 
+@pytest.mark.parametrize("install_fails", [False, True])
+def test_rebuild_replaces_legacy_workspace_packages_without_touching_served_ui_or_cache(repo, install_fails):
+    web = repo / "web-react"
+    (web / "package.json").write_text("{}")
+    (web / "dist").mkdir()
+    entry = web / "dist" / "index.html"
+    entry.write_text("previous")
+    for workspace in (web, repo / "packages/pifire-core"):
+        stale = workspace / "node_modules/typescript"
+        stale.mkdir(parents=True)
+        (stale / "version").write_text("5.9.3")
+    cache = repo / "node_modules/.bun/typescript"
+    cache.mkdir(parents=True)
+    (cache / "version").write_text("7.1.2")
+    bun = web / ".bun-toolchain/bin/bun"
+    bun.parent.mkdir(parents=True)
+    # Like Bun's isolated linker, leave any pre-existing package directories in place.
+    bun.write_text(
+        f"""#!/bin/sh
+set -eu
+case "$*" in
+    --version) echo {BUN_VERSION} ;;
+    "install --frozen-lockfile --linker isolated")
+        test -f bun.lock
+        for workspace in web-react packages/pifire-core; do
+            mkdir -p "$workspace/node_modules"
+            path="$workspace/node_modules/typescript"
+            test -d "$path" || ln -s "$PWD/node_modules/.bun/typescript" "$path"
+        done
+        test "$FAIL_INSTALL" = 0 ;;
+    "run build")
+        test "$(cat node_modules/typescript/version)" = 7.1.2
+        test "$(cat ../packages/pifire-core/node_modules/typescript/version)" = 7.1.2
+        echo rebuilt >dist/index.html ;;
+    *) exit 1 ;;
+esac
+"""
+    )
+    bun.chmod(0o755)
+    result = run_lib(f'set -u; pifire_build_web_ui "{repo}"', {"FAIL_INSTALL": str(int(install_fails))})
+    assert (cache / "version").read_text() == "7.1.2"
+    if install_fails:
+        assert result.returncode != 0
+        assert "dependency install failed" in result.stdout
+        assert entry.read_text() == "previous"
+    else:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert entry.read_text().strip() == "rebuilt"
+
+
 def test_build_upgrades_cached_bun_to_checkout_pin_without_changing_operator_bun(repo):
     (repo / "package.json").write_text('{"packageManager": "bun@1.2.3"}')
     web = repo / "web-react"
@@ -257,7 +316,7 @@ cat > "$BUN_INSTALL/bin/bun" <<'BUN'
 #!/bin/sh
 case "$*" in
     --version) echo 1.2.3 ;;
-    "install --frozen-lockfile") touch installed ;;
+    "install --frozen-lockfile --linker isolated") touch web-react/installed ;;
     "run build") test "$(bun --version)" = 1.2.3 && test -f installed && mkdir dist && touch dist/index.html ;;
     *) exit 1 ;;
 esac
