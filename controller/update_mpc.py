@@ -346,6 +346,7 @@ def trace_fit_job(t, temp, Q, *, T_amb, init, sigma, n_delay, initial_load=None,
         corpus=corpus,
         segments=(segment,),
         config=config,
+        base_move_weight=config.move_weight,
     )
 
 

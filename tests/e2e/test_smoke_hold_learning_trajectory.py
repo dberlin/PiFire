@@ -657,7 +657,9 @@ def _fit(repository: LearningTrajectoryRepository, segment) -> GreyFitSuccess:
         theta=float(truth["theta"]) * 1.10,
         sigma=float(truth["sigma"]),
     )
-    result = fit_segmented_grey(segmented_corpus_fit_job(snapshot, request, initial))
+    result = fit_segmented_grey(
+        segmented_corpus_fit_job(snapshot, request, initial, base_move_weight=initial.move_weight)
+    )
     assert isinstance(result, GreyFitSuccess)
     return result
 

@@ -384,7 +384,7 @@ def test_two_cooks_produce_one_exact_manifest_fit_and_replay_through_cookfile_an
         snapshot.identity,
         _digest("cumulative-fit-controller-configuration"),
     )
-    job = segmented_corpus_fit_job(snapshot, request, _TRUTH)
+    job = segmented_corpus_fit_job(snapshot, request, _TRUTH, base_move_weight=_TRUTH.move_weight)
     fitted = fit_segmented_grey(job)
     assert isinstance(fitted, GreyFitSuccess)
     assert fitted.optimizer_residual_count == 280
@@ -423,7 +423,9 @@ def test_two_cooks_produce_one_exact_manifest_fit_and_replay_through_cookfile_an
     )
 
     replayed = repository.replay_fit(request.request_id)
-    replay_result = fit_segmented_grey(segmented_corpus_fit_job(replayed, request, _TRUTH))
+    replay_result = fit_segmented_grey(
+        segmented_corpus_fit_job(replayed, request, _TRUTH, base_move_weight=_TRUTH.move_weight)
+    )
     assert isinstance(replay_result, GreyFitSuccess)
     assert replayed.identity == snapshot.identity
     assert replay_result.result_digest == fitted.result_digest
@@ -1330,7 +1332,9 @@ def test_three_short_cooks_prepare_shadow_then_two_complete_rounds_durably_activ
         assert fit.rejection_reasons == ()
         assert fit.sample_count * FIT_CADENCE_S >= 600.0
         assert fit.request.fit_corpus == snapshot.identity
-        fit_job = segmented_corpus_fit_job(snapshot, fit.request, incumbent_config)
+        fit_job = segmented_corpus_fit_job(
+            snapshot, fit.request, incumbent_config, base_move_weight=DEFAULT_MPC_CONFIG["R_dQ"]
+        )
         actual_masks = tuple(tuple(bool(value) for value in mask) for mask in fit.effective_masks)
         expected_masks = _expected_common_masks(
             fit_job,
@@ -1374,7 +1378,9 @@ def test_three_short_cooks_prepare_shadow_then_two_complete_rounds_durably_activ
         )
         replayed = repository.replay_fit(fit.request.request_id)
         replayed_fit = fit_segmented_grey(
-            segmented_corpus_fit_job(replayed, fit.request, incumbent_config),
+            segmented_corpus_fit_job(
+                replayed, fit.request, incumbent_config, base_move_weight=DEFAULT_MPC_CONFIG["R_dQ"]
+            ),
         )
         assert isinstance(replayed_fit, GreyFitSuccess)
         assert replayed.identity == snapshot.identity

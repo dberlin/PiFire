@@ -176,7 +176,7 @@ def _persistent_fit_job(tmp_path, *, origin, config):
         parent_incumbent_generation=identity.role_generation,
         candidate_generation=identity.candidate_generation,
     )
-    return identity, segmented_corpus_fit_job(snapshot, request, config)
+    return identity, segmented_corpus_fit_job(snapshot, request, config, base_move_weight=config.move_weight)
 
 
 class _Estimator:

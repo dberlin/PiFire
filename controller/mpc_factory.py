@@ -205,6 +205,11 @@ class MpcPairFactory:
         self._solver_factory = solver_factory
         self._monotonic = monotonic
 
+    @property
+    def configured_move_weight(self) -> float:
+        """Operator preference, independent of the active fit's effective move weight."""
+        return self._base_configuration["R_dQ"]
+
     def configured(
         self,
         settings: Mapping[str, JsonValue] | None,
@@ -515,7 +520,9 @@ class MpcPairFactory:
                 "n_horizon": native.horizon_steps,
                 "n_delay": native.delay_states,
                 "Q_w": native.temperature_weight,
-                "R_dQ": native.move_weight,
+                # The descriptor owns the effective weight. Never feed a
+                # previous fit's adjustment back into the configured R_dQ.
+                "R_dQ": base_configuration.get("R_dQ", native.move_weight),
                 "estimator": estimator_kind,
                 "control_period": control_period,
                 "est_q_temp": est_q_temp,

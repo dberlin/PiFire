@@ -251,6 +251,7 @@ class GreyFitJob:
     corpus: Any
     segments: tuple[GreyFitSegmentArrays, ...]
     config: Any
+    base_move_weight: float
 
     def __post_init__(self) -> None:
         from common.learning_trajectory import FitCorpusIdentity
@@ -270,6 +271,8 @@ class GreyFitJob:
             raise ValueError("segments must contain GreyFitSegmentArrays values")
         if not isinstance(self.config, GreyBoxMPCConfig):
             raise TypeError("config must be a GreyBoxMPCConfig")
+        if _finite(self.base_move_weight, "base_move_weight") < 0:
+            raise ValueError("base_move_weight must be non-negative")
         if len(self.corpus.slices) != len(segments):
             raise ValueError("fit corpus slices must match segments")
 
@@ -1264,7 +1267,7 @@ def fit_segmented_grey(job: GreyFitJob) -> GreyFitSuccess | GreyFitError:
         )
     )
 
-    from controller.mpc_config import learned_residual_weight
+    from controller.mpc_config import learned_fuel_weights
 
     fitted = dict(zip(FITTED_PARAMETERS, parameters, strict=True))
     candidate = replace(job.config, **fitted)
@@ -1284,17 +1287,16 @@ def fit_segmented_grey(job: GreyFitJob) -> GreyFitSuccess | GreyFitError:
             ),
         )
     candidate_metrics = comparison.metrics
-    candidate = replace(
-        candidate,
-        residual_weight=learned_residual_weight(
-            capacity=candidate.C_c,
-            heat_gain=candidate.K_Q,
-            delay_s=candidate.theta,
-            horizon_steps=candidate.horizon_steps,
-            temperature_weight=candidate.temperature_weight,
-            forecast_mse_c2=candidate_metrics.forecast_mse_c2,
-        ),
+    residual_weight, move_weight = learned_fuel_weights(
+        capacity=candidate.C_c,
+        heat_gain=candidate.K_Q,
+        delay_s=candidate.theta,
+        horizon_steps=candidate.horizon_steps,
+        temperature_weight=candidate.temperature_weight,
+        base_move_weight=job.base_move_weight,
+        forecast_mse_c2=candidate_metrics.forecast_mse_c2,
     )
+    candidate = replace(candidate, residual_weight=residual_weight, move_weight=move_weight)
     incumbent_metrics = comparison.incumbent_metrics
     common_masks = comparison.effective_masks
     warmup_excluded_segment_ids = comparison.warmup_excluded_segment_ids
@@ -2050,6 +2052,8 @@ def segmented_corpus_fit_job(
     snapshot: Any,
     request: Any,
     config: Any,
+    *,
+    base_move_weight: float,
 ) -> GreyFitJob:
     """Materialize one immutable persistent-corpus snapshot for the fit worker."""
     from common.persistence.learning_trajectory import FitCorpusSnapshot
@@ -2105,6 +2109,7 @@ def segmented_corpus_fit_job(
         corpus=snapshot.identity,
         segments=tuple(arrays),
         config=config,
+        base_move_weight=base_move_weight,
     )
 
 

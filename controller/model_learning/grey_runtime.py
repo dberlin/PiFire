@@ -102,7 +102,7 @@ from controller.mpc_config import (
     DEFAULT_MPC_CONFIG,
     JsonValue,
     MpcConfig,
-    learned_residual_weight,
+    learned_fuel_weights,
     warn_about_model,
 )
 from controller.mpc_core import MpcCore, MpcEstimator
@@ -567,11 +567,23 @@ class GreyLearningRuntime:
         if isinstance(self._lifecycle, PassiveFitAuthority):
             # restore_model checks the *configured* identity before restoring the
             # incumbent. The incumbent itself is independently digest/generation bound.
-            config = dict(self._lifecycle.configured)
-            config.update(asdict(MpcCore.native_configuration(config)))
+            settings = self._lifecycle.configured
+            native = MpcCore.native_configuration(settings)
         else:
-            config = dict(self._configuration() if configuration is None else configuration)
-            config.update(asdict(components.controller.config))
+            settings = self._configuration() if configuration is None else configuration
+            native = components.controller.config
+        return LiveLearningIdentity(
+            session_id=self._learning_session_id,
+            cook_id=self._learning_cook_id,
+            configuration_digest=self._configuration_digest(settings, native),
+            incumbent_digest=grey_config_digest(components.controller.config),
+            role_generation=role_generation,
+            candidate_generation=role_generation + 1,
+        )
+
+    def _configuration_digest(self, settings: Mapping[str, JsonValue], native: GreyBoxMPCConfig) -> str:
+        config = dict(settings)
+        config.update(asdict(native))
         document = {
             "config": config,
             "cycle_data": self._cycle_data,
@@ -583,14 +595,7 @@ class GreyLearningRuntime:
             separators=(",", ":"),
             allow_nan=False,
         ).encode("utf-8")
-        return LiveLearningIdentity(
-            session_id=self._learning_session_id,
-            cook_id=self._learning_cook_id,
-            configuration_digest=hashlib.sha256(encoded).hexdigest(),
-            incumbent_digest=grey_config_digest(components.controller.config),
-            role_generation=role_generation,
-            candidate_generation=role_generation + 1,
-        )
+        return hashlib.sha256(encoded).hexdigest()
 
     def learning_identity(self) -> LiveLearningIdentity:
         return self._learning_identity_for(
@@ -1416,6 +1421,7 @@ class GreyLearningRuntime:
                 snapshot,
                 request,
                 learning.config,
+                base_move_weight=self._pair_factory.configured_move_weight,
             )
         except Exception as error:
             self._fail_corpus_learning("corpus-snapshot-failed", error)
@@ -3390,25 +3396,28 @@ class GreyLearningRuntime:
                 fit_snapshot,
                 request,
                 incumbent_pair.controller.config,
+                base_move_weight=self._pair_factory.configured_move_weight,
             )
         )
         match replayed:
             case GreyFitError():
                 raise ValueError(f"durable challenger fit replay failed ({replayed.code.value}: {replayed.detail})")
-        # Historical fits either inherited the incumbent's objective or
-        # priced timing from physics alone. Recompute both, never trust a
-        # stored weight in place of replaying the exact candidate digest.
+        # Earlier fits inherited the incumbent's move weight. Reconstruct
+        # their discount-only, physics-only and inherited objectives, still
+        # requiring the complete descriptor and original evidence to match.
         config = replayed.config
         if grey_config_digest(config) != state.candidate.model_digest:
-            original_weight = learned_residual_weight(
+            incumbent = incumbent_pair.controller.config
+            original_weight, _ = learned_fuel_weights(
                 capacity=config.C_c,
                 heat_gain=config.K_Q,
                 delay_s=config.theta,
                 horizon_steps=config.horizon_steps,
                 temperature_weight=config.temperature_weight,
+                base_move_weight=incumbent.move_weight,
             )
-            for weight in (original_weight, incumbent_pair.controller.config.residual_weight):
-                historical = replace(config, residual_weight=weight)
+            for weight in (config.residual_weight, original_weight, incumbent.residual_weight):
+                historical = replace(config, residual_weight=weight, move_weight=incumbent.move_weight)
                 if grey_config_digest(historical) == state.candidate.model_digest:
                     replayed = replace(replayed, config=historical)
                     break
@@ -3760,6 +3769,33 @@ class GreyLearningRuntime:
             # An unreadable assessment cannot establish a replacement.
             return False
 
+    def _discount_only_recovery_digest(
+        self, authority: Mapping[str, object] | None, incumbent: GreyControlPairDescriptor, *, configured: bool
+    ) -> str | None:
+        """Recognize only a referenced challenger built before timing cost redistribution."""
+        if authority is None:
+            return None
+        active = self._active_pair()
+        settings = active.core.config
+        native = active.solver.config
+        base = self._pair_factory.configured_move_weight
+        if not settings.get("fit_forecast_mse_c2") or native.move_weight == base:
+            return None
+        previous = replace(native, move_weight=base)
+        if configured:
+            configured_pair = self._pair_factory.configured(settings, candidate_generation=0, role_generation=0)
+            if incumbent != self._pair_factory.descriptor(replace(configured_pair, settings=previous)):
+                return None
+        durable = read_model_challenger()
+        if (
+            durable is None
+            or durable.incumbent != incumbent
+            or not self._checkpoint_references_challenger(authority, durable)
+        ):
+            return None
+        digest = self._configuration_digest(settings, previous)
+        return digest if durable.controller_configuration_digest == digest else None
+
     def restore_model(self, snapshot):
         version = snapshot.get("version") if isinstance(snapshot, dict) else None
         self._adopt_persisted_revision(snapshot)
@@ -3819,7 +3855,13 @@ class GreyLearningRuntime:
                 or active_identity["active_generation"] != restored_descriptor.role_generation
             ):
                 raise ValueError("restored active identity does not match its pair descriptor")
-            if is_unlearned_mpc_incumbent(owned) and restored_descriptor != self._active_pair().descriptor:
+            configured = is_unlearned_mpc_incumbent(owned)
+            historical_digest = self._discount_only_recovery_digest(
+                owned["challenger_authority"], restored_descriptor, configured=configured
+            )
+            if historical_digest is not None:
+                recovery_configuration_digest = historical_digest
+            elif configured and restored_descriptor != self._active_pair().descriptor:
                 authority = owned["challenger_authority"]
                 if authority is not None:
                     durable = read_model_challenger()

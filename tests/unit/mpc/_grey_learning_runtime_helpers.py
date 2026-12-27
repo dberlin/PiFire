@@ -1029,6 +1029,7 @@ def _seed_replayable_unchanged_challenger(
             fit_snapshot,
             request,
             harness.activation.active_pair.solver.config,
+            base_move_weight=harness.factory.configured_move_weight,
         )
     )
     assert isinstance(replayed, GreyFitSuccess)

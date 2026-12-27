@@ -131,6 +131,7 @@ def _job(
         corpus=corpus,
         segments=(segment,),
         config=resolved,
+        base_move_weight=resolved.move_weight,
     )
 
 

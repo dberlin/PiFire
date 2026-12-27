@@ -885,6 +885,7 @@ def test_rolling_losses_retain_real_candidate_until_two_fresh_wins_qualify_it(mo
             corpus=corpus,
             segments=(segment,),
             config=solver.config,
+            base_move_weight=solver.config.move_weight,
         )
 
     first_job = fit_job("first-corpus-fit", 1)

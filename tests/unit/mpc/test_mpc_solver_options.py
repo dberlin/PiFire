@@ -94,6 +94,25 @@ def test_equilibrium_still_tracks_the_target_without_a_temperature_cost(move_wei
     assert native.residual_weight == pytest.approx((390.0 / 410.0) ** 2 * 25.0**2 / 12.0)
 
 
+@pytest.mark.parametrize("tracking", [0.0, 2.5])
+@pytest.mark.parametrize("delay", [180.0, 270.0])
+def test_forecast_uncertainty_moves_only_timing_cost_to_feed_changes(tracking, delay):
+    settings = _config(C_c=2000.0, K_Q=400.0, theta=delay, n_horizon=24, Q_w=tracking, R_dQ=0.7)
+    nominal = mpc_core_module.MpcCore.native_configuration(normalize_config(settings))
+    settings["fit_forecast_mse_c2"] = (5 / 1.8) ** 2
+    learned = mpc_core_module.MpcCore.native_configuration(normalize_config(settings))
+    half_timing = (tracking or 1.0) * (400 / 2000) ** 2 * 25**2 / 24
+    assert learned.move_weight == pytest.approx(0.7 + half_timing)
+    assert learned.residual_weight == pytest.approx(nominal.residual_weight - half_timing)
+    assert learned.temperature_weight == learned.terminal_weight == tracking
+
+
+def test_positive_transfer_cannot_mask_negative_configured_move_weight():
+    settings = _config(C_c=2000.0, K_Q=400.0, theta=180.0, R_dQ=-0.1, fit_forecast_mse_c2=(5 / 1.8) ** 2)
+    with pytest.raises(ValueError, match="move_weight"):
+        mpc_core_module.MpcCore.native_configuration(normalize_config(settings))
+
+
 def test_neutral_calibration_metadata_keeps_older_learning_identity():
     assert normalize_config(_config(fit_forecast_mse_c2=0.0)) == normalize_config(_config())
 

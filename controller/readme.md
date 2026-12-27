@@ -164,10 +164,12 @@ replaces it or its evidence becomes invalid. It still takes two consecutive
 winning rounds to qualify.
 
 A fitted model that misses the pit temperature over 100 seconds puts less
-weight on its estimated steady fuel rate. The fit uses recorded fuel delivery
-and warmed readings from the same uninterrupted segment. It keeps the
-compensation for pellet delay beyond the prediction window. Without enough
-history, MPC uses the thermal parameters alone. The calibration tool includes
+weight on its estimated steady fuel rate. MPC puts that difference toward
+smoothing feed changes, starting from the configured Move Suppression on
+each fit. The fit uses recorded fuel delivery and warmed readings from the
+same uninterrupted segment. It keeps the compensation for pellet delay
+beyond the prediction window. Without enough history, MPC uses the thermal
+parameters alone. The calibration tool includes
 the measured error in its settings output so an imported fit uses the same
 weight as an online fit.
 

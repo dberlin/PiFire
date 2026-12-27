@@ -29,7 +29,7 @@ from controller.mpc_config import (
     MODEL_PARAMETER_KEYS,
     JsonValue,
     ModelMetadata,
-    learned_residual_weight,
+    learned_fuel_weights,
     model_is_identified,
     normalize_config,
     to_celsius,
@@ -363,14 +363,16 @@ class MpcCore:
         gain = _float_setting(config, "K_Q")
         horizon = _int_setting(config, "n_horizon")
         tracking = _float_setting(config, "Q_w")
-        weight = 0.0
+        residual_weight = 0.0
+        move_weight = _float_setting(config, "R_dQ")
         if identified:
-            weight = learned_residual_weight(
+            residual_weight, move_weight = learned_fuel_weights(
                 capacity=capacity,
                 heat_gain=gain,
                 delay_s=delay,
                 horizon_steps=horizon,
                 temperature_weight=tracking,
+                base_move_weight=move_weight,
                 forecast_mse_c2=(
                     _float_setting(config, "fit_forecast_mse_c2")
                     if config.get("fit_forecast_mse_c2") is not None
@@ -390,8 +392,8 @@ class MpcCore:
             timestep_s=25.0,
             temperature_weight=tracking,
             terminal_weight=tracking,
-            move_weight=_float_setting(config, "R_dQ"),
-            residual_weight=weight,
+            move_weight=move_weight,
+            residual_weight=residual_weight,
             max_iterations=10,
         )
 

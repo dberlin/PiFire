@@ -189,7 +189,12 @@ def test_restart_accepts_only_the_exact_committed_passive_replacement(ds, tmp_pa
         request = replace(incoming.candidate.request, request_id="b" * 64)
         source.runtime._record_corpus_fit_request(repository, snapshot, request)
         fitted = fit_segmented_grey(
-            segmented_corpus_fit_job(snapshot, request, source.activation.active_pair.solver.config)
+            segmented_corpus_fit_job(
+                snapshot,
+                request,
+                source.activation.active_pair.solver.config,
+                base_move_weight=source.factory.configured_move_weight,
+            )
         )
         assert isinstance(fitted, GreyFitSuccess)
         incoming = replace(incoming, candidate=fitted)

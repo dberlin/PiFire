@@ -370,6 +370,18 @@ def test_generated_descriptor_digest_mismatch_closes_complete_candidate_in_order
     assert events == ["solver", "estimator"]
 
 
+def test_restored_solver_retains_effective_move_cost_without_overwriting_user_preference():
+    pair_factory, _, _, _ = factory([], base_overrides={"R_dQ": 0.7})
+    native = GreyBoxMPCConfig(C_c=1500.0, K_Q=420.0, theta=260.0, residual_weight=280.0, move_weight=2.5)
+    config = pair_factory.native(native, estimator_kind="ekf", candidate_generation=1, role_generation=1)
+    restored = pair_factory.restore(pair_factory.descriptor(config))
+    try:
+        assert restored.solver.config == native
+        assert restored.core.config["R_dQ"] == pair_factory.configured_move_weight == 0.7
+    finally:
+        restored.close()
+
+
 @pytest.mark.parametrize("weight", [0.0, 1000.0, 12.5])
 def test_native_restore_keeps_the_original_penalty_even_when_new_fits_would_differ(weight):
     pair_factory, _, _, _ = factory([])

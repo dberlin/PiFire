@@ -205,16 +205,17 @@ def sanitized_copy(mapping: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
     return {key: finite_float(value) if isinstance(value, float) else value for key, value in mapping.items()}
 
 
-def learned_residual_weight(
+def learned_fuel_weights(
     *,
     capacity: float,
     heat_gain: float,
     delay_s: float,
     horizon_steps: int,
     temperature_weight: float,
+    base_move_weight: float,
     forecast_mse_c2: float | None = None,
-) -> float:
-    """Price a fuel deviation in equivalent squared degrees for this fit.
+) -> tuple[float, float]:
+    """Return equilibrium and feed-change weights for one fitted model.
 
     Use the same three-delay response span as trajectory replay. When the
     horizon cannot see that response, give equilibrium more weight. Even
@@ -223,6 +224,8 @@ def learned_residual_weight(
     """
     if capacity <= 0:
         raise ValueError("C_c must be positive")
+    if not math.isfinite(base_move_weight) or base_move_weight < 0:
+        raise ValueError("move_weight must be finite and non-negative")
     step = MPC_PREDICTION_STEP_S
     horizon_s = horizon_steps * step
     unresolved = max(0.0, min(delay_s, horizon_s) - horizon_s / 3.0)
@@ -230,15 +233,21 @@ def learned_residual_weight(
     # With tracking disabled, equilibrium is the only setpoint-dependent
     # objective. Keep its units at the default price per squared degree.
     price = DEFAULT_MPC_CONFIG["Q_w"] if temperature_weight == 0 else temperature_weight
+    scale = price * rate**2
     timing_variance = step**2 / 12.0
-    if forecast_mse_c2 is not None:
-        if not math.isfinite(forecast_mse_c2) or forecast_mse_c2 < 0:
-            raise ValueError("fit_forecast_mse_c2 must be finite and non-negative")
-        # One band-width RMS miss halves trust in equilibrium timing. A
-        # poor prediction doesn't buy more visibility past the horizon.
-        band_squared = (5 / 1.8) ** 2
-        timing_variance *= band_squared / (band_squared + forecast_mse_c2)
-    return price * rate**2 * (timing_variance + unresolved**2)
+    delay_variance = unresolved**2
+    nominal = scale * (timing_variance + delay_variance)
+    if forecast_mse_c2 is None or forecast_mse_c2 == 0.0:
+        return nominal, base_move_weight
+    if not math.isfinite(forecast_mse_c2) or forecast_mse_c2 < 0:
+        raise ValueError("fit_forecast_mse_c2 must be finite and non-negative")
+
+    # Uncertain timing should weaken the pull toward equilibrium without
+    # making large feed changes cheaper. Never discount uncovered delay.
+    band_squared = (5 / 1.8) ** 2
+    confidence = band_squared / (band_squared + forecast_mse_c2)
+    residual = scale * (timing_variance * confidence + delay_variance)
+    return residual, base_move_weight + (nominal - residual)
 
 
 def model_is_identified(

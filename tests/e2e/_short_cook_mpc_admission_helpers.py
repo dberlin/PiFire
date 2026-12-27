@@ -369,7 +369,9 @@ def _fit_result(
         parent_incumbent_generation=0,
         candidate_generation=1,
     )
-    return fit_segmented_grey(segmented_corpus_fit_job(snapshot, request, incumbent))
+    return fit_segmented_grey(
+        segmented_corpus_fit_job(snapshot, request, incumbent, base_move_weight=incumbent.move_weight)
+    )
 
 
 def _fit_snapshot(snapshot: FitCorpusSnapshot, family: str, label: str) -> GreyFitSuccess:
@@ -379,10 +381,11 @@ def _fit_snapshot(snapshot: FitCorpusSnapshot, family: str, label: str) -> GreyF
 
 
 def _fit_boundary(snapshot: FitCorpusSnapshot, fit: GreyFitSuccess) -> _FitBoundary:
+    initial = GreyBoxMPCConfig()
     durations = tuple(
         float(np.sum(segment.scored_duration_s[mask]))
         for segment, mask in zip(
-            segmented_corpus_fit_job(snapshot, fit.request, GreyBoxMPCConfig()).segments,
+            segmented_corpus_fit_job(snapshot, fit.request, initial, base_move_weight=initial.move_weight).segments,
             fit.effective_masks,
             strict=True,
         )
@@ -403,7 +406,8 @@ def _first_600_second_boundary(
     full_revision: int,
     family: str,
 ) -> _FitBoundary:
-    incumbent_theta = GreyBoxMPCConfig().theta
+    initial = GreyBoxMPCConfig()
+    incumbent_theta = initial.theta
     for revision in range(1, full_revision + 1):
         try:
             snapshot = repository.snapshot_fit_corpus(partition_digest, through_revision=revision)
@@ -420,7 +424,8 @@ def _first_600_second_boundary(
                 parent_incumbent_generation=0,
                 candidate_generation=1,
             ),
-            GreyBoxMPCConfig(),
+            initial,
+            base_move_weight=initial.move_weight,
         )
         incumbent_duration = sum(
             float(np.sum(segment.scored_duration_s[available_before >= 3.0 * incumbent_theta]))

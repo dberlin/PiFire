@@ -434,7 +434,10 @@ def _fit_training_corpus(corpus: _TrainingCorpus) -> GreyFitSuccess:
         parent_incumbent_generation=0,
         candidate_generation=1,
     )
-    result = fit_segmented_grey(segmented_corpus_fit_job(snapshot, request, GreyBoxMPCConfig()))
+    initial = GreyBoxMPCConfig()
+    result = fit_segmented_grey(
+        segmented_corpus_fit_job(snapshot, request, initial, base_move_weight=initial.move_weight)
+    )
     assert isinstance(result, GreyFitSuccess), result
     return result
 

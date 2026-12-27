@@ -275,9 +275,9 @@ def test_restore_model_retires_durably_corrupted_inner_mask_without_changing_act
         source.activation.close()
 
 
-@pytest.mark.parametrize("timing_variance", [0.0, 625.0 / 12])
+@pytest.mark.parametrize("pricing", ["inherited", "physics", "discount-only"])
 def test_restore_replays_historical_fuel_cost_without_repricing_the_challenger(
-    ds, tmp_path, monkeypatch, timing_variance
+    ds, tmp_path, monkeypatch, pricing
 ) -> None:
     repository, partition = _reopened_replayable_passive_corpus(tmp_path, probe_noise_c=0.25)
 
@@ -288,18 +288,24 @@ def test_restore_replays_historical_fuel_cost_without_repricing_the_challenger(
             learning_enabled=True,
         )
 
+    def historical_weights(*, heat_gain, capacity, forecast_mse_c2, base_move_weight, **_kwargs):
+        timing = 0.0 if pricing == "inherited" else 625.0 / 12
+        if pricing == "discount-only":
+            variance = (5 / 1.8) ** 2
+            timing *= variance / (variance + forecast_mse_c2)
+        return (heat_gain / capacity) ** 2 * timing, base_move_weight
+
     source = harness()
     with monkeypatch.context() as historical:
-        historical.setattr(
-            "controller.mpc_config.learned_residual_weight",
-            lambda *, heat_gain, capacity, **_kwargs: (heat_gain / capacity) ** 2 * timing_variance,
-        )
+        historical.setattr("controller.mpc_config.learned_fuel_weights", historical_weights)
         preparation, durable, fitted = _seed_replayable_unchanged_challenger(source, repository, partition)
     target = harness()
     try:
         assert fitted.metrics is not None and fitted.metrics.forecast_mse_c2 is not None
         assert fitted.metrics.forecast_mse_c2 > 0.1
-        assert fitted.config.residual_weight == (fitted.config.K_Q / fitted.config.C_c) ** 2 * timing_variance
+        assert fitted.config.move_weight == source.activation.active_pair.solver.config.move_weight
+        if pricing == "discount-only":
+            assert 0 < fitted.config.residual_weight < (fitted.config.K_Q / fitted.config.C_c) ** 2 * 625 / 12
         assert target.runtime.restore_model(source.runtime.get_model_snapshot())
         recovered = read_model_challenger()
         assert recovered is not None and recovered.phase == "evaluating"
@@ -3090,6 +3096,7 @@ def test_real_orchestrator_detaches_raw_owner_after_queued_lifecycle_abort(
         snapshot,
         request,
         harness.activation.active_pair.solver.config,
+        base_move_weight=harness.factory.configured_move_weight,
     )
     assert orchestrator.submit_corpus_fit(job) is FitSubmission.ACCEPTED
     delivery = orchestrator.poll_fit_off_path(

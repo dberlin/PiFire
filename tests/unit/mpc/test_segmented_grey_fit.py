@@ -204,6 +204,7 @@ def _job(segments: tuple[GreyFitSegmentArrays, ...], config: GreyBoxMPCConfig) -
         corpus=corpus,
         segments=segments,
         config=config,
+        base_move_weight=config.move_weight,
     )
 
 
@@ -361,11 +362,18 @@ def test_only_within_segment_warmed_forecast_errors_discount_the_timing_cost(mon
         errors = np.array([30.0] * 4 + [initial_error] * 5 + [inherited + offset] * 3)
         segments.append(replace(segment, scored_temperature_c=simulated[0] + errors))
     _pin_optimizer(monkeypatch, config)
-    result = fit_segmented_grey(_job(tuple(segments), config))
+    job = _job(tuple(segments), replace(config, move_weight=0.37))
+    result = fit_segmented_grey(job)
     assert isinstance(result, GreyFitSuccess) and result.metrics is not None
     assert result.metrics.forecast_mse_c2 == pytest.approx(2.5)
     confidence = (5 / 1.8) ** 2 / ((5 / 1.8) ** 2 + 2.5)
     assert result.config.residual_weight == pytest.approx((420 / 900) ** 2 * (25**2 + 25**2 / 12 * confidence))
+    assert result.config.move_weight == pytest.approx(0.37 + (420 / 900) ** 2 * 25**2 / 12 * (1 - confidence))
+    # The incumbent already includes its forecast correction. A new fit prices
+    # only the new evidence, not the accumulated adjustments of previous fits.
+    repeated = fit_segmented_grey(replace(job, config=result.config))
+    assert isinstance(repeated, GreyFitSuccess)
+    assert repeated.config == result.config
 
 
 def test_short_segments_cannot_contribute_a_forecast_across_cooks(monkeypatch):
@@ -386,6 +394,7 @@ def test_short_segments_cannot_contribute_a_forecast_across_cooks(monkeypatch):
     assert isinstance(result, GreyFitSuccess) and result.metrics is not None
     assert result.metrics.forecast_mse_c2 is None
     assert result.config.residual_weight == (420 / 900) ** 2 * (625 / 12)
+    assert result.config.move_weight == config.move_weight
 
 
 def test_one_shared_parameter_vector_is_optimized_across_every_segment() -> None:
@@ -430,7 +439,7 @@ def test_one_shared_parameter_vector_is_optimized_across_every_segment() -> None
             "n_delay": fitted.delay_states,
             "n_horizon": fitted.horizon_steps,
             "Q_w": fitted.temperature_weight,
-            "R_dQ": fitted.move_weight,
+            "R_dQ": incumbent.move_weight,
             "fit_forecast_mse_c2": result.metrics.forecast_mse_c2,
         }
     )
@@ -1272,6 +1281,7 @@ def test_incompatible_or_malformed_segment_fails_before_compatible_rows_are_used
             corpus=corpus,
             segments=(valid, incompatible),
             config=config,
+            base_move_weight=config.move_weight,
         )
     assert calls == []
     assert np.array_equal(valid.scored_temperature_c, _oracle_prediction(valid, config))
@@ -1420,8 +1430,15 @@ def test_warming_result_replay_reproduces_masks_exclusions_metrics_config_and_di
     assert first.metrics is not None and first.metrics.forecast_mse_c2 is not None
     variance = (5 / 1.8) ** 2
     confidence = variance / (variance + first.metrics.forecast_mse_c2)
+    residual = (420 / 900) ** 2 * (625 / 12 * confidence)
     assert (
-        replayed.config == first.config == replace(config, residual_weight=(420 / 900) ** 2 * (625 / 12 * confidence))
+        replayed.config
+        == first.config
+        == replace(
+            config,
+            residual_weight=residual,
+            move_weight=config.move_weight + ((420 / 900) ** 2 * (625 / 12) - residual),
+        )
     )
     assert all(
         np.array_equal(first_mask, replayed_mask)
@@ -1455,6 +1472,7 @@ def test_supplied_sequence_21_through_140_uses_warm_lineage_not_fabricated_zero_
         corpus=corpus,
         segments=(segment,),
         config=config,
+        base_move_weight=config.move_weight,
     )
     _pin_optimizer(monkeypatch, config, config)
 
@@ -1465,7 +1483,12 @@ def test_supplied_sequence_21_through_140_uses_warm_lineage_not_fabricated_zero_
     assert result.metrics is not None and result.metrics.forecast_mse_c2 is not None
     variance = (5 / 1.8) ** 2
     confidence = variance / (variance + result.metrics.forecast_mse_c2)
-    assert result.config == replace(config, residual_weight=(420 / 900) ** 2 * (625 / 12 * confidence))
+    residual = (420 / 900) ** 2 * (625 / 12 * confidence)
+    assert result.config == replace(
+        config,
+        residual_weight=residual,
+        move_weight=config.move_weight + ((420 / 900) ** 2 * (625 / 12) - residual),
+    )
     assert tuple(result.effective_masks[0]) == (False,) * 8 + (True,) * 112
     assert result.metrics.pooled.sample_count == 112
     assert result.metrics.pooled.rmse_c == pytest.approx(0.0, abs=0.03)

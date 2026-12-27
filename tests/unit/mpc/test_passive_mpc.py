@@ -294,6 +294,62 @@ def test_non_mpc_cooks_fit_and_replay_into_mpc_without_authorizing_output(tmp_pa
         active.close()
 
 
+@pytest.mark.parametrize("promoted", [False, True])
+@pytest.mark.parametrize("changed", [False, True])
+def test_discount_only_checkpoint_requires_exact_original_calibration_settings(
+    tmp_path, persistence, monkeypatch, promoted, changed
+):
+    monkeypatch.setattr(mpc_core, "AcadosGreyBoxMPC", _ProbeSolver)
+    repository, partition = _physical_corpus(tmp_path)
+    settings = _settings(online=False)
+    config = settings["controller"]["config"]["mpc"]
+    config.update(C_c=380.0, K_Q=360.0, theta=59.0, R_dQ=0.7, fit_forecast_mse_c2=4.0)
+
+    # Before redistribution the identical fit discounted equilibrium alone.
+    def discount_only(*, capacity, heat_gain, temperature_weight, base_move_weight, forecast_mse_c2, **_kwargs):
+        band = (5 / 1.8) ** 2
+        confidence = band / (band + forecast_mse_c2)
+        return temperature_weight * (heat_gain / capacity) ** 2 * (625.0 / 12 * confidence), base_move_weight
+
+    with monkeypatch.context() as previous:
+        previous.setattr(mpc_core, "learned_fuel_weights", discount_only)
+        if promoted:
+            _activated_checkpoint(config, persistence)
+        learner = _learner(persistence, repository, partition, settings)
+        try:
+            learner.finish()
+        finally:
+            learner.close()
+    durable = read_model_challenger()
+    assert durable is not None and durable.phase == "evaluating"
+    assert durable.incumbent.configuration["move_weight"] == 0.7
+    if changed:
+        config["R_dQ"] = 0.8
+    checkpoint = migrate_mpc_learning_authority(defaults=normalize_config(config)).snapshot
+    active = Controller(
+        config,
+        "C",
+        CYCLE,
+        activation_persistence=persistence,
+        trajectory_repository=repository,
+        fit_partition_digest=lambda: partition,
+    )
+    try:
+        assert active.active_control_pair.solver.config.move_weight > config["R_dQ"]
+        assert active.restore_model(checkpoint) is (promoted or not changed)
+        restored = read_model_challenger()
+        assert restored is not None and restored.challenger_id == durable.challenger_id
+        if changed:
+            assert restored.phase == "retired"
+        else:
+            assert restored.phase == "evaluating"
+            assert restored.evaluation_epoch == durable.evaluation_epoch + 1
+            assert restored.candidate == durable.candidate
+            assert active.active_control_pair.descriptor == durable.incumbent
+    finally:
+        active.close()
+
+
 @pytest.mark.parametrize("mismatch", ["installation", "decision", "pending"])
 def test_activation_cannot_adopt_incompatible_passive_checkpoint(tmp_path, persistence, monkeypatch, mismatch):
     monkeypatch.setattr(mpc_core, "AcadosGreyBoxMPC", _ProbeSolver)
